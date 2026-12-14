@@ -992,6 +992,7 @@ static bool rs_save_small(const ggml_tensor * t, bool compact) {
 }
 
 static void rs_write_small(llama_io_write_i & io, ggml_tensor * t, size_t offset, size_t size, int64_t n_per_row) {
+    io.write_tensor_quantized(t, offset, size, rs_save_type(), n_per_row);
 }
 
 static void rs_read_small(llama_io_read_i & io, ggml_type type, ggml_tensor * t, size_t offset, size_t size, int64_t n_per_row) {
