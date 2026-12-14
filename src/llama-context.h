@@ -463,6 +463,9 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // the Hadamard transform coverage is checked once, on the first reserved graph
+    bool hadamard_verified = false;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -502,7 +505,6 @@ private:
     bool graph_reuse_disable = false;
 
     // true after the prism.hadamard coverage check passes on a reserved graph
-    bool hadamard_verified = false;
 
     // perf
     mutable int64_t t_start_us  = 0;

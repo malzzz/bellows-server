@@ -1827,12 +1827,16 @@ ggml_tensor * llm_graph_context::build_cvec(
 
 ggml_tensor * llm_graph_context::build_hadamard_input(
           ggml_tensor * w,
-          ggml_tensor * cur) const {
-    if (!hdmd) {
+          ggml_tensor * cur,
+          const llama_hadamard_rotations * rotations) const {
+    if (!rotations) {
+        rotations = hdmd ? &hdmd->rot : nullptr;
+    }
+    if (!rotations) {
         return cur;
     }
-    const auto it = hdmd->rot.find(w);
-    if (it == hdmd->rot.end()) {
+    const auto it = rotations->find(w);
+    if (it == rotations->end()) {
         return cur;
     }
     const auto & t = it->second;
@@ -1854,6 +1858,28 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
     x = llama_mul_mat_hadamard(ctx0, x, t.rot);
     res->set_hdmd_input(cur, t.rot, x);
     return x;
+}
+
+ggml_tensor * llm_graph_context::build_hadamard_lookup(
+          ggml_tensor * table,
+          ggml_tensor * rows,
+          const llama_hadamard_rotations * inverses) const {
+    if (!inverses) {
+        inverses = hdmd ? &hdmd->inv : nullptr;
+    }
+    if (!inverses) {
+        return rows;
+    }
+    const auto it = inverses->find(table);
+    if (it == inverses->end()) {
+        return rows;
+    }
+    // latent rows back to the primal basis: h = s * (H z)
+    rows = llama_mul_mat_hadamard(ctx0, rows, it->second.rot);
+    if (it->second.signs) {
+        rows = ggml_mul(ctx0, rows, it->second.signs);
+    }
+    return rows;
 }
 
 static ggml_tensor * build_rope_impl(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * pos, const llama_hparams & hparams, const llama_rope_params & rp) {

@@ -550,6 +550,10 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
     ggml_tensor * inp_tokens = inp->tokens;
 
     ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+    // embeddings read from the target take its Hadamard inverses
+    if (tok_embd != model.tok_embd) {
+        inpL = build_hadamard_lookup(tok_embd, inpL, &llama_get_model(cparams.ctx_other)->hdmd.inv);
+    }
     cb(inpL, "inp_noise_embd", -1);
 
     res->add_input(std::move(inp));
@@ -628,6 +632,10 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
 
     auto * output = get_lm_head(*this, model);
+    // an lm head read from the target takes its Hadamard input transform
+    if (output != model.output) {
+        cur = build_hadamard_input(output, cur, &llama_get_model(cparams.ctx_other)->hdmd.rot);
+    }
     cur = build_lora_mm(output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;

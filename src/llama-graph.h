@@ -12,10 +12,14 @@
 #include <set>
 #include <functional>
 #include <map>
+#include <unordered_map>
 
 struct ggml_cgraph;
 struct ggml_context;
 struct ggml_tensor;
+
+struct llama_hadamard_transform;
+using llama_hadamard_rotations = std::unordered_map<const ggml_tensor *, llama_hadamard_transform>;
 
 struct llama_cparams;
 struct llama_layer;
@@ -1209,10 +1213,18 @@ struct llm_graph_context {
              ggml_tensor * cur,
                      int   il) const;
 
-    // apply the activation-side transform of a Hadamard-folded weight, if any
+    // input of a matmul against w, with w's Hadamard transform applied when w is folded; a draft
+    // reading the target's tensors passes the target's maps
     ggml_tensor * build_hadamard_input(
               ggml_tensor * w,
-              ggml_tensor * cur) const;
+              ggml_tensor * cur,
+              const llama_hadamard_rotations * rotations = nullptr) const;
+
+    // rows looked up from table, back in the primal basis when table is Hadamard-latent
+    ggml_tensor * build_hadamard_lookup(
+              ggml_tensor * table,
+              ggml_tensor * rows,
+              const llama_hadamard_rotations * inverses = nullptr) const;
 
     // scale tensor of a weight, nullptr if it has none
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;

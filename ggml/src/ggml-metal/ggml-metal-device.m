@@ -2018,6 +2018,8 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
             }
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_PQ2_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -2604,6 +2606,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                         ggml_metal_op_mul_mat_id_use_mm(op, has_simdgroup_mm));
             }
             // wave64: mul_mv_id reuses the width-parameterized decode impls and the
+        }
         case GGML_OP_CPY:
         case GGML_OP_DUP:
         case GGML_OP_CONT:
