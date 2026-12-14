@@ -156,6 +156,9 @@
 #define OP_LIGHTNING_INDEXER_NKPSG   8
 #define OP_LIGHTNING_INDEXER_NSG     8
 #define OP_LIGHTNING_INDEXER_NBPTG   8
+// GPUs without simdgroup matrices: keys and query rows per threadgroup of the scalar kernel
+#define OP_LIGHTNING_INDEXER_AMD_NK  64
+#define OP_LIGHTNING_INDEXER_AMD_NB   4
 
 #define OP_UNARY_NUM_SCALE      10
 #define OP_UNARY_NUM_FILL       11
@@ -526,8 +529,45 @@ typedef struct {
     int32_t  has_mask;  // 0 for bidirectional attention (vision towers), which has no mask
 } ggml_metal_kargs_flash_attn_ext_vec;
 
+// the AMD kernels take their own copy: a field added to the upstream vec struct changes the
+// constant buffer layout and with it the code the Metal compiler emits for them
+typedef struct {
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;
+    int32_t  ne_12_2; // assume K and V are same shape
+    int32_t  ne_12_3;
+    int32_t  ns10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ns20;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+    int32_t  ne31;
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb31;
+    uint64_t nb32;
+    uint64_t nb33;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    float    scale;
+    float    max_bias;
+    float    m0;
+    float    m1;
+    int32_t  n_head_log2;
+    float    logit_softcap;
     int32_t  has_sinks; // read by the AMD kernels; upstream uses a function constant
     int32_t  has_mask;  // 0 for bidirectional attention (vision towers), which has no mask
+    int32_t  n_kv_max_padded; // sparse: length of the per-row index list
+} ggml_metal_kargs_flash_attn_ext_amd;
 typedef struct {
     int32_t  ne30;
     int32_t  ne31;
