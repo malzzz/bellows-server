@@ -2118,7 +2118,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                    (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
                    op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_SUM:
-            return has_simdgroup_reduction && ggml_is_contiguous(op->src[0]);
+            // wave64: nsg and shmem are sized by the real width, so the reduction is width-agnostic.
+            return (has_simdgroup_reduction || wave64_decode) && ggml_is_contiguous(op->src[0]);
         case GGML_OP_TRI:
             return ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_SOFT_MAX:
@@ -2127,21 +2128,23 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_SUM_ROWS:
         case GGML_OP_CUMSUM:
         case GGML_OP_MEAN:
-        case GGML_OP_SOFT_MAX:
+
         case GGML_OP_L2_NORM:
             // wave64: width-agnostic kernels (real-width shmem and lane indexing).
             return (has_simdgroup_reduction || wave64_decode) && ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_GROUP_NORM:
+            // this kernel reduces with N_SIMDWIDTH, so 64-lane cards keep it on the CPU
             return has_simdgroup_reduction &&
                 op->src[0]->type == GGML_TYPE_F32 &&
                 op->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_COUNT_EQUAL:
-            return has_simdgroup_reduction &&
+            return (has_simdgroup_reduction || wave64_decode) &&
                 op->src[0]->type == GGML_TYPE_I32 &&
                 op->src[1]->type == GGML_TYPE_I32 &&
                 op->type == GGML_TYPE_I64;
         case GGML_OP_ARGMAX:
+            // wave64: shmem is sized and split by the real width instead of N_SIMDWIDTH.
             return has_simdgroup_reduction || wave64_decode;
         case GGML_OP_NORM:
             // wave64: norm/rms_norm kernels are width-agnostic (simd_sum + shmem sized by
@@ -2166,7 +2169,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_UPSCALE:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_POOL_1D:
-            return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
+            // the reductions use N_SIMDWIDTH, so 64-lane cards keep it on the CPU
+            return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32 && dev->props.simd_width == 32;
         case GGML_OP_POOL_2D:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_PAD:
@@ -2350,14 +2354,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_is_contiguous_rows(op->src[1]) &&
                 ggml_is_contiguous_rows(op->src[2]);
         case GGML_OP_DSV4_HC_PRE:
-            return has_simdgroup_reduction &&
+            return (has_simdgroup_reduction || wave64_decode) &&
                 op->src[0]->type == GGML_TYPE_F32 &&
                 op->src[1]->type == GGML_TYPE_F32 &&
                 op->type         == GGML_TYPE_F32 &&
                 ggml_is_contiguous_rows(op->src[0]) &&
                 ggml_is_contiguous_rows(op->src[1]);
         case GGML_OP_DSV4_HC_POST:
-            return has_simdgroup_reduction &&
                 op->src[0]->type == GGML_TYPE_F32 &&
                 op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 &&
@@ -2380,6 +2383,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_I32) &&
                 (op->src[4] == NULL || op->src[4]->type == GGML_TYPE_I32);
         case GGML_OP_SSM_SCAN:
+            // wave64: NW, nsg and the shmem layout follow the real width.
             return has_simdgroup_reduction || wave64_decode;
         case GGML_OP_SSM_CONV:
             // wave64: per-thread serial dot, no simdgroup reduction needed.

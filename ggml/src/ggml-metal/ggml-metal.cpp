@@ -316,7 +316,7 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             } break;
         case GGML_OP_TOP_K:
             {
-                res += ggml_metal_op_top_k_extra(tensor);
+                res += ggml_metal_op_top_k_extra(tensor, ggml_metal_device_get_props((ggml_metal_device_t) buft->device->context)->simd_width);
             } break;
         case GGML_OP_CONV_2D:
             {
