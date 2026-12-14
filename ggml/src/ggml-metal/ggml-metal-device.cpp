@@ -1305,6 +1305,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
             case GGML_TYPE_Q5_K:
             case GGML_TYPE_PQ2_0:
             case GGML_TYPE_PTQ1_0: break;
+            // the wide bf16 tile was built and measured on 32 lanes only
+            case GGML_TYPE_BF16: wide = simd_width == 32; break;
             // these leave the registers the 64 accumulators need; iq3_xxs, iq2_xs,
             // iq2_xxs and iq1_m do not, so they keep the narrow tile
 
@@ -1324,11 +1326,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
                 // third floor, for the types whose dequant leaves less room: it was picked
                 // against the 32-lane tile too, so TOSH_MM_WIDE_EXT_FLOOR opens it for sweeping
                 wide = op->ne[0] >= wide_ext_floor && TOSH_ENV("TOSH_MM_WIDE_EXT_DISABLE") == nullptr; break;
+            // f32 has never been through this gate; the override opens it so the exclusion can
+            // be measured instead of inherited
             default: wide = TOSH_ENV("TOSH_MM_WIDE_ALL") != nullptr && op->ne[0] >= wide_ext_floor; break;
         }
     }
 
     // attention matmuls read a permuted KV cache view and can exceed half range in the packed
+    // accumulator. bf16 weights already reach the tile as half, so they sum like f16.
+    const bool acc_f32 = use_mm_manual &&
+                         (!ggml_is_contiguous(op->src[0]) ||
+                          (tsrc0 == GGML_TYPE_BF16 && TOSH_ENV("TOSH_MM_BF16_ACC_F32") != nullptr)) &&
                          TOSH_ENV("TOSH_MM_ACC_F32_DISABLE") == nullptr;
 
     // the 64-lane GEMM lives in mul_mm_w64.metal: one wave is one tile there, so it needs the
@@ -2261,6 +2269,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     const bool w64 = simd_width_id == 64 && use_mm_manual && !amax &&
                      TOSH_ENV("TOSH_MMID_W64_DISABLE") == nullptr;
 
+    // the narrow mxfp4 kernel is bfloat when the device has the type, and the manual path keeps
+    // its packed sums in that type; the wide and 64-lane variants are already half, and so is the
+    // narrow one without bfloat
+    const bool half_id = use_mm_manual && !wide && !w64 && tsrc0 == GGML_TYPE_MXFP4 && tsrc1 == GGML_TYPE_F32 &&
+                         ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_bfloat &&
+                         TOSH_ENV("TOSH_MMID_HALF_DISABLE") == nullptr;
+
+    // the AMD kernels keep their own names: they rescale an f32 src1 instead of keeping it whole
+    const bool use_tensor = props_dev->has_tensor && !prec_f32;
+    const char * infix  = use_tensor ? "_tensor" : "";
+    const char * suffix = use_mm_manual ? "" : (prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : ""));
+    snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s%s%s%s%s", infix, ggml_metal_tname_pair(lib, tsrc0, tsrc1), ggml_type_name(tsrc1),
+             suffix, wide ? "_w" : "", w64 ? "_w64" : "", half_id ? "_h" : "");
     snprintf(name, 256, "%s_bci=%d_mm=%d_af=%d_amax=%d", base, bc_inp, use_mm_manual, acc_f32, amax);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
