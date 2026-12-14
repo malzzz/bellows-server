@@ -128,6 +128,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy(ggml_metal_l
     return res;
 }
 
+// f32 and f16 only
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy_flat(ggml_metal_library_t lib, ggml_type tsrc, ggml_type tdst) {
+    char name[256];
+
+    snprintf(name, 256, "kernel_cpy_flat_%s_%s", ggml_type_name(tsrc), ggml_type_name(tdst));
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
 
@@ -1012,6 +1020,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_turbo_wht(ggml_m
     return res;
 }
 
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
 
