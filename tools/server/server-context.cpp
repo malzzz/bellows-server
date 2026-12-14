@@ -5714,6 +5714,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
         { "ui_agent",                    params.ui_agent },
+        { "tosh_agent",                  !params.mcp_agent.empty() },
     };
 
     if (!params.server_connect_code.empty()) {

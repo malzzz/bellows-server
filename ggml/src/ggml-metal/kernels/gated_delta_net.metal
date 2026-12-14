@@ -246,7 +246,6 @@ kernel void kernel_gated_delta_net_impl(
         }
     }
 
-    // replay with keep: the state output is the state after the replay
     if (K == 1 && !(FC_gated_delta_net_rep && args.keep)) {
         device float * dst_state = dst_state1;
         FOR_UNROLL (short j = 0; j < NSG; j++) {

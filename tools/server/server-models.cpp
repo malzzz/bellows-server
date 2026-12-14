@@ -292,6 +292,11 @@ static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
     preset.unset_option("LLAMA_ARG_MODELS_MEMORY_MARGIN");
     preset.unset_option("LLAMA_ARG_MODELS_PRESET");
     preset.unset_option("LLAMA_ARG_MODELS_AUTOLOAD");
+    // the router runs the MCP servers and the Tosh agent; a worker only answers raw inference
+    preset.unset_option("LLAMA_ARG_MCP_SERVERS_CONFIG");
+    preset.unset_option("LLAMA_ARG_MCP_SERVERS_JSON");
+    preset.unset_option("LLAMA_ARG_MCP_AGENT");
+    preset.unset_option("LLAMA_ARG_MCP_AGENT_EXPLICIT");
     preset.unset_option("LLAMA_ARG_CONNECT");
     preset.unset_option("LLAMA_ARG_CONNECT_CODE");
     preset.unset_option("LLAMA_ARG_MCP_SERVERS_CONFIG");
