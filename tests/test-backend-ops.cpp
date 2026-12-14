@@ -8578,6 +8578,27 @@ struct test_conv_3d : public test_case {
 };
 
 // GGML_OP_CONCAT
+// a transposed view copied into a grid of another shape, as vision patches before pooling
+struct test_cont_transpose_reshape : public test_case {
+    const std::array<int64_t, 3> ne; // {embd, patches x, patches y}
+
+    std::string vars() override {
+        return VARS_TO_STR1(ne);
+    }
+
+    test_cont_transpose_reshape(std::array<int64_t, 3> ne = {64, 6, 6}) : ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], ne[1]*ne[2]);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = ggml_cont_4d(ctx, ggml_transpose(ctx, a), ne[1], ne[2], ne[0], 1);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_concat : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne_a;
@@ -15082,6 +15103,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    test_cases.emplace_back(new test_cont_transpose_reshape({64, 6, 6}));
+    test_cases.emplace_back(new test_cont_transpose_reshape({1152, 48, 48}));
     // few long rows, which backends may split across workgroups
     for (int dim : { 0, 1 }) {
         test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {98304, 8, 1, 1}, dim == 0 ? 288 : 2, dim, 0));
