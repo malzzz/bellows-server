@@ -1007,6 +1007,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
 
+    // acceptance backoff: skip drafting while recent acceptance stays low (fall back to AR),
+    // probing periodically, so unpredictable content does not regress below the AR baseline
+    std::vector<float>   acc_ewma;     // per-seq EWMA of acceptance, starts at 1.0 (warm)
+    std::vector<int32_t> n_last_draft; // per-seq tokens drafted last step, 0 if skipped
+    std::vector<int32_t> steps_cold;   // per-seq skipped steps since the last probe
+    std::vector<int32_t> probe_gap;    // per-seq probe interval, doubles on a failed probe
+
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
 
@@ -1143,6 +1150,41 @@ protected:
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+
+    // false while seq_id is backed off and not due for a probe: it skips this draft
+    bool backoff_allows(llama_seq_id seq_id) {
+        static const float acc_min    = getenv("TOSH_DFLASH_ACC_MIN")   ? (float) atof(getenv("TOSH_DFLASH_ACC_MIN"))   : 0.6f;
+        static const int   probe_base = getenv("TOSH_DFLASH_PROBE")     ?         atoi(getenv("TOSH_DFLASH_PROBE"))     : 8;
+        static const int   probe_cap  = getenv("TOSH_DFLASH_PROBE_CAP") ?         atoi(getenv("TOSH_DFLASH_PROBE_CAP")) : 64;
+        if ((int) acc_ewma.size() != (int) n_seq) {
+            acc_ewma.assign(n_seq, 1.0f);
+            n_last_draft.assign(n_seq, 0);
+            steps_cold.assign(n_seq, 0);
+            probe_gap.assign(n_seq, probe_base);
+        }
+
+        n_last_draft[seq_id] = 0;
+
+        // while backed off, probe every probe_gap steps and double the gap on a failed probe,
+        // so a durable cold streak decays toward AR yet a late recovery is still caught
+        if (acc_ewma[seq_id] < acc_min) {
+            if (steps_cold[seq_id] < probe_gap[seq_id]) {
+                steps_cold[seq_id]++;
+                return false;
+            }
+            steps_cold[seq_id] = 0;
+            probe_gap[seq_id] = std::min(probe_gap[seq_id] * 2, probe_cap);
+        } else {
+            steps_cold[seq_id] = 0;
+            probe_gap[seq_id] = probe_base;
+        }
+        return true;
+    }
+
+    // the draft length of this step, within the room the caller leaves
+    int32_t draft_len(const common_speculative_draft_params & dp) const {
+        return dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
+    }
 
 public:
     ~common_speculative_impl_draft_dflash() override {
@@ -1296,6 +1338,7 @@ public:
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
+            if (!dp.drafting || !backoff_allows(seq_id)) {
                 continue;
             }
 
@@ -1303,10 +1346,11 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = draft_len(dp);
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
+            n_last_draft[seq_id] = n_draft;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
             }
@@ -1365,8 +1409,18 @@ public:
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (is_other || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        if ((int) acc_ewma.size() != (int) n_seq || n_last_draft[seq_id] <= 0) {
+            return;
+        }
+        static const float alpha = getenv("TOSH_DFLASH_EWMA") ? (float) atof(getenv("TOSH_DFLASH_EWMA")) : 0.5f;
+        const float acc = std::min(1.0f, (float) n_accepted / (float) n_last_draft[seq_id]);
+        const float a = acc > acc_ewma[seq_id] ? 0.2f : alpha;  // rise fast, fall at alpha
+        acc_ewma[seq_id] = a * acc_ewma[seq_id] + (1.0f - a) * acc;
+        n_last_draft[seq_id] = 0;
     }
 };
 
@@ -1496,7 +1550,7 @@ public:
 
             // the Markov head reads the context state of the token before the block, no draft without it
             const float * state = has_markov_context ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
-            if (has_markov_context && !state) {
+            if ((has_markov_context && !state) || !backoff_allows(seq_id)) {
                 continue;
             }
 
@@ -1512,7 +1566,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = draft_len(dp);
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
@@ -1522,6 +1576,7 @@ public:
 
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
+            n_last_draft[seq_id] = n_draft;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
                 if (state) {
@@ -1673,6 +1728,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
+            if (!dp.drafting || !backoff_allows(seq_id)) {
                 continue;
             }
 
@@ -1680,10 +1736,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = draft_len(dp);
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
+            n_last_draft[seq_id] = n_draft;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
             }
@@ -1852,6 +1909,7 @@ public:
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
+            if (!dp.drafting || !backoff_allows(seq_id)) {
                 continue;
             }
 
@@ -1923,6 +1981,11 @@ public:
 };
 
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+    std::vector<float>   acc_ewma;     // per-seq EWMA of acceptance, starts at 1.0 (warm)
+    std::vector<int32_t> n_last_draft; // per-seq tokens drafted last step, 0 if skipped
+    std::vector<int32_t> steps_cold;   // per-seq skipped steps since the last probe
+    std::vector<int32_t> probe_gap;    // per-seq probe interval, doubles on a failed probe
+
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
     common_batch batch;
@@ -1959,6 +2022,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
+
+    // catch-up rows stashed while a sequence is backed off, replayed in one decode when it is
+    // about to draft again: per-token catch-up decodes are pure overhead if no draft reads them
+    struct cold_row { llama_token id; llama_pos pos; };
+    std::vector<std::vector<cold_row>> cold_rows;
+    std::vector<std::vector<float>>    cold_h;
+
+    static constexpr size_t cold_max = 128;
+
+    bool  cold_defer = true;
+    float acc_min    = 0.60f;
+    int   probe_base = 8;
+    int   probe_cap  = 24;
 
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
@@ -2035,6 +2111,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
+        cold_rows.assign(n_seq, {});
+        cold_h.assign(n_seq, {});
+
+        cold_defer = getenv("TOSH_MTP_COLD_DEFER_DISABLE") == nullptr;
+        // 0.65 sat above the acceptance real content reaches, so it backed off where drafting
+        // still paid; 0.60 keeps the win and still catches the unpredictable case.
+        acc_min    = getenv("TOSH_MTP_ACC_MIN")   ? (float) atof(getenv("TOSH_MTP_ACC_MIN"))   : acc_min;
+        probe_base = getenv("TOSH_MTP_PROBE")     ?         atoi(getenv("TOSH_MTP_PROBE"))     : probe_base;
+        probe_cap  = getenv("TOSH_MTP_PROBE_CAP") ?         atoi(getenv("TOSH_MTP_PROBE_CAP")) : probe_cap;
+
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
         i_batch_end.assign(n_seq, -1);
@@ -2074,6 +2160,58 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         backend_chains.clear();
     }
 
+    // true if draft() will skip this seq, i.e. nothing will read its draft KV this step. mirrors
+    // the backoff gate exactly, and process() runs before draft() without touching that state
+    bool cold_step(llama_seq_id seq_id) const {
+        if (!cold_defer || (int) acc_ewma.size() != (int) n_seq) {
+            return false;
+        }
+
+        // a batch that verifies a draft can have its tail rejected and resent, so its rows must
+        // reach the KV now: only a plain single-token append is safe to hold back
+        if (n_last_draft[seq_id] != 0 || i_batch_end[seq_id] != i_batch_beg[seq_id]) {
+            return false;
+        }
+
+        return acc_ewma[seq_id] < acc_min && steps_cold[seq_id] < probe_gap[seq_id];
+    }
+
+    bool cold_flush(llama_seq_id seq_id) {
+        if (cold_rows[seq_id].empty()) {
+            return true;
+        }
+
+        auto * ctx_dft = this->params.ctx_dft;
+
+        // a context shift or a checkpoint restore moves the draft KV under the stash; replaying it
+        // then would write at the wrong offset, so drop it and let the next catch-up decode resync
+        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+
+        bool ok = cold_rows[seq_id][0].pos == pos_max + 1;
+        if (ok) {
+            batch.clear();
+            for (size_t i = 0; i < cold_rows[seq_id].size(); ++i) {
+                const int32_t idx = batch.add(cold_rows[seq_id][i].id, cold_rows[seq_id][i].pos, seq_id, false);
+                batch.set_embd_state(idx, { cold_h[seq_id].data() + (size_t) i * n_embd, 1, (size_t) n_embd });
+            }
+
+            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (rc != 0) {
+                SPC_ERR("llama_process(ctx_dft) cold flush failed rc=%d (seq_id=%d, n=%d)\n",
+                        (int) rc, (int) seq_id, (int) cold_rows[seq_id].size());
+                ok = false;
+            }
+        } else {
+            SPC_WRN("draft KV moved under the cold stash (seq_id=%d, pos_max=%d, stash pos=%d), dropping it\n",
+                    (int) seq_id, (int) pos_max, (int) cold_rows[seq_id][0].pos);
+        }
+
+        cold_rows[seq_id].clear();
+        cold_h[seq_id].clear();
+
+        return ok;
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
@@ -2082,6 +2220,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (N <= 0) {
             return;
         }
+
+        cold_rows[seq_id].clear();
+        cold_h[seq_id].clear();
 
         auto * ctx_dft = this->params.ctx_dft;
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
@@ -2126,6 +2267,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        const bool can_defer = !is_mem_shared && !chain_heads;
+
+        // flush before the batch is built: cold_flush reuses `batch`
+        if (!is_mem_shared && !chain_heads) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                const bool keep = can_defer && cold_step(seq_id) && cold_rows[seq_id].size() < cold_max;
+                if (!cold_rows[seq_id].empty() && !keep) {
+                    cold_flush(seq_id);
+                }
+            }
+        }
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
             batch.clear();
@@ -2152,6 +2305,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 const llama_seq_id seq_id = t.seq_id;
 
+                // stash the rows of backed-off sequences instead of decoding them; such a sequence has a
+                // single row in the batch, so its state is pending_h, already on the host
+                if (can_defer && t.id != LLAMA_TOKEN_NULL && cold_step(seq_id) && cold_rows[seq_id].size() < cold_max) {
+                    cold_rows[seq_id].push_back({ t.id, t.pos[0] });
+                    cold_h[seq_id].insert(cold_h[seq_id].end(), pending_h[seq_id].begin(), pending_h[seq_id].end());
+                    continue;
+                }
+
                 // vision tokens carry an embedding instead of an id
                 const int32_t idx = t.id != LLAMA_TOKEN_NULL
                     ? batch.add(t.id, t.pos[0], seq_id, false)
@@ -2167,6 +2328,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     : h_tgt + (size_t) (k - 1) * n_embd;
 
                 batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+            }
+
+            if (batch.size() == 0) {
+                return finish_process(batch_in, row_bytes);
             }
 
             auto * mem_dft = llama_get_memory(ctx_dft);
@@ -2200,6 +2365,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 return false;
             }
         }
+
+        return finish_process(batch_in, row_bytes);
+    }
+
+    bool finish_process(const common_batch & batch_in, size_t row_bytes) {
+        auto * ctx_tgt = this->params.ctx_tgt;
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_end[seq_id] < 0) {
@@ -2250,6 +2421,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        // "drafting" is cleared inside the loop when a seq drops out (p_min/n_max), so it can't
+        // report which seqs drafted; this latches that for the acceptance-backoff bookkeeping
+        std::vector<bool> drafted_this_step(n_seq, false);
+
+        if ((int) acc_ewma.size() != (int) n_seq) {
+            acc_ewma.assign(n_seq, 1.0f);
+            n_last_draft.assign(n_seq, 0);
+            steps_cold.assign(n_seq, 0);
+            probe_gap.assign(n_seq, probe_base);
+        }
+
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2258,8 +2440,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
+            // while backed off, probe every probe_gap steps and double the gap on a failed probe,
+            // so a durable cold streak decays toward AR yet a late recovery is still caught
+            if (acc_ewma[seq_id] < acc_min) {
+                if (steps_cold[seq_id] < probe_gap[seq_id]) {
+                    n_last_draft[seq_id] = 0;
+                    steps_cold[seq_id]++;
+                    continue;
+                }
+                steps_cold[seq_id] = 0;
+                probe_gap[seq_id] = std::min(probe_gap[seq_id] * 2, probe_cap);
+            } else {
+                steps_cold[seq_id] = 0;
+                probe_gap[seq_id] = probe_base;
+            }
+
             n_drafting++;
             drafting[seq_id] = true;
+            drafted_this_step[seq_id] = true;
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
@@ -2404,6 +2602,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+            if (drafted_this_step[seq_id]) {
+                n_last_draft[seq_id] = (int32_t) dp.result->size();
+            }
             }
         }
     }
@@ -2413,6 +2614,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
 
+        if ((int) acc_ewma.size() == (int) n_seq && n_last_draft[seq_id] > 0) {
+            const float acc = std::min(1.0f, (float) n_accepted / (float) n_last_draft[seq_id]);
+            const float a = acc > acc_ewma[seq_id] ? 0.2f : alpha;  // rise fast, fall at alpha
+            acc_ewma[seq_id] = a * acc_ewma[seq_id] + (1.0f - a) * acc;
+            n_last_draft[seq_id] = 0;
+        }
         const int32_t n_rows = verify_h_rows[seq_id];
         if (n_rows <= 0) {
             return;
