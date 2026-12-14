@@ -3531,6 +3531,14 @@ public:
             return;
         }
 
+        // on a discrete GPU each read is a round trip over the bus; batching them leaves one
+        // wait per staging buffer instead of one per tensor
+        if (backends) {
+            for (const auto & b : *backends) {
+                ggml_backend_read_batch_begin(b.get());
+            }
+        }
+
         std::vector<ggml_tensor *> tensors;
         std::vector<size_t> offsets;
         std::vector<size_t> sizes;
@@ -3549,6 +3557,11 @@ public:
 
         std::vector<const ggml_tensor *> const_tensors(tensors.begin(), tensors.end());
         ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
+        if (backends) {
+            for (const auto & b : *backends) {
+                ggml_backend_read_batch_end(b.get());
+            }
+        }
     }
 
     void write(const void * src, size_t size) override {
@@ -3591,6 +3604,7 @@ private:
         size_t offset;
     };
     std::vector<write_info> winfos;
+    const std::vector<ggml_backend_ptr> * backends;
 };
 
 class llama_io_read_host : public llama_io_read_i {
@@ -4045,7 +4059,7 @@ size_t llama_context::state_get_size() {
 }
 
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
-    llama_io_write_host io(dst, size);
+    llama_io_write_host io(dst, size, &backends);
     try {
         return state_write_data(io);
     } catch (const std::exception & err) {
@@ -4085,7 +4099,7 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
     } else {
-        io = std::make_unique<llama_io_write_host>(dst, size);
+        io = std::make_unique<llama_io_write_host>(dst, size, &backends);
     }
 
     try {

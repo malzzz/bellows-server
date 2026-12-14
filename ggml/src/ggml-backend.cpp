@@ -490,6 +490,18 @@ void ggml_backend_tensor_set_async(ggml_backend_t backend, struct ggml_tensor * 
     }
 }
 
+void ggml_backend_read_batch_begin(ggml_backend_t backend) {
+    if (backend && backend->iface.read_batch_begin) {
+        backend->iface.read_batch_begin(backend);
+    }
+}
+
+void ggml_backend_read_batch_end(ggml_backend_t backend) {
+    if (backend && backend->iface.read_batch_end) {
+        backend->iface.read_batch_end(backend);
+    }
+}
+
 void ggml_backend_tensor_get_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     GGML_ASSERT(backend);
     GGML_ASSERT(tensor);
@@ -2297,6 +2309,8 @@ static bool ggml_backend_sched_prefetch_init(ggml_backend_sched_t sched, ggml_ba
         }
     }
     return true;
+}
+
 static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
     return t->buffer != NULL &&
         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
@@ -2335,6 +2349,8 @@ static void ggml_backend_sched_prefetch_expert(ggml_backend_sched_t sched, struc
     }
     if (input == NULL || !ggml_backend_sched_is_host_weight(input) || !sched->hv_tensor_requires_copy[hash_id(input)]) {
         return;
+    }
+
     ggml_backend_t split_backend = sched->backends[split->backend_id];
     const ggml_tensor * ids = node->src[2];
     const int64_t n_expert = input->ne[2];
