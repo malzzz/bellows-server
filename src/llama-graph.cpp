@@ -2914,7 +2914,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
 
-        if (use_amax) {
+        // a single token on device experts goes through the f32 mat-vec, where a power-of-two rescale changes nothing
+        const bool amax_noop = cur->ne[2] == 1 && down_exps->buffer != nullptr &&
+            !ggml_backend_buffer_is_host(down_exps->buffer);
+
+        if (use_amax && !amax_noop) {
             amax_src1 = build_amax_src1_f16(cur);
             cur = amax_src1.res;
         }
