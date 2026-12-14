@@ -1519,7 +1519,8 @@ struct server_tool_grep_search : server_tool {
                     "Automatically skips files ignored by .gitignore (when the directory is inside a git repo) "
                     "and common junk directories (.git, node_modules, build, dist, etc.) otherwise. "
                     "include/exclude: a pattern with no '/' matches the basename at any depth; a pattern "
-                    "containing '/' matches the full relative path (auto-anchored with \"**/\" unless already anchored)."},
+                    "containing '/' matches the full relative path (auto-anchored with \"**/\" unless already anchored). "
+                    "Returns at most 100 matches per call; when more remain, the result gives the offset that reads the next ones."},
                 {"parameters", {
                     {"type", "object"},
                     {"properties", {
@@ -1532,6 +1533,7 @@ struct server_tool_grep_search : server_tool {
                         {"ignore_case",         {{"type", "boolean"}, {"description", "Case-insensitive search (default: false)"}}},
                         {"context_lines",       {{"type", "integer"}, {"description", "Number of lines of context to show before and after each match (default: 0)"}}},
                         {"offset",              {{"type", "integer"}, {"description", "Number of matching lines to skip (default: 0)"}}},
+                        {"limit",               {{"type", "integer"}, {"description", "Maximum number of matches to return (default and maximum: 100)"}}},
                     }},
                     {"required", json::array({"path", "pattern"})},
                 }},
@@ -1549,6 +1551,8 @@ struct server_tool_grep_search : server_tool {
         bool        ignore_case = json_value(params, "ignore_case", false);
         int         ctx_lines   = std::max(0, json_value(params, "context_lines", 0));
         uint64_t    offset      = std::max<int64_t>(0, json_value(params, "offset", int64_t{0}));
+        size_t      limit       = (size_t) std::clamp(json_value(params, "limit", (int) SERVER_TOOL_GREP_SEARCH_MAX_RESULTS),
+                                                      1, (int) SERVER_TOOL_GREP_SEARCH_MAX_RESULTS);
 
         std::string pattern_src = pat_str;
         if (literal) {
@@ -1624,7 +1628,7 @@ struct server_tool_grep_search : server_tool {
                     skipped++;
                     continue;
                 }
-                if (total >= SERVER_TOOL_GREP_SEARCH_MAX_RESULTS) {
+                if (total >= limit) {
                     has_more = true;
                     break;
                 }
