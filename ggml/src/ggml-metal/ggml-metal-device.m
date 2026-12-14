@@ -2402,6 +2402,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
                 return false;
             }
+            // mul_mm.metal keeps src1 in half (ToshGEMM and the simdgroup tile have no _prec variants),
+            // so a requested src1 precision stays on the CPU as before
+            if (ggml_prec_get_src(op, 1) == GGML_PREC_F32 || ggml_prec_get_src(op, 1) == GGML_PREC_BF16) {
+                return false;
+            }
+            // the manual GEMM has a bf16 src1 tile only for bf16 weights
+            if (dev->props.use_mm_manual && op->src[1]->type == GGML_TYPE_BF16 && op->src[0]->type != GGML_TYPE_BF16) {
+                return false;
+            }
             if (op->src[0]->type == GGML_TYPE_F8_E4M3 && op->src[0]->ne[0] % 32 != 0) {
                 return false;
             }

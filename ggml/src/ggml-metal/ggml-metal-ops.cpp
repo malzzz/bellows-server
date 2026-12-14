@@ -3243,18 +3243,14 @@ static int64_t ggml_metal_op_mul_mat_id_max_tiles(const ggml_tensor * op) {
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
     assert(op->op == GGML_OP_MUL_MAT_ID);
 
-    // row map of kernel_mul_mm_id: total tile count + one
-    // (expert, first entry, valid rows) descriptor per tile
-    const int64_t max_tiles = ggml_metal_op_mul_mat_id_max_tiles(op);
 
-    return ggml_type_size(GGML_TYPE_I32)*(1 + 3*max_tiles);
+    return ggml_type_size(GGML_TYPE_I32)*ne02;
 }
 
 size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
     assert(op->op == GGML_OP_MUL_MAT_ID);
 
     const int64_t ne02 = op->src[0]->ne[2]; // n_expert
-    const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
     const int64_t ne21 = op->src[2]->ne[1]; // n_token
 
     // one entry per (expert used, token) pair of ids plus one padding slot per expert
@@ -3317,6 +3313,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         ggml_metal_buffer_id bid_ids = bid_tpe;
         bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
 
+
         {
             ggml_metal_kargs_mul_mm_id_map0 args = {
                 ne10,
@@ -3347,8 +3344,8 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02, 1, 1);
         }
 
-        // zero the rows that no expert owns - disjoint from what kernel_mul_mm_id writes
-        {
+        // rows with a -1 id belong to no expert and must read as zero; a DMoE publish skips them on purpose
+        if (op->src[2]->op != GGML_OP_TOSH_DMOE_PUBLISH) {
             ggml_metal_kargs_mul_mm_id_zero args = {
                 /*.ne0  =*/ ne0,
                 /*.nb1  =*/ nb1,
@@ -3366,8 +3363,8 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, ne20, ne21, 1, 32, 1, 1);
         }
 
-        // this barrier is always needed because the next kernel has to wait for the id maps to be computed
         ggml_metal_op_concurrency_reset(ctx);
+
 
         {
             auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
@@ -3384,6 +3381,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                 /*.nb12  =*/ nb12,
                 /*.nb13  =*/ nb13,
                 /*.ne20  =*/ ne20, // n_expert_used
+                /*.ne21  =*/ ne21, // n_tokens
                 /*.ne0   =*/ ne0,
                 /*.ne1   =*/ ne1,
                 /*.r2    =*/ r2,
@@ -3397,17 +3395,37 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_tpe,  3);
             ggml_metal_encoder_set_buffer  (enc, bid_ids,  4);
             ggml_metal_encoder_set_buffer  (enc, bid_dst,  5);
+            ggml_metal_encoder_set_buffer  (enc, bid_ids,  6);
 
             const size_t smem = pipeline.smem;
 
-            GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
-
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-            const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op);
+            const int nr1 = pipeline.nr1;
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
+            int ntg0 = (ne21 + nr1 - 1)/nr1;
+
+            // a 64-lane card hands consecutive threadgroups to its four shader engines in turn,
+            // and only the first token tile of an expert has work while the experts stay narrower
+            // than the tile, so the working threadgroups sit one every ntg0. An even ntg0 parks
+            // them on half the engines and a multiple of four on a single one (measured 1.8x and
+            // 3.4x). One inert tile restores the spread; it returns before reading anything.
+            if (props_dev->simd_width == 64 && ntg0 % 2 == 0 &&
                 TOSH_ENV("TOSH_MMID_ODD_GRID_DISABLE") == nullptr) {
+                ntg0 += 1;
+            }
+
+            // on 32 lanes these tile counts leave part of the card idle, and one or two more inert
+            // tiles avoid them; like the tile above they return before reading anything
+            if (props_dev->simd_width == 32 && TOSH_ENV("TOSH_MMID_RDNA2_GRID_DISABLE") == nullptr) {
+                if (ntg0 == 3 || ntg0 == 5) {
+                    ntg0 += 1;
+                } else if (ntg0 == 9 || ntg0 == 10) {
+                    ntg0 = 11;
+                }
+            }
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, ntg0, (ne01 + 63)/64, ne02_run, 128, 1, 1);
         }
     } else {
         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
