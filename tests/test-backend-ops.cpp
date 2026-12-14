@@ -11538,6 +11538,39 @@ struct test_diag : public test_case {
     }
 };
 
+// GGML_OP_TURBO_WHT
+struct test_turbo_wht : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int direction;
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, direction);
+    }
+
+    double max_nmse_err() override {
+        // serial wave32 kernel computes butterfly stages in half4; wave64 runs in float
+        return 1e-5;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 9ull * (uint64_t) ggml_nelements(t);
+    }
+
+    test_turbo_wht(std::array<int64_t, 4> ne = { 128, 1, 1, 1 }, int direction = 0)
+        : ne(ne), direction(direction) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3]);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = ggml_turbo_wht(ctx, a, direction, 128, nullptr);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_LIGHTNING_INDEXER
 struct test_lightning_indexer : public test_case {
     const int64_t hsk; // indexer K head size
@@ -16358,6 +16391,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
+    }
+
+    for (int dir : { 0, 1 }) {
+        test_cases.emplace_back(new test_turbo_wht({ 128, 1,  1, 1 }, dir));
+        test_cases.emplace_back(new test_turbo_wht({ 128, 8,  1, 1 }, dir));
+        test_cases.emplace_back(new test_turbo_wht({ 128, 8, 16, 2 }, dir));
+        test_cases.emplace_back(new test_turbo_wht({ 256, 4,  7, 1 }, dir));
+        test_cases.emplace_back(new test_turbo_wht({ 384, 4,  3, 1 }, dir));
+        test_cases.emplace_back(new test_turbo_wht({ 512, 2,  5, 1 }, dir));
+        test_cases.emplace_back(new test_turbo_wht({ 640, 2,  1, 1 }, dir));
     }
 
     return test_cases;

@@ -2968,6 +2968,27 @@ int ggml_metal_op_turbo_wht(ggml_metal_op_t ctx, int idx) {
         /*.direction  =*/ direction,
     };
 
+    const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx->dev);
+    if (props->simd_width == 64) {
+        if (n_groups <= 0) {
+            return 1;
+        }
+        auto pipeline = ggml_metal_library_get_pipeline_turbo_wht_w64(lib);
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_groups, 1, 1, 64, 1, 1);
+        return 1;
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_turbo_wht(lib);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+
     const int threads_per_tg = 256;
     const int n_threadgroups = (n_groups + threads_per_tg - 1) / threads_per_tg;
     ggml_metal_encoder_dispatch_threadgroups(enc, n_threadgroups, 1, 1, threads_per_tg, 1, 1);
