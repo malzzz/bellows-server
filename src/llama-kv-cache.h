@@ -194,6 +194,7 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    void set_n_pad_graph(uint32_t n) { n_pad_graph = n; }
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
@@ -298,6 +299,9 @@ private:
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
 
+
+    // the floor of n_kv that keeps the graph the same across batches; training rebuilds it every step
+    uint32_t n_pad_graph = 256;
     // SWA
     const uint32_t n_swa = 0;
 
