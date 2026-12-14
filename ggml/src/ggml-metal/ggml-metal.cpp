@@ -813,6 +813,18 @@ void ggml_backend_metal_capture_next_compute(ggml_backend_t backend) {
 
 // backend device
 
+// exported via get_proc_address so common/fit.cpp can tell a card with its own VRAM
+// (discrete AMD dGPU, eGPU) from a unified-memory iGPU (Apple Silicon, Intel iGPU)
+// without string-matching device names: every Metal device is named "MTL<n>" and
+// reports GGML_BACKEND_DEVICE_TYPE_GPU, only has_unified_memory separates them
+static bool ggml_backend_metal_device_is_discrete(ggml_backend_dev_t dev) {
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return false;
+    }
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props((ggml_metal_device_t) dev->context);
+    return !props_dev->has_unified_memory;
+}
+
 static const char * ggml_backend_metal_device_get_name(ggml_backend_dev_t dev) {
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
@@ -1675,6 +1687,9 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
 }
 
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_metal_device_is_discrete") == 0) {
+        return (void *)ggml_backend_metal_device_is_discrete;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_metal_comm_init;
     }
