@@ -2555,6 +2555,60 @@ static bool ggml_metal_type_is_ternary(enum ggml_type t) {
     return t == GGML_TYPE_TQ1_0 || t == GGML_TYPE_TQ2_0;
 }
 
+// Supported src0 types on wave64 (AMD Polaris/Vega) for mul_mat / mul_mat_id.
+static bool ggml_metal_supports_wave64_mul_mat_type(enum ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_F32:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_PQ2_0:
+        case GGML_TYPE_PTQ1_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Wave64 type and src1 precision gate mirroring ggml_metal_supports_mul_mat_op:
+// mm / mm_id support F32 and F16 src1 (except BF16 weights); mv accepts F16 src1 only for F16 x F16.
+static bool ggml_metal_supports_wave64_mul_mat_op(
+        const struct ggml_tensor * op,
+        bool src0_f16_has_mv,
+        bool mm_path) {
+    if (!ggml_metal_supports_wave64_mul_mat_type(op->src[0]->type)) {
+        return false;
+    }
+    if (op->src[1]->type == GGML_TYPE_F32) {
+        return true;
+    }
+    if (op->src[1]->type != GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16) {
+        return false;
+    }
+    return mm_path || (src0_f16_has_mv && op->src[0]->type == GGML_TYPE_F16);
+}
+
 static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tdst) {
     if (tsrc == GGML_TYPE_F8_E4M3) {
         return tdst == GGML_TYPE_F8_E4M3 ||
@@ -2576,6 +2630,7 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q1_0:
                 case GGML_TYPE_Q2_0:
+                case GGML_TYPE_PQ2_0:
                 case GGML_TYPE_Q4_0:
                 case GGML_TYPE_Q4_1:
                 case GGML_TYPE_Q5_0:
@@ -3270,6 +3325,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[0]->ne[0] >= 64 && op->src[1]->ne[1] > 8;
             // wave64 decode (experimental, opt-in): the width-parameterized mat-vec kernels.
             const bool decode =
+                wave64_decode && op->src[0]->ne[0] >= 32;
+            return (prefill || decode) &&
+                ggml_metal_supports_wave64_mul_mat_op(op, true, prefill);
         }
         case GGML_OP_MUL_MAT_ID: {
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
@@ -3300,6 +3358,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                         ggml_metal_op_mul_mat_id_use_mm(op, has_simdgroup_mm));
             }
             // wave64: mul_mv_id reuses the width-parameterized decode impls and the
+            // manual mm_id prefill uses virtual 32-wide indices; both stay gated on wave64_decode.
+            if (!wave64_decode || op->src[0]->ne[0] < 32) {
+                return false;
+            }
+            const bool mm_id =
+                TOSH_ENV("TOSH_W64_MMID_PREFILL_DISABLE") == NULL &&
+                ggml_metal_op_mul_mat_id_use_mm(op, use_mm_manual);
+            return ggml_metal_supports_wave64_mul_mat_op(op, false, mm_id);
         }
         case GGML_OP_CPY:
         case GGML_OP_DUP:
