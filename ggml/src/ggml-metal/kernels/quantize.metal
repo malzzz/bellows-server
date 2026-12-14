@@ -281,7 +281,8 @@ static void concat_copy(device const char * src, device char * dst, const int n,
     }
 
     constexpr int N = 16/sizeof(T);
-    typedef vec<T, N> T16;
+    // a bit copy: an 8- or 16-wide vector of a 16- or 8-bit type is not a Metal vector type, and AMD miscompiles it
+    typedef uint4 T16;
 
     device const T * x = (device const T *)src;
     device       T * y = (device       T *)dst;

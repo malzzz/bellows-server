@@ -369,6 +369,8 @@ llama_context::llama_context(
         }
     }
 
+    cparams.amd_prefill_decomposed = -1;
+
     // initialized later
     cparams.pipeline_parallel = false;
     cparams.training = false;
@@ -829,6 +831,33 @@ void llama_context::sched_reserve() {
     int n_input_tensors_tg = -1;
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+
+    // the decomposed AMD prefill holds whole score matrices; on a discrete card that cannot fit
+    // them, flash attention runs the same prefill in far less memory. Decided on the first real load.
+    if (cparams.amd_prefill_decomposed < 0 && !model.no_alloc()) {
+        cparams.amd_prefill_decomposed = 1;
+        if (cparams.flash_attn && getenv("TOSH_FA_AMD") != nullptr) {
+            std::vector<size_t> sizes(backend_ptrs.size(), 0);
+            graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), true, sizes.data());
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                auto is_discrete = reg ? (bool (*)(ggml_backend_dev_t))
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_device_is_discrete") : nullptr;
+                if (is_discrete == nullptr || !is_discrete(dev)) {
+                    continue;
+                }
+                size_t free = 0;
+                size_t total = 0;
+                ggml_backend_dev_memory(dev, &free, &total);
+                if (sizes[i] > free) {
+                    cparams.amd_prefill_decomposed = 0;
+                    LLAMA_LOG_INFO("%s: %s: decomposed prefill attention needs %zu MiB, %zu MiB free: using flash attention\n",
+                            __func__, ggml_backend_dev_name(dev), sizes[i] / (1024*1024), free / (1024*1024));
+                }
+            }
+        }
+    }
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {

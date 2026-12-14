@@ -104,7 +104,6 @@ export async function convertPdfToImage(
 		const [pdfjs, buffer] = await Promise.all([loadPdfjs(), getFileAsBuffer(file)]);
 		const doc = await pdfjs.getDocument({ data: buffer }).promise;
 		const pages: Promise<string>[] = [];
-		const scale = pdfDpiToScale(clampPdfDpi(dpi));
 
 		for (let i = 1; i <= doc.numPages; i++) {
 			const page = await doc.getPage(i);
