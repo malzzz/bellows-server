@@ -1519,6 +1519,13 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const 
         return common_chat_params_init_functionary_v3_2;
     }
 
+    // GLM-4-0414 - calls in the assistant header ("<|assistant|>name") and results as <|observation|> turns
+    if (src.find("<|observation|>") != std::string::npos && src.find("[gMASK]<sop>") != std::string::npos &&
+        src.find("message.get(\"metadata\"") != std::string::npos) {
+        LOG_DBG("Using specialized template: GLM-4-0414\n");
+        return common_chat_params_init_glm4;
+    }
+
     // Kimi K2 Thinking - uses unique tool call ID format: functions.<name>:<index>
     // Detection: template has "<|tool_calls_section_begin|>" and "functions." prefix in tool call IDs
     if (src.find("<|tool_calls_section_begin|>") != std::string::npos &&
