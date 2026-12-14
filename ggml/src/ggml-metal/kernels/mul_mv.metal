@@ -1212,6 +1212,8 @@ void kernel_mul_mv_ext_q4_f32_impl(
 
   //const short nxpsg = (32);
     const short nypsg = (32/nxpsg);
+    // wave64: derive the row split from the real simdgroup width, not a fixed 32
+    const short nypsg = (sgptg/nxpsg);
 
     const short tx = tiisg%nxpsg;
     const short ty = tiisg/nxpsg;
@@ -1318,6 +1320,7 @@ void kernel_mul_mv_ext_q4x4_f32_impl(
 
   //const short nxpsg = (32);
     const short nypsg = (32/nxpsg);
+    const short nypsg = (sgptg/nxpsg);
 
     const short tx = tiisg%nxpsg;
     const short ty = tiisg/nxpsg;
@@ -1476,6 +1479,7 @@ kernel void kernel_mul_mv_ext_q4_f32_disp(
     kernel_mul_mv_ext_q4_f32_impl<r1ptg, q_t, epb/4, deq_t4>(args, src0, src1, dst, tgpig, tiisg, sgitg);
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
         ushort  sgptg[[threads_per_simdgroup]]) {
+    kernel_mul_mv_ext_q4_f32_impl<r1ptg, q_t, epb/4, deq_t4>(args, src0, src1, dst, tgpig, tiisg, sgitg, sgptg);
 }
 
 template<short r1ptg, typename q_t, short epb, void (*deq_t4x4)(device const q_t *, short, thread float4x4 &)>
@@ -1491,6 +1495,7 @@ kernel void kernel_mul_mv_ext_q4x4_f32_disp(
     kernel_mul_mv_ext_q4x4_f32_impl<r1ptg, q_t, epb/16, deq_t4x4>(args, src0, src1, dst, tgpig, tiisg, sgitg);
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
         ushort  sgptg[[threads_per_simdgroup]]) {
+    kernel_mul_mv_ext_q4x4_f32_impl<r1ptg, nr0, q_t, epb/16, deq_t4x4>(args, src0, src1, dst, tgpig, tiisg, sgitg, sgptg);
 }
 
 typedef decltype(kernel_mul_mv_ext_q4_f32_disp  <2, block_q8_0, 32,  dequantize_q8_0_t4>) mul_mv_ext_q4_f32_t;
@@ -2003,13 +2008,7 @@ kernel void kernel_mul_mv_t_t_short(
 
 typedef decltype(kernel_mul_mv_t_t_short<half, half>) mul_mv_t_t_short_t;
 
-template [[host_name("kernel_mul_mv_f32_f32_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<float, float>;
-template [[host_name("kernel_mul_mv_f16_f32_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<half,  float>;
-template [[host_name("kernel_mul_mv_f16_f16_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<half,  half>;
 #if defined(GGML_METAL_HAS_BF16)
-template [[host_name("kernel_mul_mv_bf16_f32_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<bfloat, float>;
-template [[host_name("kernel_mul_mv_bf16_bf16_short")]] kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<bfloat, bfloat>;
-template [[host_name("kernel_mul_mv_f32_bf16_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<float,  bfloat>;
 #endif
 
 template<int nr0, typename args_t>
@@ -2064,8 +2063,6 @@ void kernel_mul_mv_q2_K_f32_impl(
             yl[i+24] = y4[i+96]; sumy[3] += yl[i+24];
         }
 
-        device const uint8_t  * sc = (device const uint8_t  *)x[ib].scales + 8*iq + is;
-        device const uint16_t * qs = (device const uint16_t *)x[ib].qs + 16 * iq + 4 * ir;
         // widen to int before the pointer math: short offsets into a device base miscompile on AMD
         device const uint8_t  * sc = (device const uint8_t  *)x[ib].scales + (8 * (int) iq + (int) is);
         device const uint16_t * qs = (device const uint16_t *)x[ib].qs + (16 * (int) iq + 4 * (int) ir);
@@ -5173,6 +5170,11 @@ void kernel_mul_mv_ext_q4_K_raw_f32_impl(
     const short nxpsg = FC_mul_mv_nxpsg;
 
     const short chpb  = 16;
+    const short nypsg = (sgptg/nxpsg);
+
+    const short tx = tiisg%nxpsg;
+    const short ty = tiisg/nxpsg;
+
     const int i01 = (tgpig.x*(nypsg*NSG) + nypsg*sgitg + ty)*nr0;
     const int i11 = tgpig.y*r1ptg;
     const int i1m = tgpig.z;
@@ -5540,6 +5542,11 @@ void kernel_mul_mv_ext_qK_hdr_f32_impl(
     const short nxpsg = FC_mul_mv_nxpsg;
 
     const short chpb  = 16;
+    const short nypsg = (sgptg/nxpsg);
+
+    const short tx = tiisg%nxpsg;
+    const short ty = tiisg/nxpsg;
+
     const int i01 = (tgpig.x*(nypsg*NSG) + nypsg*sgitg + ty)*nr0;
     const int i11 = tgpig.y*r1ptg;
     const int i1m = tgpig.z;
@@ -5657,6 +5664,8 @@ kernel void kernel_mul_mv_ext_qK_hdr_f32_disp(
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
         ushort  sgptg[[threads_per_simdgroup]]) {
+    kernel_mul_mv_ext_qK_hdr_f32_impl<r1ptg, nr0, q_t>(args, src0, src1, dst, tgpig, tiisg, sgitg, sgptg);
+}
 
 template [[host_name("kernel_mul_mv_ext_q5_K_hdr_f32_r1_2")]]       kernel mul_mv_ext_q4x4_f32_t kernel_mul_mv_ext_qK_hdr_f32_disp<2, 1, block_q5_K>;
 template [[host_name("kernel_mul_mv_ext_q5_K_hdr_f32_r1_2_nr0_2")]] kernel mul_mv_ext_q4x4_f32_t kernel_mul_mv_ext_qK_hdr_f32_disp<2, 2, block_q5_K>;
@@ -5787,6 +5796,94 @@ kernel void kernel_mul_mv_q6_K_f32_r4(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
 
     kernel_mul_mv_q6_K_f32_impl<4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+}
+
+[[host_name("kernel_mul_mv_qvk_q4_K_q6_K_q4_K_f32")]]
+kernel void kernel_mul_mv_qvk_q4_K_q6_K_q4_K_f32(
+        constant ggml_metal_kargs_mul_mv_qvk & args,
+        device const char * wq,
+        device const char * wv,
+        device const char * wk,
+        device const char * src,
+        device       char * dst_q,
+        device       char * dst_v,
+        device       char * dst_k,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    uint3 local = tgpig;
+
+    if (local.x < args.nwg_q) {
+        kernel_mul_mv_q4_K_f32_impl<2, constant ggml_metal_kargs_mul_mv &>(
+            args.q, wq, src, dst_q, nullptr, local, tiisg, sgitg);
+        return;
+    }
+
+    local.x -= args.nwg_q;
+    if (local.x < args.nwg_v) {
+        kernel_mul_mv_q6_K_f32_impl<2, constant ggml_metal_kargs_mul_mv &>(
+            args.v, wv, src, dst_v, nullptr, local, tiisg, sgitg);
+        return;
+    }
+
+    local.x -= args.nwg_v;
+    kernel_mul_mv_q4_K_f32_impl<4, constant ggml_metal_kargs_mul_mv &>(
+        args.k, wk, src, dst_k, nullptr, local, tiisg, sgitg);
+}
+
+[[host_name("kernel_mul_mv_qvk_q4_0_q4_0_q4_0_f32")]]
+kernel void kernel_mul_mv_qvk_q4_0_q4_0_q4_0_f32(
+        constant ggml_metal_kargs_mul_mv_qvk & args,
+        device const char * wq,
+        device const char * wv,
+        device const char * wk,
+        device const char * src,
+        device       char * dst_q,
+        device       char * dst_v,
+        device       char * dst_k,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    uint3 local = tgpig;
+
+    if (local.x < args.nwg_q) {
+        mul_vec_q_n_f32_impl<block_q4_0, N_R0_Q4_0, constant ggml_metal_kargs_mul_mv &>(
+            args.q, wq, src, dst_q, nullptr, local, tiisg, sgitg);
+        return;
+    }
+
+    local.x -= args.nwg_q;
+    if (local.x < args.nwg_v) {
+        mul_vec_q_n_f32_impl<block_q4_0, N_R0_Q4_0, constant ggml_metal_kargs_mul_mv &>(
+            args.v, wv, src, dst_v, nullptr, local, tiisg, sgitg);
+        return;
+    }
+
+    local.x -= args.nwg_v;
+    mul_vec_q_n_f32_impl<block_q4_0, N_R0_Q4_0, constant ggml_metal_kargs_mul_mv &>(
+        args.k, wk, src, dst_k, nullptr, local, tiisg, sgitg);
+}
+
+[[host_name("kernel_mul_mv_qvk_q2_K_q4_K_q2_K_f32")]]
+kernel void kernel_mul_mv_qvk_q2_K_q4_K_q2_K_f32(
+        constant ggml_metal_kargs_mul_mv_qvk & args,
+        device const char * wq, device const char * wv, device const char * wk, device const char * src,
+        device char * dst_q, device char * dst_v, device char * dst_k,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    uint3 local = tgpig;
+    if (local.x < args.nwg_q) {
+        kernel_mul_mv_q2_K_f32_impl<4, constant ggml_metal_kargs_mul_mv &>(args.q, wq, src, dst_q, nullptr, local, tiisg, sgitg);
+        return;
+    }
+    local.x -= args.nwg_q;
+    if (local.x < args.nwg_v) {
+        kernel_mul_mv_q4_K_f32_impl<2, constant ggml_metal_kargs_mul_mv &>(args.v, wv, src, dst_v, nullptr, local, tiisg, sgitg);
+        return;
+    }
+    local.x -= args.nwg_v;
+    kernel_mul_mv_q2_K_f32_impl<4, constant ggml_metal_kargs_mul_mv &>(args.k, wk, src, dst_k, nullptr, local, tiisg, sgitg);
 }
 
 [[host_name("kernel_mul_mv_iq3_xxs_f32_r8")]]

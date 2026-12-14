@@ -63,10 +63,19 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
-        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+        // turbo types store WHT-rotated keys and have no get_rows, while the indexer reads raw keys by rows:
+        // its cache takes q8_0 when every row slice stays block- and 4-byte-aligned, else f16
+        auto is_turbo = [](ggml_type t) {
+            return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0;
+        };
+        const ggml_type turbo_k = model.hparams.indexer_head_size % (2*ggml_blck_size(GGML_TYPE_Q8_0)) == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        const ggml_type idx_type_k = is_turbo(type_k) ? turbo_k : type_k;
+        const ggml_type idx_type_v = is_turbo(type_v) ? GGML_TYPE_F16 : type_v;
+
+        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, type_k = %s\n", __func__, kv_size, ggml_type_name(idx_type_k));
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, idx_type_k, idx_type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {}
