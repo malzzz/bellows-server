@@ -59,6 +59,7 @@ struct moe_info {
     double nextn_bank_mib = 0;  // the part of it in the MTP blocks, which load only with the head
     int    nextn_moe = 0;
     double max_tensor_mib = 0;  // one layer's largest expert tensor: a prefill slot
+    double max_fused_gate_up_mib = 0; // combined gate+up size when wave64 fuses them at load
     double embd_mib  = 0;       // token embeddings, kept in host memory
     double lazy_mib  = 0;       // read from the file on demand: page cache, never resident or locked in full
     double total_mib = 0;       // every tensor, across all shards
@@ -98,6 +99,18 @@ struct probe {
 double env_mib(const char * k, double d) {
     const char * v = getenv(k);
     return v ? atof(v) : d;
+}
+
+// Mirrors the models that call create_tensor_gate_up_exps() in src/models/*.cpp.
+static bool arch_fuses_gate_up(const std::string & arch) {
+    static constexpr const char * k_archs[] = {
+        "clover_moe", "cohere2moe", "deepseek2", "deepseek2-ocr",
+        "granite_swa", "hy_v3", "qwen35moe", "qwen3next", "qwen4exp", "xing4_0",
+    };
+    for (const char * a : k_archs) {
+        if (arch == a) return true;
+    }
+    return false;
 }
 
 // metadata comes from the first shard, tensors from every shard of a split model
@@ -172,6 +185,19 @@ moe_info read_moe_info(const char * path, llama_lazy_mode lazy) {
 
     const std::regex bank("^blk\\.([0-9]+)\\.ffn_(up|down|gate|gate_up)_exps\\.weight$");
     std::vector<double> layer_mib(mi.n_layer + 1, 0.0);
+    const bool check_gate_up = arch_fuses_gate_up(arch);
+    struct gate_up_pair {
+        double    gate_mib   = 0;
+        double    up_mib     = 0;
+        ggml_type gate_type  = GGML_TYPE_COUNT;
+        ggml_type up_type    = GGML_TYPE_COUNT;
+        size_t    gate_shard = 0;
+        size_t    up_shard   = 0;
+        int64_t   gate_ne[4] = { 0, 0, 0, 0 };
+        int64_t   up_ne[4]   = { 0, 0, 0, 0 };
+        bool      has_fused  = false;
+    };
+    std::vector<gate_up_pair> pair_info(check_gate_up ? mi.n_layer + 1 : 0);
     for (size_t f = 0; f < paths.size(); ++f) {
         gguf_context * gs = f == 0 ? g : gguf_init_from_file(paths[f].c_str(), gp);
         if (gs == nullptr) {
@@ -197,10 +223,40 @@ moe_info read_moe_info(const char * path, llama_lazy_mode lazy) {
             mi.bank_mib += mib;
             mi.max_tensor_mib = std::max(mi.max_tensor_mib, mib);
             const int il = std::stoi(m[1]);
+            if (il >= 0 && il < (int) layer_mib.size()) {
+                layer_mib[il] += mib;
+                if (check_gate_up) {
+                    const std::string kind = m[2];
+                    auto & p = pair_info[il];
+                    if (kind == "gate_up") {
+                        p.has_fused = true;
+                    } else if (kind == "gate" || kind == "up") {
+                        const int64_t * ne = gguf_get_tensor_ne(gs, i);
+                        if (ne != nullptr) {
+                            double & dst_mib     = kind == "gate" ? p.gate_mib   : p.up_mib;
+                            ggml_type & dst_type = kind == "gate" ? p.gate_type  : p.up_type;
+                            size_t & dst_shard   = kind == "gate" ? p.gate_shard : p.up_shard;
+                            int64_t * dst_ne     = kind == "gate" ? p.gate_ne    : p.up_ne;
+                            dst_mib   = mib;
+                            dst_type  = gguf_get_tensor_type(gs, i);
+                            dst_shard = f;
+                            dst_ne[0] = ne[0]; dst_ne[1] = ne[1]; dst_ne[2] = ne[2]; dst_ne[3] = ne[3];
+                        }
+                    }
+                }
+            }
         }
         if (gs != g) gguf_free(gs);
     }
     gguf_free(g);
+    for (const auto & p : pair_info) {
+        if (!p.has_fused && p.gate_mib > 0 && p.up_mib > 0 &&
+            p.gate_type == p.up_type && p.gate_shard == p.up_shard &&
+            p.gate_ne[0] == p.up_ne[0] && p.gate_ne[1] == p.up_ne[1] &&
+            p.gate_ne[2] == p.up_ne[2] && p.gate_ne[3] == 1 && p.up_ne[3] == 1) {
+            mi.max_fused_gate_up_mib = std::max(mi.max_fused_gate_up_mib, p.gate_mib + p.up_mib);
+        }
+    }
     for (int il = std::max(0, n_trunk); il < (int) layer_mib.size(); ++il) {
         if (layer_mib[il] <= 0) continue;
         mi.nextn_bank_mib += layer_mib[il];
@@ -791,6 +847,19 @@ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
         p.mlock = "required";
     }
 
+    // Wave64 Metal fuses separate gate/up expert tensors into one bank unless disabled,
+    // so the 3 prefill upload slots (matching llama_tosh_dmoe_budget's 3 * bank_max heuristic)
+    // see the combined tensor size at runtime when load_mode avoids mmap on CPU.
+    const char * simd_width = getenv("TOSH_METAL_SIMD_WIDTH");
+    const bool gate_up_fused = simd_width != nullptr && strcmp(simd_width, "64") == 0 &&
+                               getenv("TOSH_MOE_GATE_UP_DISABLE") == nullptr;
+    const double max_slot_mib = gate_up_fused
+        ? std::max(mi.max_tensor_mib, mi.max_fused_gate_up_mib)
+        : mi.max_tensor_mib;
+    const double slots = 3.0*max_slot_mib;   // prefill uploads (dmoe/dmoe_bounded never mmap)
+    const bool legacy_uses_mmap =
+        params.load_mode == LLAMA_LOAD_MODE_MMAP || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
+    const double legacy_slots = legacy_uses_mmap ? 3.0*mi.max_tensor_mib : slots;
     const double overhead = env_mib("TOSH_DMOE_OVERHEAD_MIB", 64);
     const double weights_full = full[0].second.ok ? full[0].second.model : mi.bank_mib;
     const bool weights_fit = weights_full + 512.0 <= p.vram_free_mib;
@@ -859,6 +928,7 @@ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
                 }
             c.kv_mib = pr.context; c.compute_mib = pr.compute;
             const double host_legacy = mi.bank_mib*c.ncmoe/std::max(1, mi.n_moe) + p.host_weights_mib + 1024.0;
+            c.need_vram_mib = (c.valid ? c.private_mib : full_priv - mi.bank_mib + legacy_slots) + R;
             c.need_host_mib = c.valid ? host_legacy : mi.bank_mib + p.host_weights_mib + 1024.0;
             const bool host_ok = runtime ? p.host_pressure != "CRITICAL" && host_legacy <= p.effective_mib :
                                  hi.available_mib <= 0 || host_legacy + HOST_MARGIN_MIB <= hi.available_mib;
