@@ -2712,6 +2712,22 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
+        // a surviving checkpoint at this point already holds the state of the same prefix, e.g. the one just restored
+        {
+            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+            auto & ckpts = slot.prompt.checkpoints;
+            for (auto it = ckpts.begin(); it != ckpts.end(); ++it) {
+                const auto & cur = **it;
+                if (cur.n_tokens == n_tokens_new && cur.pos_min == pos_min && cur.pos_max == pos_max) {
+                    // only the task mark changes, so the prompt cache may keep sharing it
+                    const_cast<common_prompt_checkpoint &>(cur).id_task = id_task;
+                    ckpts.splice(ckpts.end(), ckpts, it);
+                    SLT_TRC(slot, "kept context checkpoint at n_tokens = %" PRId64 "\n", n_tokens_new);
+                    return;
+                }
+            }
+        }
+
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
