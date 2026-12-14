@@ -80,6 +80,8 @@ add_library(${TARGET}
     download.h
     fit.cpp
     fit.h
+    tosh-plan.cpp
+    tosh-plan.h
     file-lock.cpp
     file-lock.h
     hf-cache.cpp

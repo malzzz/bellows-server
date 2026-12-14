@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-hparams.h"
 #include "llama-impl.h"
+#include "llama-tosh-dmoe.h"
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -2182,6 +2184,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    llama_tosh_dmoe_init(layers, hparams);
+
     if (use_mmap_buffer) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
@@ -3739,6 +3743,7 @@ const llama_vocab * llama_model_get_vocab(const llama_model * model) {
 }
 
 void llama_model_free(llama_model * model) {
+    llama_tosh_dmoe_shutdown();
     delete model;
 }
 

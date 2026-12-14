@@ -1,7 +1,11 @@
 #include "llama-graph.h"
+#ifdef TOSH_ENABLE_DYNAMIC_MOE
+#include "tosh-dmoe.h"
+#endif
 
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "llama-tosh-dmoe.h"
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
@@ -2007,9 +2011,14 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids,
           ggml_tensor * slots,
-                 bool   cached) const {
-    ggml_tensor * w_s = get_weight_scale(w);
-    ggml_tensor * x_s = get_input_scale(w);
+                 bool   cached,
+                 bool   scaled) const {
+    ggml_tensor * w_s = scaled ? get_weight_scale(w) : nullptr;
+    ggml_tensor * x_s = scaled ? get_input_scale(w)  : nullptr;
+    if (!scaled && ggml_needs_scale(w->type)) {
+        // a type that cannot go without a scale takes a unit one, the caller applies the real one
+        w_s = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1), 1.0f);
+    }
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
@@ -2565,6 +2574,78 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
         selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
     }
+    ggml_tensor * expert_ids = selected_experts;
+
+    // the bank scales, looked up before mixed execution swaps the banks for its arenas, which have none
+    ggml_tensor * gate_up_s = gate_up_exps ? get_weight_scale(gate_up_exps) : nullptr;
+    ggml_tensor * down_s    = down_exps    ? get_weight_scale(down_exps)    : nullptr;
+
+    // mixed execution: resident experts run from the VRAM arena, the rest on the host
+#ifdef TOSH_ENABLE_DYNAMIC_MOE
+    const llama_tosh_dmoe_layer * dmoe_bank = dmoe;
+    bool dmoe_shape_ok = false;
+    if (dmoe != nullptr) {
+        const bool plain_swiglu = type_op == LLM_FFN_SILU && (il < 0 || hparams.swiglu_clamp_exp[il] <= 1e-6f);
+        const bool oai  = type_op == LLM_FFN_SWIGLU_OAI_MOE;
+        const bool gelu = type_op == LLM_FFN_GELU && (gate_exps || gate_up_exps);
+        const bool banks_ok = gate_up_exps ? (!up_exps && !gate_up_exps_b) : (up_exps && gate_exps);
+        // the host applies a fused bank's per-expert gate/up scale, the GPU rows take it by expert id and the
+        // down scale follows the join; any other weight or input scale keeps the layer off mixed execution
+        bool scales_ok = (!gate_exps || !get_weight_scale(gate_exps)) && (!up_exps || !get_weight_scale(up_exps));
+        for (ggml_tensor * w : { up_exps, gate_exps, gate_up_exps, down_exps }) {
+            scales_ok = scales_ok && (w == nullptr || get_input_scale(w) == nullptr);
+        }
+        for (const auto & [w_s, w] : { std::make_pair(gate_up_s, gate_up_exps), std::make_pair(down_s, down_exps) }) {
+            scales_ok = scales_ok && (w_s == nullptr || (ggml_is_vector(w_s) && w_s->ne[0] == w->ne[2]));
+        }
+        if (!dmoe_shape_ok || n_tokens > TOSH_DMOE_MAX_TOKENS) {
+            dmoe = nullptr;
+        }
+    }
+    // a batch too wide for mixed execution still tells the residency policy what it routed
+    if (dmoe_bank != nullptr && dmoe == nullptr && n_tokens > TOSH_DMOE_MAX_TOKENS && llama_tosh_dmoe_observe_prefill()) {
+        ggml_build_forward_expand(gf, ggml_tosh_dmoe_observe(ctx0, selected_experts, il));
+    }
+    // and on a GPU-sized batch its rarely routed, non-resident experts run on the host
+    ggml_tensor * dmoe_wide = nullptr;
+    if (dmoe_bank != nullptr && dmoe == nullptr && dmoe_shape_ok && llama_tosh_dmoe_rare_rows() > 0 &&
+        n_tokens >= llama_tosh_dmoe_wide_min_tokens() && n_tokens <= TOSH_DMOE_WIDE_MAX_TOKENS) {
+        ggml_tensor * cur_2d = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+        dmoe_wide = ggml_tosh_dmoe_publish_wide(ctx0, cur_2d, selected_experts, dmoe_bank->residency, il,
+                llama_tosh_dmoe_rare_rows(), llama_tosh_dmoe_rare_tail());
+        cb(dmoe_wide, "ffn_moe_dmoe_wide", il);
+        expert_ids = dmoe_wide;
+    }
+    ggml_tensor * dmoe_slots = nullptr;
+    if (dmoe != nullptr) {
+        ggml_tensor * cur_2d = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+        dmoe_slots = ggml_tosh_dmoe_publish(ctx0, cur_2d, selected_experts, dmoe->residency, il);
+        cb(dmoe_slots, "ffn_moe_dmoe_slots", il);
+        expert_ids = dmoe_slots;
+        if (gate_up_exps) {
+            gate_up_exps = dmoe->arena_gate;
+        } else {
+            up_exps   = dmoe->arena_up;
+            gate_exps = dmoe->arena_gate;
+        }
+        down_exps  = dmoe->arena_down;
+    }
+#else
+    GGML_UNUSED(dmoe);
+#endif
+#ifdef TOSH_ENABLE_DYNAMIC_MOE
+    const bool dmoe_mixed = dmoe_slots != nullptr || dmoe_wide != nullptr;
+#else
+    const bool dmoe_mixed = false;
+#endif
+
+    // a per-expert scale [n_expert] picked by the routed ids: [1, n_expert_used, n_tokens]
+    const auto expert_scale = [&](ggml_tensor * w_s, ggml_tensor * ids) {
+        ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, w_s->ne[0], 1);
+        s = ggml_repeat_4d(ctx0, s, 1, w_s->ne[0], ids->ne[1], 1);
+        return ggml_get_rows(ctx0, s, ids);
+    };
+
 
     if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
@@ -2603,8 +2684,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
+#ifdef TOSH_ENABLE_DYNAMIC_MOE
     // benchmark only: the expert GEMMs use random ids, the router above is not changed
-    if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
+    // (mixed execution has published the router ids already, so it keeps them)
+    if (cparams.moe_random_routing && !dmoe_mixed && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
         // fused top-k kernels write the router ids together with the weights, so keep the ids alive until here
         // the empty get_rows is skipped by the backends, it only adds this dependency
         ggml_build_forward_expand(gf, ggml_get_rows(ctx0, weights, ggml_view_2d(ctx0, selected_experts, 0, n_tokens, selected_experts->nb[1], 0)));
@@ -2621,7 +2704,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    // mixed execution already places every expert, so the MoE cache stays out of it
+    const llama_moe_cache_lookup cache = moe_cache == nullptr || dmoe_mixed ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
@@ -2640,8 +2724,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
+            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached, !dmoe_mixed); // [n_ff*2, n_expert_used, n_tokens]
             cb(gate_up, "ffn_moe_gate_up", il);
+
+            if (dmoe_mixed && gate_up_s) {
+                gate_up = ggml_mul(ctx0, gate_up, expert_scale(gate_up_s, ids));
+                cb(gate_up, "ffn_moe_gate_up_scaled", il);
+            }
 
             if (gate_up_exps_b) {
                 gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, ids);
@@ -2655,7 +2744,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(up, "ffn_moe_up", il);
         } else {
             // separate gate and up path
-            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached, !dmoe_mixed); // [n_ff, n_expert_used, n_tokens]
             cb(up, "ffn_moe_up", il);
 
             if (up_exps_b) {
@@ -2664,7 +2753,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             if (gate_exps) {
-                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached, !dmoe_mixed); // [n_ff, n_expert_used, n_tokens]
                 cb(cur, "ffn_moe_gate", il);
             } else {
                 cur = up;
@@ -2774,7 +2863,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, !dmoe_mixed); // [n_embd, n_expert_used, n_tokens]
         cb(experts, "ffn_moe_down", il);
 
         if (amax_src1.scale_s) {
@@ -2785,11 +2874,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     };
 
     ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
+        build_experts(cur, selected_experts, dmoe_mixed ? expert_ids : nullptr, !dmoe_mixed) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
                 }, &build_experts);
+
+#ifdef TOSH_ENABLE_DYNAMIC_MOE
+    if (dmoe_slots != nullptr) {
+        experts = ggml_tosh_dmoe_join(ctx0, experts, dmoe_slots, il);
+        cb(experts, "ffn_moe_dmoe_join", il);
+    }
+    if (dmoe_wide != nullptr) {
+        experts = ggml_tosh_dmoe_join_wide(ctx0, experts, dmoe_wide, il);
+        cb(experts, "ffn_moe_dmoe_join_wide", il);
+    }
+#endif
+    // with mixed execution the host rows join without the down scale, so every row takes it here
+    if (dmoe_mixed && down_s) {
+        experts = ggml_mul(ctx0, experts, expert_scale(down_s, selected_experts));
+        cb(experts, "ffn_moe_down_scaled", il);
+    }
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);

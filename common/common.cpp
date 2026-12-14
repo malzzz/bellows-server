@@ -8,6 +8,7 @@
 #include "../src/llama-ext.h"
 
 #include "fit.h"
+#include "tosh-plan.h"
 #include "log.h"
 #include "llama.h"
 #include "sampling.h"

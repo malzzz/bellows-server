@@ -12,6 +12,16 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#ifdef TOSH_ENABLE_DYNAMIC_MOE
+#include "tosh-dmoe.h"
+#else
+static inline bool   tosh_dmoe_compact(void) { return false; }
+static inline float  tosh_dmoe_token_decay(void) { return 0.0f; }
+static inline void   tosh_dmoe_set_chunk_rows(const int32_t *, const float *, int) {}
+static inline void   tosh_dmoe_note_time(int, int64_t) {}
+static inline void   tosh_dmoe_timeline(int, int, double, double) {}
+static inline double tosh_dmoe_host_seconds(void) { return 0.0; }
+#endif
 
 #include <assert.h>
 #include <limits.h>
@@ -1195,6 +1205,11 @@ struct ggml_backend_sched_expert_ids {
 
     // per-expert row counts of the chunk for the compact upload of the prefetch path
     const struct ggml_tensor * chunk_rows_ids = nullptr;
+    std::vector<int32_t>       chunk_ids;
+    std::vector<int32_t>       chunk_rows;
+    std::vector<float>         chunk_tail;
+};
+
 struct ggml_backend_sched_split {
     int backend_id;
     int i_start;
@@ -2313,8 +2328,50 @@ static void ggml_backend_sched_prefetch_expert(ggml_backend_sched_t sched, struc
     }
     if (input == NULL || !ggml_backend_sched_is_host_weight(input) || !sched->hv_tensor_requires_copy[hash_id(input)]) {
         return;
+    ggml_backend_t split_backend = sched->backends[split->backend_id];
     const ggml_tensor * ids = node->src[2];
     const int64_t n_expert = input->ne[2];
+    const bool compact = tosh_dmoe_compact();
+    if (!(compact || ids->ne[0]*ids->ne[1] >= 2*n_expert) ||
+        !ggml_backend_sched_prefetch_init(sched, split_backend, ggml_nbytes(input))) {
+        return;
+    }
+
+    if (compact) {
+        // the chunk's routing decides which experts the upload carries
+        ggml_backend_sched_expert_ids & st = *sched->expert_ids;
+        ggml_backend_t ids_backend;
+        struct ggml_tensor * ids_tensor = ggml_backend_sched_expert_ids_src(sched, split, node, &ids_backend);
+        if (ids_tensor != st.chunk_rows_ids) {
+            const int64_t t_wait = ggml_time_us();
+            const double tl_wait = tosh_dmoe_host_seconds();
+            st.chunk_ids.resize(ggml_nbytes(ids_tensor) / sizeof(int32_t));
+            ggml_backend_tensor_get_async(ids_backend, ids_tensor, st.chunk_ids.data(), 0, ggml_nbytes(ids_tensor));
+            ggml_backend_synchronize(ids_backend);
+            const int64_t t_count = ggml_time_us();
+            tosh_dmoe_note_time(0, t_count - t_wait);
+            tosh_dmoe_timeline(0, -1, tl_wait, tosh_dmoe_host_seconds());
+            st.chunk_rows.assign(n_expert, 0);
+            st.chunk_tail.assign(n_expert, 0.0f);
+            const float decay = tosh_dmoe_token_decay();
+            float w = 1.0f;
+            for (int64_t i1 = ids_tensor->ne[1] - 1; i1 >= 0; i1--, w *= decay) {
+                for (int64_t i0 = 0; i0 < ids_tensor->ne[0]; i0++) {
+                    const int32_t id = st.chunk_ids[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
+                    if (id < 0) {
+                        continue;   // a row the host computes
+                    }
+                    GGML_ASSERT(id < n_expert);
+                    st.chunk_rows[id]++;
+                    st.chunk_tail[id] += w;
+                }
+            }
+            st.chunk_rows_ids = ids_tensor;
+            tosh_dmoe_note_time(3, ggml_time_us() - t_count);
+        }
+        tosh_dmoe_set_chunk_rows(st.chunk_rows.data(), st.chunk_tail.data(), (int) n_expert);
+    }
+
     const int slot = sched->prefetch_cur;
     sched->prefetch_cur = (sched->prefetch_cur + 1) % sched->prefetch_n_slots;
     // wait for the previous user of this slot to finish computing
@@ -2328,10 +2385,31 @@ static void ggml_backend_sched_prefetch_expert(ggml_backend_sched_t sched, struc
     sched->expert_slot_saved_data   = input_cpy->data;
     input_cpy->buffer = sched->prefetch_slots[slot];
     input_cpy->data   = ggml_backend_buffer_get_base(sched->prefetch_slots[slot]);
+    const int64_t t_up = compact ? ggml_time_us() : 0;
+    const double tl_up = compact ? tosh_dmoe_host_seconds() : 0.0;
     ggml_backend_tensor_set_async(sched->prefetch_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+    if (compact) {
+        tosh_dmoe_set_chunk_rows(nullptr, nullptr, 0);
+        tosh_dmoe_note_time(1, ggml_time_us() - t_up);
+        tosh_dmoe_timeline(3, -1, tl_up, tosh_dmoe_host_seconds());
+    }
     ggml_backend_event_record(sched->prefetch_ready[slot], sched->prefetch_backend);
     ggml_backend_event_wait(split_backend, sched->prefetch_ready[slot]);
     sched->expert_slot = slot;
+}
+
+// Dynamic MoE leaves the rows with a negative id to the host and the bounded host cache holds the bytes
+// of the banks, so with either of them the used experts are copied here instead of in the copy callback
+static bool ggml_backend_sched_copy_experts_tosh(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input, struct ggml_tensor * input_cpy) {
+    if ((!tosh_dmoe_compact() && !tosh_hostcache_on()) || split->graph.n_nodes == 0) {
+        return false;
+    }
+    struct ggml_tensor * node = split->graph.nodes[0];
+    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != input_cpy) {
+        return false;
+    }
+
+    ggml_backend_t split_backend = sched->backends[split->backend_id];
     const int64_t n_expert   = input->ne[2];
     const size_t expert_size = input->nb[2];
 
@@ -2355,6 +2433,42 @@ static void ggml_backend_sched_prefetch_expert(ggml_backend_sched_t sched, struc
         for (int64_t i1 = 0; i1 < ids_tensor->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids_tensor->ne[0]; i0++) {
                 int32_t id = st.ids[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
+                if (id < 0 && tosh_dmoe_compact()) {
+                    continue;   // a row the host computes
+                }
+                GGML_ASSERT(id >= 0 && id < n_expert);
+                ggml_bitset_set(st.used_ids.data(), id);
+            }
+        }
+
+        st.prev_ids_tensor = ids_tensor;
+    }
+
+    if (id == n_expert) {
+        return true;   // every row runs on the host
+    }
+    int32_t first_id = id;
+    int32_t last_id = first_id;
+
+    for (++id; id < n_expert; ++id) {
+        if (!ggml_bitset_get(st.used_ids.data(), id)) {
+            continue;
+        }
+
+        if (id == last_id + 1) {
+            last_id = id;
+            continue;
+        }
+
+        copy_experts(first_id, last_id);
+
+        first_id = id;
+        last_id = id;
+    }
+    copy_experts(first_id, last_id);
+    return true;
+}
+
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
@@ -2491,6 +2605,10 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
+
+    // routing ids read by an earlier graph are stale, their tensors may hold new data
+    sched->expert_ids->prev_ids_tensor = nullptr;
+    sched->expert_ids->chunk_rows_ids  = nullptr;
 
     int prev_backend_id = -1;
 
