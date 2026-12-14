@@ -1065,6 +1065,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_m
     return res;
 }
 
+// the mxfp4 mat-vec reads its values from a table on cards without unified memory
+static bool ggml_metal_mxfp4_lut(ggml_metal_library_t lib, ggml_type type) {
+    static const bool disabled = TOSH_ENV("TOSH_MXFP4_LUT_DISABLE") != nullptr;
+    return type == GGML_TYPE_MXFP4 && !disabled &&
+        !ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_unified_memory;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nxpsg, int r1ptg, int nr0) {
     char base[256];
     char name[256];
@@ -2254,6 +2261,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     }
 
     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_metal_tname_pair(lib, tsrc0, tsrc1), ggml_type_name(tsrc1), suffix);
+    const bool mxfp4_lut = ggml_metal_mxfp4_lut(lib, tsrc0);
+    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_nw=%d_a4=%d_a8=%d_al=%d_lut=%d", base, nsg, ne12, r2, r3, nw, row4, row8, align, mxfp4_lut);
 
     if (TOSH_ENV("TOSH_SWEEP_DEBUG") != nullptr) {
         fprintf(stderr, "SWEEP pipeline = %s (nsg=%d nr0=%d)\n", name, nsg, nr0);
@@ -2271,6 +2280,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         ggml_metal_cv_set_bool (cv, row4,           FC_MUL_MV + 6);
         ggml_metal_cv_set_bool (cv, row8,           FC_MUL_MV + 7);
         ggml_metal_cv_set_bool (cv, align,          FC_MUL_MV + 8);
+        ggml_metal_cv_set_bool (cv, mxfp4_lut,      FC_MUL_MV + 10);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -2522,6 +2532,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_MXFP4;
                 nr0 = N_R0_MXFP4;
+                smem = ggml_metal_mxfp4_lut(lib, tsrc0) ? 32*sizeof(float) : 0;
             } break;
         case GGML_TYPE_NVFP4:
             {
@@ -2732,6 +2743,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     const bool id_skip = op->src[2] != nullptr && op->src[2]->op == GGML_OP_TOSH_DMOE_PUBLISH;
 
     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s%s", ggml_metal_tname_pair(lib, tsrc0, tsrc1), ggml_type_name(tsrc1), suffix, id_w64 ? "_w64" : "");
+    const bool mxfp4_lut = ggml_metal_mxfp4_lut(lib, tsrc0);
+    snprintf(name, 256, "%s_nsg=%d_nw=%d_a4=%d_a8=%d_al=%d_sk=%d_lut=%d", base, nsg, nw, row4, row8, align, id_skip, mxfp4_lut);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2746,6 +2759,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         ggml_metal_cv_set_bool (cv, row8, FC_MUL_MV + 7);
         ggml_metal_cv_set_bool (cv, align, FC_MUL_MV + 8);
         ggml_metal_cv_set_bool (cv, id_skip, FC_MUL_MV + 9);
+        ggml_metal_cv_set_bool (cv, mxfp4_lut, FC_MUL_MV + 10);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

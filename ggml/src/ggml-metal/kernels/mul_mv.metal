@@ -4,6 +4,9 @@
 constant bool  FC_mul_mv_align [[function_constant(FC_MUL_MV + 8)]];
 // ids of a mixed expert layer mark host-run experts with -1
 constant bool  FC_mul_mv_id_skip [[function_constant(FC_MUL_MV + 9)]];
+// AMD discrete cards decode mxfp4 faster through the value table than with the fp16 bit trick
+constant bool  FC_mul_mv_mxfp4_lut_def [[function_constant(FC_MUL_MV + 10)]];
+constant bool  FC_mul_mv_mxfp4_lut = is_function_constant_defined(FC_mul_mv_mxfp4_lut_def) && FC_mul_mv_mxfp4_lut_def;
 
 // The 22-, 34-, 98-, 110- and 210-byte blocks leave every other one two bytes short of a word,
 // and a dword read there is undefined on a card that requires natural alignment. The constant
@@ -5214,6 +5217,8 @@ void kernel_mul_mv_mxfp4_f32_impl(
     const short ix = tiisg/2;  // 0...NG-1
     const short it = tiisg%2;  // 0 or 1
 
+    threadgroup float * shmem_f32 = (threadgroup float *) shmem;
+    if (FC_mul_mv_mxfp4_lut) {
         shmem_f32[tiisg] = kvalues_mxfp4_f[tiisg%16];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -5236,6 +5241,18 @@ void kernel_mul_mv_mxfp4_f32_impl(
         FOR_UNROLL (short row = 0; row < NR0; row++) {
             device const block_mxfp4 & xb = x[row*ns01 + ib];
             device const uint8_t     * q2 = (device const uint8_t *)(xb.qs + 8*it);
+
+            if (FC_mul_mv_mxfp4_lut) {
+                float4 acc1 = yl[0]*float4(shmem_f32[q2[0] &  0x0F], shmem_f32[q2[1] &  0x0F], shmem_f32[q2[2] &  0x0F], shmem_f32[q2[3] &  0x0F]);
+                float4 acc2 = yl[1]*float4(shmem_f32[q2[0] >> 4   ], shmem_f32[q2[1] >> 4   ], shmem_f32[q2[2] >> 4   ], shmem_f32[q2[3] >> 4   ]);
+                float4 acc3 = yl[2]*float4(shmem_f32[q2[4] &  0x0F], shmem_f32[q2[5] &  0x0F], shmem_f32[q2[6] &  0x0F], shmem_f32[q2[7] &  0x0F]);
+                float4 acc4 = yl[3]*float4(shmem_f32[q2[4] >> 4   ], shmem_f32[q2[5] >> 4   ], shmem_f32[q2[6] >> 4   ], shmem_f32[q2[7] >> 4   ]);
+
+                acc1 = (acc1 + acc3) + (acc2 + acc4);
+
+                sumf[row] += e8m0_to_fp32(xb.e) * ((acc1[0] + acc1[1]) + (acc1[2] + acc1[3]));
+                continue;
+            }
 
             // blocks are 17 bytes, so the 8 quant bytes are only byte aligned: read the aligned words that cover them
             // and funnel-shift. the third word is read only when needed so no word past the block end is touched
