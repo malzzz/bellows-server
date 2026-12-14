@@ -1738,6 +1738,15 @@ json oaicompat_chat_params_parse(
     if (body.contains("reasoning_effort")) {
         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
+        // clients spell the levels many ways: one the template does not know goes to the usual name
+        std::transform(reasoning_effort.begin(), reasoning_effort.end(), reasoning_effort.begin(), ::tolower);
+        if (std::find(levels.begin(), levels.end(), reasoning_effort) == levels.end()) {
+            if (reasoning_effort == "off" || reasoning_effort == "minimal" || reasoning_effort == "disabled" || reasoning_effort == "false") {
+                reasoning_effort = "none";
+            } else if (reasoning_effort == "max" || reasoning_effort == "maximum") {
+                reasoning_effort = "high";
+            }
+        }
         if (reasoning_effort == "none" || reasoning_effort == "off") {
             inputs.enable_thinking = false;
             // Some models use reasoning_effort = none and some throw an exception, so check the model's list of effort levels first

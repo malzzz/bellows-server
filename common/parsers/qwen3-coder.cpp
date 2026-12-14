@@ -193,7 +193,9 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
             // stop the content before them
             auto content_end = (p.literal("\n\n") + starts) | (p.literal("\n") + starts) | starts;
 
-            return generation_prompt + (reasoning << p.content(p.until(content_end)) << p.repeat(tool_calls, min_calls, 1));
+            auto content = p.required_preamble(p.content(p.until(content_end)), "<tool_call>", inputs,
+                                                supports_reasoning ? "<think>" : "", supports_reasoning ? "</think>" : "");
+            return generation_prompt + (reasoning << content << p.repeat(tool_calls, min_calls, 1));
         }
 
         // Content only parser
