@@ -365,7 +365,7 @@ struct cmd_params {
     std::vector<bool>                no_op_offload;
     std::vector<bool>                no_host;
     std::vector<bool>                repack;
-    std::vector<size_t>              fit_params_target;
+    std::vector<int64_t>             fit_params_target;
     std::vector<uint32_t>            fit_params_min_ctx;
     ggml_numa_strategy               numa;
     int                              reps;
@@ -440,7 +440,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -v, --verbose                               verbose output\n");
     printf("  --progress                                  print test progress indicators\n");
     printf("  --no-warmup                                 skip warmup runs before benchmarking\n");
-    printf("  -fitt, --fit-target <MiB>                   fit model to device memory with this margin per device in MiB (default: off)\n");
+    printf("  -fitt, --fit-target <MiB|auto>              fit model to device memory with this margin per device in MiB or 'auto' (default: off)\n");
     printf("  -fitc, --fit-ctx <n>                        minimum ctx size for --fit-target (default: 0)\n");
     if (llama_supports_rpc()) {
         printf("  -rpc, --rpc <rpc_servers>                   register RPC devices (comma separated)\n");
@@ -1034,7 +1034,19 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = string_split<std::string>(argv[i], split_delim);
                 for (const auto & v : p) {
-                    params.fit_params_target.push_back(std::stoull(v));
+                    if (v == "auto") {
+                        params.fit_params_target.push_back(-1);
+                    } else {
+                        const int64_t val = std::stoll(v);
+                        if (val < 0) {
+                            invalid_param = true;
+                            break;
+                        }
+                        params.fit_params_target.push_back(val);
+                    }
+                }
+                if (invalid_param) {
+                    break;
                 }
             } else if (arg == "-fitc" || arg == "--fit-ctx") {
                 if (++i >= argc) {
@@ -1207,7 +1219,7 @@ struct cmd_params_instance {
     bool               no_op_offload;
     bool               no_host;
     bool               repack;
-    size_t             fit_target;
+    int64_t            fit_target;
     uint32_t           fit_min_ctx;
 
     llama_model_params to_llama_mparams() const {
@@ -1474,7 +1486,7 @@ struct test {
     bool                     no_op_offload;
     bool                     no_host;
     bool                     repack;
-    size_t                   fit_target;
+    int64_t                  fit_target;
     uint32_t                 fit_min_ctx;
     int                      n_prompt;
     int                      n_gen;
@@ -2319,7 +2331,9 @@ int llama_bench(int argc, char ** argv) {
             mparams.tensor_buft_overrides = fit_overrides.data();
             cparams.n_ctx                 = 0;
 
-            std::vector<size_t> margins(llama_max_devices(), inst.fit_target * 1024 * 1024);
+            const bool   fit_auto   = inst.fit_target < 0;
+            const size_t margin_mib = fit_auto ? 1024 : static_cast<size_t>(inst.fit_target);
+            std::vector<size_t> margins(llama_max_devices(), margin_mib * 1024 * 1024);
 
             // fit at least the requested minimum context size, not just the tokens the benchmark processes
             uint32_t n_ctx_needed = std::max<uint32_t>(inst.n_prompt + inst.n_gen + inst.n_depth, inst.fit_min_ctx);
@@ -2331,7 +2345,9 @@ int llama_bench(int argc, char ** argv) {
                 margins.data(),
                 inst.fit_min_ctx,
                 nullptr,
-                params.verbose ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+                params.verbose ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+                /*fit_target_explicit=*/ !fit_auto && inst.fit_target != cmd_params_defaults.fit_params_target[0],
+                /*n_ubatch_explicit=*/ true); // bench keeps inst.n_ubatch fixed so reported results match the requested config
        }
 
         // keep the same model between tests when possible

@@ -1688,6 +1688,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("physical maximum batch size (default: %d)", params.n_ubatch),
         [](common_params & params, int value) {
             params.n_ubatch = value;
+            params.n_ubatch_explicit = true;
         }
     ).set_env("LLAMA_ARG_UBATCH"));
     add_opt(common_arg(
@@ -2939,9 +2940,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         { "-fitt", "--fit-target" }, "MiB0,MiB1,MiB2,...",
         string_format("target margin per device for --fit, comma-separated list of values, "
-            "single value is broadcast across all devices, default: %zu", params.fit_params_target[0]/(1024*1024)),
+            "single value is broadcast across all devices, or 'auto', default: %zu", params.fit_params_target[0]/(1024*1024)),
         [](common_params & params, const std::string & value) {
             std::string arg_next = value;
+            if (arg_next == "auto") {
+                params.fit_params_target_explicit = false;
+                std::fill(params.fit_params_target.begin(), params.fit_params_target.end(), 1024ull * 1024 * 1024);
+                return;
+            }
+            params.fit_params_target_explicit = true;
 
             // split string by , and /
             const std::regex regex{ R"([,/]+)" };

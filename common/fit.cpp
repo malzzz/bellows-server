@@ -7,6 +7,7 @@
 
 #include "../src/llama-ext.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <stdexcept>
@@ -28,6 +29,35 @@ enum common_layer_fraction_t {
 class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+bool common_fit_is_macos_discrete_metal(ggml_backend_dev_t dev) {
+#ifdef __APPLE__
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return false;
+    }
+    // no string matching on the device name: every Metal device is "MTL<n>" and reports
+    // GGML_BACKEND_DEVICE_TYPE_GPU, so ask the Metal backend whether the card has its own
+    // VRAM (discrete/eGPU) or shares host memory (iGPU / Apple Silicon)
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg == nullptr) {
+        return false;
+    }
+    auto is_discrete = (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(
+        reg, "ggml_backend_metal_device_is_discrete");
+    return is_discrete != nullptr && is_discrete(dev);
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
+int64_t common_fit_dgpu_margin_mib(ggml_backend_dev_t dev) {
+    struct ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    const int64_t total_mib = (int64_t) (props.memory_total / (1024*1024));
+    // 4% of the card, clamped: small dGPUs keep a 320 MiB floor, large eGPUs get up to 768 MiB
+    return std::clamp(total_mib / 25, (int64_t) 320, (int64_t) 768);
+}
 
 // RAII: send llama logs below min_level to the debug log
 struct common_fit_log_scope {
@@ -212,7 +242,8 @@ common_memory_reports common_measure_memory(common_params & params) {
     {
         auto mparams_fit = mparams;
         auto cparams_fit = cparams;
-        common_fit_apply(params, mparams_fit, cparams_fit);
+        auto params_fit  = params; // the dGPU cascade may trim n_ubatch; a measurement must not mutate the caller's params
+        common_fit_apply(params_fit, mparams_fit, cparams_fit);
         res.info_max = common_fit_measure(paths_model, &mparams_fit, &cparams_fit, &res.n_ctx_train, &res.n_ctx_max, log_level);
     }
 
@@ -264,7 +295,8 @@ common_device_memory_data_vec common_get_device_memory_data(
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
-        size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, enum ggml_log_level log_level) {
+        size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, enum ggml_log_level log_level,
+        bool fit_target_explicit, bool n_ubatch_explicit, uint32_t * out_full_ngl) {
     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         throw common_params_fit_exception("automatic fitting is not implemented for --split-mode tensor");
     }
@@ -349,6 +381,10 @@ static void common_params_fit_impl(
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
     dmds_t dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+    const uint32_t full_ngl = hp_ngl + hp_nsk + 1;
+    if (out_full_ngl != nullptr) {
+        *out_full_ngl = full_ngl;
+    }
 
     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
     const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
@@ -374,6 +410,23 @@ static void common_params_fit_impl(
     } else {
         for (size_t id = 0; id < nd; id++) {
             margins.push_back(margins_s[id]);
+        }
+    }
+
+    constexpr int64_t UPSTREAM_DEFAULT_TARGET_MIB = 1024;
+
+    for (size_t id = 0; id < nd; id++) {
+        if (common_fit_is_macos_discrete_metal(devs[id])) {
+            // Only the untouched upstream default is calibrated, and only when the user did not
+            // pass --fit-target: an explicit target is a contract and is never rewritten.
+            if (!fit_target_explicit && margins[id] == UPSTREAM_DEFAULT_TARGET_MIB * MiB) {
+                const int64_t prev_mib  = margins[id] / MiB;
+                const int64_t margin_mib = common_fit_dgpu_margin_mib(devs[id]);
+                margins[id] = margin_mib * MiB;
+                LOG_INF("%s: macOS dGPU (%s): calibrating default fit target %" PRId64 " -> %" PRId64 " MiB\n",
+                        __func__, ggml_backend_dev_name(devs[id]),
+                        prev_mib, margin_mib);
+            }
         }
     }
 
@@ -570,6 +623,47 @@ static void common_params_fit_impl(
     }
     if (mparams->tensor_buft_overrides && (mparams->tensor_buft_overrides->pattern || mparams->tensor_buft_overrides->buft)) {
         throw common_params_fit_exception("model_params::tensor_buft_overrides already set by user, abort");
+    }
+
+    const bool is_single_dgpu = (nd == 1 && common_fit_is_macos_discrete_metal(devs[0]));
+    if (is_single_dgpu && !n_ubatch_explicit && projected_free_per_device[0] < margins[0]) {
+        const uint32_t orig_ubatch         = cparams->n_ubatch;
+        const int64_t  orig_projected_free = projected_free_per_device[0];
+
+        auto trial_fits = [&]() -> bool {
+            llama_model_params mparams_copy = *mparams;
+            mparams_copy.n_gpu_layers = static_cast<int32_t>(full_ngl);
+
+            dmds_t trial_dmd = common_get_device_memory_data_impl(
+                paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            add_extra_memory(trial_dmd);
+
+            const int64_t proj_used = trial_dmd[0].mb.total();
+            const int64_t proj_free = trial_dmd[0].free - proj_used;
+            projected_free_per_device[0] = proj_free;
+            return proj_free >= margins[0];
+        };
+
+        // Trim n_ubatch (512 -> 256 -> 128) to shrink the compute scratch buffer before spilling
+        // transformer layers to CPU. An explicit -ub/--ubatch-size is never trimmed.
+        for (uint32_t u : { 256u, 128u }) {
+            if (cparams->n_ubatch > u) {
+                const uint32_t prev_u = cparams->n_ubatch;
+                cparams->n_ubatch = u;
+                LOG_INF("%s: dGPU cascade: trimming n_ubatch %u -> %u\n", __func__, prev_u, u);
+                if (trial_fits()) {
+                    LOG_INF("%s: dGPU cascade succeeded! All %u layers stay on GPU (n_ubatch=%u, free=%" PRId64 " >= %" PRId64 " MiB)\n",
+                            __func__, full_ngl, cparams->n_ubatch, projected_free_per_device[0] / MiB, margins[0] / MiB);
+                    mparams->n_gpu_layers = static_cast<int32_t>(full_ngl);
+                    return;
+                }
+            }
+        }
+
+        // Cascade did not fit all layers: restore exact pre-cascade state so Step 3
+        // computes layer offloading from accurate VRAM and ubatch baselines.
+        cparams->n_ubatch            = orig_ubatch;
+        projected_free_per_device[0] = orig_projected_free;
     }
 
     // step 3: iteratively fill the back to front with "dense" layers
@@ -986,11 +1080,15 @@ enum common_params_fit_status common_fit_params(
         size_t * margins,
         uint32_t n_ctx_min,
         const common_fit_extra_model * extra,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        bool fit_target_explicit,
+        bool n_ubatch_explicit,
+        uint32_t * out_full_ngl) {
     const int64_t t0_us = llama_time_us();
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level,
+            fit_target_explicit, n_ubatch_explicit, out_full_ngl);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_exception & e) {
         LOG_WRN("%s: not fitting params to free device memory: %s; continuing with the parameters as given\n", __func__, e.what());

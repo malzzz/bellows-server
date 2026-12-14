@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "llama.h"
 
 #include <string>
@@ -22,6 +23,14 @@ struct common_fit_extra_model {
     bool shares_model;
 };
 
+// true when dev is a macOS Metal device with its own VRAM (discrete AMD dGPU, eGPU);
+// false for unified-memory iGPUs (Apple Silicon, Intel iGPU) and non-Metal backends
+bool common_fit_is_macos_discrete_metal(ggml_backend_dev_t dev);
+
+// margin in MiB that --fit leaves free on a discrete macOS GPU: 4% of the card's VRAM,
+// clamped to [320, 768] MiB so small cards keep a floor and large eGPUs get a fair share
+int64_t common_fit_dgpu_margin_mib(ggml_backend_dev_t dev);
+
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state
@@ -36,7 +45,11 @@ common_params_fit_status common_fit_params(
                              size_t * margins,               // margins of memory to leave per device in bytes
                            uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
        const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
-                     ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
+                     ggml_log_level   log_level,             // minimum log level to print during fitting, lower levels go to debug log
+                     bool             fit_target_explicit = false, // margins were set by the user (--fit-target): never recalibrated
+                     bool             n_ubatch_explicit   = false, // n_ubatch was set by the user (-ub): never trimmed by the fit
+                     uint32_t       * out_full_ngl        = nullptr // if non-null, receives the full-GPU layer count (hp_ngl + hp_nsk + 1)
+);
 
 // print estimated memory to stdout
 void common_fit_print(

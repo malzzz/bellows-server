@@ -1260,9 +1260,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
-void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
+bool common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, uint32_t * out_full_ngl) {
     if (!params.fit_params) {
-        return;
+        return true;
     }
 
     COM_TRC("%s", "fitting params to device memory ...\n");
@@ -1289,13 +1289,23 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
+    const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
         params.fit_params_target.data(),
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
-        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+        params.fit_params_target_explicit,
+        params.n_ubatch_explicit,
+        out_full_ngl);
+
+    // a resume fits these params again: keep the trimmed size instead of trimming it further
+    if (cparams.n_ubatch != (uint32_t) params.n_ubatch) {
+        params.n_ubatch          = cparams.n_ubatch;
+        params.n_ubatch_explicit = true;
+    }
+    return status == COMMON_PARAMS_FIT_STATUS_SUCCESS;
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
