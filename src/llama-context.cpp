@@ -3361,6 +3361,18 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+        // only the looped layers of Inkling read one expert weight in several MUL_MAT_ID nodes, so no other
+        // model pays for this walk. the scheduler copies the device weights of the graph's inputs: find those
+        // read by several MUL_MAT_ID nodes
+        std::unordered_set<const ggml_tensor *> seen;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node->op == GGML_OP_MUL_MAT_ID && !seen.insert(node->src[0]).second) {
+                copy_experts.shared.insert(node->src[0]);
+            }
+        }
+    }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
@@ -3396,12 +3408,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    // Later loop passes can select different experts from the same device copy.
-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
-        return false;
-    }
-
     const ggml_tensor * ids = node->src[2];
     if (ggml_nelements(ids) == 0) {
         return true;
@@ -3422,6 +3428,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 GGML_ASSERT(id >= 0 && id < n_expert);
                 st.used[id] = true;
             }
+        }
+
+        if (st.shared.count(dst)) {
+            st.used.assign(n_expert, true);
         }
 
         st.ids = ids;

@@ -2626,6 +2626,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * down_s    = down_exps    ? get_weight_scale(down_exps)    : nullptr;
 
     // mixed execution: resident experts run from the VRAM arena, the rest on the host
+    const llama_tosh_dmoe_layer * dmoe = llama_tosh_dmoe_layer_of(gate_exps ? gate_exps : gate_up_exps, il);
 #ifdef TOSH_ENABLE_DYNAMIC_MOE
     const llama_tosh_dmoe_layer * dmoe_bank = dmoe;
     bool dmoe_shape_ok = false;
@@ -2633,6 +2634,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         const bool plain_swiglu = type_op == LLM_FFN_SILU && (il < 0 || hparams.swiglu_clamp_exp[il] <= 1e-6f);
         const bool oai  = type_op == LLM_FFN_SWIGLU_OAI_MOE;
         const bool gelu = type_op == LLM_FFN_GELU && (gate_exps || gate_up_exps);
+        const bool situ = type_op == LLM_FFN_SITU && (gate_exps || gate_up_exps);
         const bool banks_ok = gate_up_exps ? (!up_exps && !gate_up_exps_b) : (up_exps && gate_exps);
         // the host applies a fused bank's per-expert gate/up scale, the GPU rows take it by expert id and the
         // down scale follows the join; any other weight or input scale keeps the layer off mixed execution
@@ -2642,6 +2644,34 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         for (const auto & [w_s, w] : { std::make_pair(gate_up_s, gate_up_exps), std::make_pair(down_s, down_exps) }) {
             scales_ok = scales_ok && (w_s == nullptr || (ggml_is_vector(w_s) && w_s->ne[0] == w->ne[2]));
+        }
+        dmoe_shape_ok = banks_ok && down_exps && scales_ok && !weight_before_ffn &&
+            (plain_swiglu || oai || gelu || situ) &&
+            llama_tosh_dmoe_accept(dmoe, oai ? 1 : gelu ? 2 : situ ? 3 : 0,
+                                   oai ? 1.702f : situ ? hparams.situ_beta : 0.0f,
+                                   oai ? 7.0f : situ ? hparams.situ_linear_beta : 0.0f,
+                                   gate_exps_b != nullptr, up_exps_b != nullptr, gate_up_s);
+        // the join runs on the GPU, so the GPU must multiply every expert bank of the layer at this batch size
+        // (a bank of a type it cannot run stays on the host, and the layer with it)
+        if (dmoe_shape_ok) {
+            ggml_backend_buffer_t buf = dmoe->arena_down->buffer;
+            ggml_backend_dev_t dev = buf ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
+            ggml_init_params ip = { 16*ggml_tensor_overhead(), nullptr, true };
+            ggml_context * tmp = dev ? ggml_init(ip) : nullptr;
+            dmoe_shape_ok = tmp != nullptr;
+            ggml_tensor * ids = tmp ? ggml_new_tensor_2d(tmp, GGML_TYPE_I32, n_expert_used, n_tokens) : nullptr;
+            for (ggml_tensor * w : { dmoe->arena_gate, dmoe->arena_up, dmoe->arena_down }) {
+                if (w == nullptr || !dmoe_shape_ok) {
+                    continue;
+                }
+                ggml_tensor * b = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, w->ne[0], w == dmoe->arena_down ? n_expert_used : 1, n_tokens);
+                // as the graph runs it: a type that needs a scale gets a unit one (see build_lora_mm_id)
+                ggml_tensor * w_s = ggml_needs_scale(w->type) ? ggml_new_tensor_1d(tmp, GGML_TYPE_F32, 1) : nullptr;
+                dmoe_shape_ok = ggml_backend_dev_supports_op(dev, ggml_mul_mat_id_ext(tmp, w, b, ids, w_s, nullptr));
+            }
+            if (tmp) {
+                ggml_free(tmp);
+            }
         }
         if (!dmoe_shape_ok || n_tokens > TOSH_DMOE_MAX_TOKENS) {
             dmoe = nullptr;
@@ -3428,6 +3458,27 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
 
+    // the indexed bias as a dense F16 mask, for flash attention on a device that does not take the bias
+    auto dense_bias_mask = [&]() {
+        ggml_tensor * table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
+        ggml_tensor * dense = ggml_get_rows(ctx0, table, bias_idxs);
+        dense = ggml_reshape_4d(ctx0, dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
+
+        ggml_tensor * mask = nullptr;
+        if (kq_mask->type == GGML_TYPE_F16) {
+            // converted while permuted and added in F16, so no F32 copy of the whole bias is materialized;
+            // the mask holds 0/-inf and the bias is clipped, so this matches the F32 add rounded to F16
+            dense = ggml_cast(ctx0, ggml_permute(ctx0, dense, 2, 0, 1, 3), GGML_TYPE_F16);
+            cb(dense, "kq_b", il);
+            mask = ggml_add(ctx0, dense, kq_mask);
+        } else {
+            dense = ggml_cont(ctx0, ggml_permute(ctx0, dense, 2, 0, 1, 3));
+            cb(dense, "kq_b", il);
+            mask = ggml_cast(ctx0, ggml_add(ctx0, dense, kq_mask), GGML_TYPE_F16);
+        }
+        cb(mask, "kq_mask_rel_pos", il);
+        return mask;
+    };
     ggml_tensor * cur;
 
     // AMD FA wins decode, while the decomposed graph wins long prefill for the

@@ -1307,6 +1307,8 @@ struct ggml_backend_sched {
     ggml_backend_event_t prefetch_free[GGML_SCHED_MAX_PREFETCH_SLOTS];
     bool prefetch_used[GGML_SCHED_MAX_PREFETCH_SLOTS];
     int prefetch_cur;
+    bool * split_expert_shared; // [n_splits] the split's first MUL_MAT_ID weight is also read by another split, see ggml_backend_sched_mark_shared_experts
+    int split_expert_shared_cap;
 
     // slot the current split's expert tensor was uploaded to, -1 if none, and the copy that points at it
     int expert_slot;
@@ -1561,6 +1563,8 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 }
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
+static void ggml_backend_sched_mark_shared_experts(ggml_backend_sched_t sched);
+
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
     sched->n_splits = 0;
@@ -2153,6 +2157,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < sched->n_splits; ++i) {
         sched->splits[i].graph.uid = ggml_graph_next_uid();
     }
+
+    // the splits only change here, so the shared weights are found once per split graph and not on every compute
+    if (sched->prefetch_experts || tosh_dmoe_compact() || tosh_hostcache_on()) {
+        ggml_backend_sched_mark_shared_experts(sched);
+    }
 }
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
@@ -2330,6 +2339,36 @@ static struct ggml_tensor * ggml_backend_sched_expert_ids_src(ggml_backend_sched
     return node->src[2];
 }
 
+// one pass over the splits each time the graph is split: flag the splits whose first MUL_MAT_ID weight is read by more than one split
+static void ggml_backend_sched_mark_shared_experts(ggml_backend_sched_t sched) {
+    if (sched->split_expert_shared_cap < sched->n_splits) {
+        free(sched->split_expert_shared);
+        sched->split_expert_shared     = (bool *) malloc(sched->n_splits * sizeof(bool));
+        sched->split_expert_shared_cap = sched->n_splits;
+    }
+    memset(sched->split_expert_shared, 0, sched->n_splits * sizeof(bool));
+
+    std::unordered_map<const ggml_tensor *, int> n_splits_reading; // weight copy -> number of splits with a MUL_MAT_ID reading it
+    for (int i = 0; i < sched->n_splits; i++) {
+        const struct ggml_cgraph & g = sched->splits[i].graph;
+        std::vector<const ggml_tensor *> seen; // the distinct weights this split reads, to count a split once
+        for (int k = 0; k < g.n_nodes; k++) {
+            const ggml_tensor * w = g.nodes[k]->op == GGML_OP_MUL_MAT_ID ? g.nodes[k]->src[0] : NULL;
+            if (w == NULL || std::find(seen.begin(), seen.end(), w) != seen.end()) {
+                continue;
+            }
+            seen.push_back(w);
+            n_splits_reading[w]++;
+        }
+    }
+    for (int i = 0; i < sched->n_splits; i++) {
+        const struct ggml_cgraph & g = sched->splits[i].graph;
+        if (g.n_nodes > 0 && g.nodes[0]->op == GGML_OP_MUL_MAT_ID) {
+            sched->split_expert_shared[i] = n_splits_reading[g.nodes[0]->src[0]] > 1;
+        }
+    }
+}
+
 // with a large batch virtually every expert is used, so instead of waiting for the routing ids,
 // upload the full tensor through the prefetch backend and let the copy overlap compute of the previous split;
 // it waits for its slot instead of the split backend, so it is queued before the other inputs of the split
@@ -2348,6 +2387,12 @@ static void ggml_backend_sched_prefetch_expert(ggml_backend_sched_t sched, struc
         }
     }
     if (input == NULL || !ggml_backend_sched_is_host_weight(input) || !sched->hv_tensor_requires_copy[hash_id(input)]) {
+        return;
+    }
+
+    // a weight read by the MUL_MAT_ID of several splits (the looped layers of Inkling) is copied once for the graph:
+    // the prefetch only fills a temporary slot, so the later splits would read an empty copy; use the regular path
+    if (sched->split_expert_shared != NULL && sched->split_expert_shared[split - sched->splits]) {
         return;
     }
 
@@ -2446,6 +2491,15 @@ static bool ggml_backend_sched_copy_experts_tosh(ggml_backend_sched_t sched, str
     ggml_backend_t ids_backend;
     struct ggml_tensor * ids_tensor = ggml_backend_sched_expert_ids_src(sched, split, node, &ids_backend);
 
+    // a weight read by the MUL_MAT_ID of several splits (the looped layers of Inkling) is copied once for the graph,
+    // and the later splits route to experts not known yet: copy every expert
+    if (sched->split_expert_shared != NULL && sched->split_expert_shared[split - sched->splits]) {
+        st.used_ids.assign(ggml_bitset_size(n_expert), 0);
+        for (int64_t e = 0; e < n_expert; e++) {
+            ggml_bitset_set(st.used_ids.data(), e);
+        }
+        st.prev_ids_tensor = nullptr;
+    } else if (ids_tensor != st.prev_ids_tensor) {
         st.ids.resize(ggml_nbytes(ids_tensor) / sizeof(int32_t));
         ggml_backend_tensor_get_async(ids_backend, ids_tensor, st.ids.data(), 0, ggml_nbytes(ids_tensor));
         ggml_backend_synchronize(ids_backend);
@@ -2947,6 +3001,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->hv_tensor_backend_ids);
     free(sched->hv_tensor_copies);
     free(sched->hv_tensor_requires_copy);
+    free(sched->split_expert_shared);
     free(sched->node_backend_ids);
     free(sched->leaf_backend_ids);
     free(sched->prev_node_backend_ids);

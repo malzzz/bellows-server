@@ -71,6 +71,11 @@ struct moe_info {
     // recurrent state of one sequence, every recurrent layer: what a hybrid model's checkpoint holds
     double recr_elems = 0;
     int    n_split   = 1;
+    // passes over the same layers share their expert banks: mixed execution keeps one arena per pass,
+    // and measured slower than the classic split
+    bool   looped    = false;
+    int    loop_start = 0, loop_end = 0; // the layers the passes repeat
+    bool   gated     = false;   // mixed execution reads each layer's bank through its gate (or fused gate/up)
     std::string error;          // the model's metadata could not be read completely
 };
 
@@ -132,6 +137,11 @@ moe_info read_moe_info(const char * path, llama_lazy_mode lazy) {
     mi.n_expert    = get_u32(arch + ".expert_count");
     mi.n_used      = get_u32(arch + ".expert_used_count");
     mi.n_ctx_train = get_u32(arch + ".context_length");
+    mi.looped      = get_u32(arch + ".loop.count") > 1;
+    if (mi.looped) {
+        mi.loop_start = get_u32(arch + ".loop.start");
+        mi.loop_end   = get_u32(arch + ".loop.end");
+    }
     // sliding-window layers: heads x (key + value) per token, over the window
     auto u32_or = [&](const std::string & k, int d) { const int64_t id = gguf_find_key(g, k.c_str()); return id < 0 ? d : (int) gguf_get_val_u32(g, id); };
     mi.n_swa = u32_or(arch + ".attention.sliding_window", 0);
@@ -222,6 +232,7 @@ moe_info read_moe_info(const char * path, llama_lazy_mode lazy) {
             }
             mi.bank_mib += mib;
             mi.max_tensor_mib = std::max(mi.max_tensor_mib, mib);
+            if (m.str(2) == "gate" || m.str(2) == "gate_up") mi.gated = true;
             const int il = std::stoi(m[1]);
             if (il >= 0 && il < (int) layer_mib.size()) {
                 layer_mib[il] += mib;
@@ -360,7 +371,21 @@ const char * experts_pattern() {
     return "\\.ffn_(up|down|gate|gate_up)_exps\\.weight$";
 }
 
+// the layers whose experts the classic split moves to the host, in order: a looped model moves the layers its passes
+// repeat last, since their experts are read once per pass
+std::vector<int> host_expert_layers(const moe_info & mi) {
+    std::vector<int> order;
+    for (int pass = 0; pass < 2; ++pass) {
         for (int il = 0; il < mi.n_layer; ++il) {
+            const bool repeated = mi.looped && il >= mi.loop_start && il < mi.loop_end;
+            if (repeated == (pass == 1)) {
+                order.push_back(il);
+            }
+        }
+    }
+    return order;
+}
+
 probe run_probe(const common_params & params, int n_ctx, ggml_type kv, int ub, bool experts_on_host, int ncmoe) {
     probe p;
     llama_model_params   mp = common_model_params_to_llama(const_cast<common_params &>(params));
@@ -680,6 +705,7 @@ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
     }
     std::string force = (strcmp(mode_env, "1") == 0 || strcmp(mode_env, "auto") == 0) ? "" : mode_env;
     // nodmoe: auto without mixed execution, the retry after the expert bank could not be locked
+    bool no_dmoe = force == "nodmoe";
     if (no_dmoe) force.clear();
 
     tosh_plan p;
@@ -692,6 +718,11 @@ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
         mi.n_moe    -= mi.nextn_moe;
         mi.nextn_bank_mib = 0;
         mi.nextn_moe      = 0;
+    }
+    // a model mixed execution cannot run is planned as under auto, even when it was asked for
+    if (mi.looped || !mi.gated) {
+        no_dmoe = true;
+        if (force == "dmoe") force.clear();
     }
     p.n_split = mi.n_split; p.model_mib = mi.total_mib; p.warm_floor_mib = mi.warm_floor_mib;
     if (!mi.error.empty()) {
@@ -754,6 +785,7 @@ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
     dmoe_built = true;
 #endif
     std::vector<std::pair<ggml_type, probe>> full;
+    std::vector<probe> full_gpu;
     auto probe_kv = [&](size_t k) {
         for (int u = 0; u < 3; ++u) dm[k][u] = run_probe(params, p.n_ctx, kvs[k], ubs[u], true, 0);
         int uf = -1;
@@ -763,6 +795,10 @@ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
         f.model += mi.bank_mib;
         f.host_model = std::max(0.0, f.host_model - mi.bank_mib);
         full.push_back({ kvs[k], f });
+        // with the experts on the host the GPU holds a copy of each repeated layer's experts until its last pass,
+        // so the whole model on the GPU is measured as it is
+        full_gpu.push_back(mi.looped ? run_probe(params, p.n_ctx, kvs[k], ub_full, false, 0) : f);
+        if (!full_gpu.back().ok) full_gpu.back() = f;
     };
     for (size_t k = 0; k < kvs.size(); ++k) probe_kv(k);
     bool turbo_probed = false;
@@ -876,6 +912,9 @@ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
     auto evaluate = [&](double R) {
         p.candidates.clear();
         p.reserve_mib = R;
+        for (size_t k = 0; k < full.size(); ++k) {
+            const ggml_type kv = full[k].first;
+            const probe & pr = full_gpu[k];
             tosh_plan_candidate c;
             c.name = std::string("full_gpu+") + kv_name(kv); c.mode = "full_gpu"; c.kv = kv; c.ubatch = ub_full;
             c.private_mib = pr.model + pr.context + pr.compute;
@@ -917,15 +956,29 @@ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
             }
         }
         // legacy: the fewest layers of experts on the host that leave the reserve
+        for (size_t k = 0; k < full.size(); ++k) {
+            const ggml_type kv = full[k].first;
+            const probe & pr = full[k].second;
             tosh_plan_candidate c;
             c.name = std::string("legacy+") + kv_name(kv); c.mode = "legacy_offload"; c.kv = kv; c.ubatch = ub_full;
             const double per_layer = mi.bank_mib/std::max(1, mi.n_moe);
             const double full_priv = pr.model + pr.context + pr.compute;
+            const int max_host = (int) host_expert_layers(mi).size();
+            // the layers a looped model does not repeat leave no copy held across passes, so while only they go to
+            // the host the whole-GPU measure holds; past them the measure with every expert on the host does
+            const int n_unrepeated = mi.looped ? mi.n_layer - (mi.loop_end - mi.loop_start) : 0;
+            for (int pass = mi.looped ? 0 : 1; pass < 2 && !c.valid; ++pass) {
+                const probe & base = pass == 0 ? full_gpu[k] : pr;
+                const double base_priv = base.model + base.context + base.compute;
+                const int n_max = pass == 0 ? n_unrepeated : max_host;
+                for (int n = 1; n <= n_max && base.ok; ++n) {
+                    const double priv = base_priv - n*per_layer + legacy_slots;
                     if (p.vram_free_mib - priv >= R) {
                         c.ncmoe = n; c.private_mib = priv; c.free_mib = p.vram_free_mib - priv; c.valid = true;
                         break;
                     }
                 }
+            }
             c.kv_mib = pr.context; c.compute_mib = pr.compute;
             const double host_legacy = mi.bank_mib*c.ncmoe/std::max(1, mi.n_moe) + p.host_weights_mib + 1024.0;
             c.need_vram_mib = (c.valid ? c.private_mib : full_priv - mi.bank_mib + legacy_slots) + R;
@@ -1287,6 +1340,9 @@ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
     } else if (p.mode == "legacy_offload") {
         // the host share is sized as anonymous memory, as with the expert bank
         if (params.load_mode == LLAMA_LOAD_MODE_AUTO) params.load_mode = LLAMA_LOAD_MODE_NONE;
+        const std::vector<int> order = host_expert_layers(mi);
+        for (int i = 0; i < p.ncmoe && i < (int) order.size(); ++i) {
+            pattern_store().push_back(llm_ffn_block_regex(order[i], LLM_FFN_EXPS_REGEX));
             add_override(params, pattern_store().back().c_str());
         }
         setenv("GGML_SCHED_PREFETCH_EXPERTS", "1", 0);

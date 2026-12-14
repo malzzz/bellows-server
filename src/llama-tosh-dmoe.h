@@ -24,6 +24,10 @@ struct llama_tosh_dmoe_layer {
 void llama_tosh_dmoe_init(std::vector<llama_layer> & layers, const llama_hparams & hparams);
 
 // Whether the host executor can run this layer's experts: act 0 is silu, 1 swiglu_oai(alpha, limit), 2 gelu,
+// 3 situ(beta, linear beta), the gate/up biases the graph adds must be the ones copied at load, and a fused
+// bank may carry one gate/up scale per expert.
+bool llama_tosh_dmoe_accept(const llama_tosh_dmoe_layer * dl, int act, float alpha, float limit, bool gate_b, bool up_b,
+                            const ggml_tensor * gate_up_s);
 
 // Whether wide batches report their routing to the residency policy.
 bool llama_tosh_dmoe_observe_prefill();
@@ -47,3 +51,5 @@ void llama_tosh_dmoe_context_closed();
 // Stops the host executor and the residency policy before the model's buffers go away.
 void llama_tosh_dmoe_shutdown();
 
+// The mixed-execution state for layer `il`, whose gate bank is `gate_exps`, or null.
+const llama_tosh_dmoe_layer * llama_tosh_dmoe_layer_of(const ggml_tensor * gate_exps, int il);

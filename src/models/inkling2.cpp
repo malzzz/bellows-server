@@ -1,7 +1,29 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
+// the Metal backend on a 64-lane GPU (AMD GCN/Vega) does not run a mul_mat with few columns, which would put whole
+// layers on the CPU; the graph avoids those shapes only there, every other device keeps the plain form.
+// the width is measured by the Metal backend when it opens the device, see ggml-metal-device.m
+static bool inkling2_wave64() {
+    const char * simd_width = getenv("TOSH_METAL_SIMD_WIDTH");
+    return simd_width != nullptr && strcmp(simd_width, "64") == 0;
+}
+
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
+    // an early looped GGUF layout (arch inkling2 with num_loops, every pass listed in block_count) is not the
+    // inkling2_loop layout: its loop tensors are named differently, so say so instead of failing on a missing blk.N
+    uint32_t n_loops = 0;
+    if (arch == LLM_ARCH_INKLING2 && ml.get_key(LLM_KV_NUM_LOOPS, n_loops, false)) {
+        throw std::runtime_error(format(
+                "inkling2: this file stores a looped model (num_loops = %u) in a layout that is not supported; "
+                "use an inkling2_loop file (loop.start, loop.end and loop.count keys, only the physical blocks in block_count), "
+                "for example the Unsloth Inkling-2-Mini GGUFs from the repository root or from Mainline_Support/, not from Old_Support/", n_loops));
+    }
+
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_QK_CLIP,           hparams.f_qk_clip);
     ml.get_key(LLM_KV_ATTN_RES_BLOCK_SIZE,         hparams.attn_res_block_size);
@@ -202,7 +224,19 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
-    return ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
+    if (!inkling2_wave64()) {
+        return ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
+    }
+
+    // the weighted sum over the blocks as mul + sum_rows, one query at a time: a mul_mat with so few columns (n_blocks)
+    // is not run by the wave64 Metal backend and forces a CPU split in every layer
+    ggml_tensor * out = nullptr;
+    for (int64_t q = 0; q < scores->ne[1]; ++q) {
+        ggml_tensor * sq = ggml_view_3d(ctx0, scores, 1, scores->ne[0], n_tokens, scores->nb[0], scores->nb[2], q*scores->nb[1]);
+        ggml_tensor * w  = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, ggml_mul(ctx0, states, sq)))); // [1, n_embd, n_tokens]
+        out = out ? ggml_concat(ctx0, out, w, 0) : w;
+    }
+    return out;
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
@@ -373,7 +407,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+        // on a wave64 device both operands are zero-padded to 64 columns: the Metal backend does not run a mul_mat with
+        // fewer (n_relative is 16), which would put the bias projection of every layer on the CPU
+        const int64_t n_pad = inkling2_wave64() ? std::max<int64_t>(0, 64 - (int64_t) hparams.n_relative) : 0;
+        ggml_tensor * bias = ggml_mul_mat(ctx0,
+                ggml_pad(ctx0, layer.attn_rel_bias, n_pad, 1, 0, 0),
+                n_pad > 0 ? ggml_pad(ctx0, Rcur, n_pad, 0, 0, 0) : Rcur);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));

@@ -25,6 +25,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <sys/mman.h>
 #include <pthread.h>
@@ -38,10 +39,14 @@
 #define DMOE_PAUSE() do {} while (0)
 #endif
 
+// by layer: the passes of a looped model read the same expert banks, each with its own arena and residency
+static std::unordered_map<int, llama_tosh_dmoe_layer> g_layers;
 
+const llama_tosh_dmoe_layer * llama_tosh_dmoe_layer_of(const ggml_tensor * gate_exps, int il) {
     if (g_layers.empty() || gate_exps == nullptr) {
         return nullptr;
     }
+    const auto it = g_layers.find(il);
     return it == g_layers.end() ? nullptr : &it->second;
 }
 
@@ -55,6 +60,7 @@ void llama_tosh_dmoe_context_opened() {}
 void llama_tosh_dmoe_context_closed() {}
 void llama_tosh_dmoe_shutdown() {}
 bool llama_tosh_dmoe_observe_prefill() { return false; }
+bool llama_tosh_dmoe_accept(const llama_tosh_dmoe_layer *, int, float, float, bool, bool, const ggml_tensor *) { return false; }
 int  llama_tosh_dmoe_rare_rows() { return 0; }
 int  llama_tosh_dmoe_rare_tail() { return 0; }
 int  llama_tosh_dmoe_wide_min_tokens() { return 1 << 30; }
@@ -77,12 +83,16 @@ struct host_bank {
     bool fused = false;             // gate holds gate and up, one after the other, and up is null
     // per-expert gate/up biases, copied at load; the down bias is added on the GPU after the join
     std::vector<float> gate_b, up_b;
+    // activation the graph registered for this layer: -1 none yet, 0 silu, 1 swiglu_oai, 2 gelu, 3 situ
     std::atomic<int> act{-1};
     float alpha = 0.0f, limit = 0.0f;
+    // per-expert scale of a fused gate/up bank, applied before the activation; the down scale follows the join
+    std::vector<float> gate_up_s;
     // the router as floats, kept only when a bounded cache reads experts ahead of the layer
     std::vector<float> router, router_b;
     host_bank() = default;
     host_bank(const host_bank & o) : gate(o.gate), up(o.up), down(o.down), fused(o.fused), gate_b(o.gate_b), up_b(o.up_b),
+        act(o.act.load()), alpha(o.alpha), limit(o.limit), gate_up_s(o.gate_up_s), router(o.router), router_b(o.router_b) {}
 };
 
 // A layer's gate bank holds gate and up together when the model fuses them.
@@ -218,11 +228,19 @@ struct executor {
             const char * u = m.u ? m.u : (const char *) up_t->data + (size_t) m.e*up_t->nb[2] + up_off;
             const float * gb = bank->gate_b.empty() ? nullptr : bank->gate_b.data() + (size_t) m.e*n_ff;
             const float * ub = bank->up_b.empty()   ? nullptr : bank->up_b.data()   + (size_t) m.e*n_ff;
+            const float  gus = bank->gate_up_s.empty() ? 1.0f : bank->gate_up_s[m.e];
             const int act = bank->act.load(std::memory_order_relaxed);
             auto finish = [&](int i, int r, float sg, float su) {
                 float * hr = h.data() + (size_t) i*n_ff;
+                sg *= gus;
+                su *= gus;
                 if (gb) sg += gb[r];
                 if (ub) su += ub[r];
+                if (act == 3) {
+                    // the form the graph builds: beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb)
+                    const float a = bank->alpha*tanhf(sg/bank->alpha)/(1.0f + expf(-sg));
+                    hr[r] = a*(bank->limit > 0.0f ? bank->limit*tanhf(su/bank->limit) : su);
+                } else if (act == 1) {
                     // same form as ggml_swiglu_oai
                     const float x = std::min(sg, bank->limit);
                     const float y = std::clamp(su, -bank->limit, bank->limit);
@@ -1489,6 +1507,8 @@ static void dmoe_report_at_exit() {
 
 }
 
+bool llama_tosh_dmoe_accept(const llama_tosh_dmoe_layer * dl, int act, float alpha, float limit, bool gate_b, bool up_b,
+                            const ggml_tensor * gate_up_s) {
     if (g_exec == nullptr || dl == nullptr || dl->il < 0 || dl->il >= (int) g_exec->banks.size()) {
         return false;
     }
@@ -1496,9 +1516,18 @@ static void dmoe_report_at_exit() {
     if (b.gate == nullptr || gate_b != !b.gate_b.empty() || up_b != !b.up_b.empty()) {
         return false;
     }
+    if (act < 0 || act > 3 || (act == 1 && !(alpha > 0.0f && limit > 0.0f)) || (act == 3 && !(alpha > 0.0f))) {
         return false;
     }
+    if (gate_up_s != nullptr && (!b.fused || gate_up_s->type != GGML_TYPE_F32 || ggml_nelements(gate_up_s) != b.gate->ne[2])) {
+        return false;
+    }
+    // graphs are built on one thread; the first one fixes the layer's activation, after its scales
     if (b.act.load() < 0) {
+        if (gate_up_s != nullptr) {
+            b.gate_up_s.resize(ggml_nelements(gate_up_s));
+            ggml_backend_tensor_get(gate_up_s, b.gate_up_s.data(), 0, ggml_nbytes(gate_up_s));
+        }
         b.alpha = alpha;
         b.limit = limit;
         b.act.store(act);
@@ -1701,7 +1730,15 @@ static const llama_hparams *      g_defer_hparams = nullptr;
 void llama_tosh_dmoe_init(std::vector<llama_layer> & layers, const llama_hparams & hparams) {
     const char * path      = getenv("TOSH_DMOE_RESIDENCY");
     const char * cache_mib = getenv("TOSH_DMOE_CACHE_MIB");
+    // the passes of a looped model read every expert of the banks they share in one graph, more than a bounded cache holds
+    if (tosh_hostcache_on()) {
+        std::unordered_set<const ggml_tensor *> seen;
         for (const llama_layer & L : layers) {
+            if (dmoe_gate(L) != nullptr && !seen.insert(dmoe_gate(L)).second) {
+                throw std::runtime_error("DMOE_UNSUPPORTED_MODEL: the layers of this model share their expert banks, which the bounded host cache cannot hold");
+            }
+        }
+    }
     if (tosh_hostcache_on() && (cache_mib == nullptr || path != nullptr)) {
         throw std::runtime_error("the bounded host cache needs TOSH_DMOE_CACHE_MIB (a VRAM arena) and no residency file");
     }
@@ -1959,6 +1996,7 @@ static void dmoe_init(std::vector<llama_layer> & layers, const llama_hparams & h
         }
         ggml_backend_tensor_set(dl.residency, slot_of[il].data(), 0, sizeof(int32_t)*n_expert);
         n_resident += resident[il].size();
+        g_layers[il] = dl;
     }
 
     const char * nt = getenv("TOSH_DMOE_THREADS");
@@ -2033,6 +2071,7 @@ static void dmoe_init(std::vector<llama_layer> & layers, const llama_hparams & h
         pol->layers.assign(n_layer, nullptr);
         pol->free_list.resize(n_layer);
         for (auto & [il, dl] : made) {
+            pol->layers[il] = &g_layers[il];
             for (int s = quota - 1; s >= 0; --s) pol->free_list[il].push_back(s);
         }
         const size_t nk = (size_t) n_layer*n_expert;
@@ -2060,6 +2099,7 @@ static void dmoe_init(std::vector<llama_layer> & layers, const llama_hparams & h
     g_fixed_slots = slot_of;
     for (auto & [il, dl] : made) {
         const llama_layer & L = layers[il];
+        g_layer_by_il[il] = &g_layers[il];
         g_bank_refs[dmoe_gate(L)->data] = { il, 0, dmoe_gate(L) };
         if (L.ffn_up_exps) g_bank_refs[L.ffn_up_exps->data] = { il, 1, L.ffn_up_exps };
         g_bank_refs[L.ffn_down_exps->data] = { il, 2, L.ffn_down_exps };
