@@ -2488,6 +2488,13 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
         size_t cur = dev->mtl_device.currentAllocatedSize;
         // it's possible to allocate more than `recommendedMaxWorkingSetSize`
         *free      = *total > cur ? *total - cur : 0;
+        // on a discrete card the display and other processes hold VRAM too, which only the
+        // driver's counters see; --fit would otherwise place layers in memory that is taken
+        int64_t vfree = 0;
+        int64_t vused = 0;
+        if (!dev->props.has_unified_memory && ggml_metal_vram_stats(dev->mtl_device, &vfree, &vused) && vfree >= 0) {
+            *free = MIN(*free, (size_t) vfree);
+        }
     } else {
         *free = 0;
         *total = 0;
