@@ -1114,6 +1114,12 @@ kernel void kernel_mul_mm_id(
             const int ide = id % args.ne20;
             const int idt = id / args.ne20;
 
+            device float  * D  = (device float  *) dst + r0 + (int64_t) ide*args.ne0 + (int64_t) idt*args.ne1*args.ne0;
+            device float4 * D4 = (device float4 *) D;
+
+            threadgroup float  * C  = (threadgroup float  *) shmem + j*NR0;
+            threadgroup float4 * C4 = (threadgroup float4 *) C;
+
             int i = lane;
             for (; i < nr0/4; i += 32) {
                 *(D4 + i) = *(C4 + i) * s1_scale;
