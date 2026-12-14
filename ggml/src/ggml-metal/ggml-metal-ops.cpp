@@ -3443,6 +3443,11 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
         op->src[0]->type == GGML_TYPE_F8_E4M3) {
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0 - 1)/(nr0)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, nth, nsg, 1);
     } else {
+        int ntg0 = (ne01 + nr0*nsg - 1)/(nr0*nsg);
+        if (pipeline.ntg > 0) {
+            ntg0 = MIN(ntg0, pipeline.ntg);
+        }
+        ggml_metal_encoder_dispatch_threadgroups(enc, ntg0, ((ne11 + nr1 - 1)/nr1), ne12*ne13, nth, nsg, 1);
     }
 
     return 1;
