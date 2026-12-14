@@ -104,6 +104,7 @@
 #define N_SG_IQ4_NL 2
 
 #define N_R0_IQ4_XS 2
+#define N_R0_IQ4_XS_NC_W64 4
 #define N_SG_IQ4_XS 2
 
 #define N_R0_TQ2_0 4
@@ -136,6 +137,7 @@
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
+#define FC_TURBO_WHT                   2600
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
