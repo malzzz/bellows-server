@@ -2454,7 +2454,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * overlap) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2474,7 +2475,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         /* gate_up_exps_b */ nullptr,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        overlap
     );
 }
 
@@ -2501,7 +2503,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps_b,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * overlap) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -2722,6 +2725,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, weights);
 
 #ifdef TOSH_ENABLE_DYNAMIC_MOE
+    // work that reads none of the routed experts goes between the publish and the join, where the
+    // GPU would otherwise wait for the host's share
+    static const bool overlap_off = getenv("TOSH_DMOE_OVERLAP_DISABLE") != nullptr;
+    if (overlap != nullptr && !overlap_off && (dmoe_slots != nullptr || dmoe_wide != nullptr)) {
+        ggml_build_forward_expand(gf, expert_ids);
+        ggml_build_forward_expand(gf, overlap);
+    }
+#else
+    GGML_UNUSED(overlap);
+#endif
+
     // benchmark only: the expert GEMMs use random ids, the router above is not changed
     // (mixed execution has published the router ids already, so it keeps them)
     if (cparams.moe_random_routing && !dmoe_mixed && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
