@@ -236,6 +236,505 @@ typedef decltype(kernel_l2_norm_impl<float, float>) kernel_l2_norm_t;
 template [[host_name("kernel_l2_norm_f32_f32")]]   kernel kernel_l2_norm_t kernel_l2_norm_impl<float,  float>;
 template [[host_name("kernel_l2_norm_f32_f32_4")]] kernel kernel_l2_norm_t kernel_l2_norm_impl<float4, float4>;
 
+template <typename T>
+static inline void l2_norm_scale_body(
+        constant ggml_metal_kargs_l2_norm_scale & args,
+        device const char * src0,
+        device const char * src1,
+        uint3   tgpig,
+        ushort3 tpitg,
+        ushort3 ntg,
+        thread T & v_reg,
+        thread float & sumf) {
+    const int i03 = tgpig.z;
+    const int i02 = tgpig.y;
+    const int i01 = tgpig.x;
+
+    device const T * x = (device const T *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
+    device const T * m = (device const T *) (src1 + (i03%args.ne13)*args.nb13 + (i02%args.ne12)*args.nb12 + (i01%args.ne11)*args.nb11);
+
+    sumf = 0.0f;
+    v_reg = T(0.0f);
+
+    if (args.ne00 <= (int) ntg.x) {
+        const int i00 = tpitg.x;
+        if (i00 < args.ne00) {
+            v_reg = x[i00];
+            if (args.has_mul) {
+                v_reg *= m[i00];
+            }
+            sumf = dot(v_reg, v_reg);
+        }
+    } else {
+        for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+            T v = x[i00];
+            if (args.has_mul) {
+                v *= m[i00];
+            }
+            sumf += dot(v, v);
+        }
+    }
+
+    sumf = simd_sum(sumf);
+}
+
+template <typename T>
+static inline void l2_norm_scale_store(
+        constant ggml_metal_kargs_l2_norm_scale & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3   tgpig,
+        ushort3 tpitg,
+        ushort3 ntg,
+        T       v_reg,
+        float   sumf) {
+    const int i03 = tgpig.z;
+    const int i02 = tgpig.y;
+    const int i01 = tgpig.x;
+
+    device const T * x = (device const T *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
+    device const T * m = (device const T *) (src1 + (i03%args.ne13)*args.nb13 + (i02%args.ne12)*args.nb12 + (i01%args.ne11)*args.nb11);
+    device       T * y = (device       T *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
+
+    const float scale = args.out_scale / max(sqrt(sumf), args.eps);
+
+    if (args.ne00 <= (int) ntg.x) {
+        const int i00 = tpitg.x;
+        if (i00 < args.ne00) {
+            y[i00] = v_reg * scale;
+        }
+    } else {
+        for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+            T v = x[i00];
+            if (args.has_mul) {
+                v *= m[i00];
+            }
+            y[i00] = v * scale;
+        }
+    }
+}
+
+template <typename T>
+kernel void kernel_l2_norm_scale_1sg_impl(
+        constant ggml_metal_kargs_l2_norm_scale & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    T v_reg;
+    float sumf;
+    l2_norm_scale_body<T>(args, src0, src1, tgpig, tpitg, ntg, v_reg, sumf);
+    l2_norm_scale_store<T>(args, src0, src1, dst, tgpig, tpitg, ntg, v_reg, sumf);
+}
+
+template <typename T>
+kernel void kernel_l2_norm_scale_impl(
+        constant ggml_metal_kargs_l2_norm_scale & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    T v_reg;
+    float sumf;
+    l2_norm_scale_body<T>(args, src0, src1, tgpig, tpitg, ntg, v_reg, sumf);
+
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sumf = simd_sum(shmem_f32[tiisg]);
+
+    l2_norm_scale_store<T>(args, src0, src1, dst, tgpig, tpitg, ntg, v_reg, sumf);
+}
+
+typedef decltype(kernel_l2_norm_scale_1sg_impl<float>) kernel_l2_norm_scale_1sg_t;
+typedef decltype(kernel_l2_norm_scale_impl<float>)     kernel_l2_norm_scale_t;
+
+template [[host_name("kernel_l2_norm_scale_f32_1sg")]]   kernel kernel_l2_norm_scale_1sg_t kernel_l2_norm_scale_1sg_impl<float>;
+template [[host_name("kernel_l2_norm_scale_f32_4_1sg")]] kernel kernel_l2_norm_scale_1sg_t kernel_l2_norm_scale_1sg_impl<float4>;
+template [[host_name("kernel_l2_norm_scale_f32")]]       kernel kernel_l2_norm_scale_t     kernel_l2_norm_scale_impl<float>;
+template [[host_name("kernel_l2_norm_scale_f32_4")]]     kernel kernel_l2_norm_scale_t     kernel_l2_norm_scale_impl<float4>;
+
+template <typename T>
+kernel void kernel_concat_rms_norm_1sg_impl(
+        constant ggml_metal_kargs_concat_rms_norm & args,
+        device const char * src_a,
+        device const char * src_b,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int i01 = tgpig.x;
+    const int i02 = tgpig.y;
+
+    device const T * x = i01 < args.ne01_a
+        ? (device const T *) (src_a + (uint64_t) i02 * args.nb_a2 + (uint64_t) i01 * args.nb_a1)
+        : (device const T *) (src_b + (uint64_t) i02 * args.nb_b2 + (uint64_t) (i01 - args.ne01_a) * args.nb_b1);
+    device       T * y = (device T *) (dst + (uint64_t) i02 * args.nb_d2 + (uint64_t) i01 * args.nb_d1);
+
+    float sumf = 0.0f;
+    for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+        const T v = x[i00];
+        sumf += dot(v, v);
+    }
+
+    sumf = simd_sum(sumf);
+
+    const int n_elem = sizeof(T) == sizeof(float4) ? args.ne00 * 4 : args.ne00;
+    const float scale = 1.0f / sqrt(sumf / (float) n_elem + args.eps);
+
+    for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+        y[i00] = x[i00] * scale;
+    }
+}
+
+template <typename T>
+kernel void kernel_concat_rms_norm_impl(
+        constant ggml_metal_kargs_concat_rms_norm & args,
+        device const char * src_a,
+        device const char * src_b,
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int i01 = tgpig.x;
+    const int i02 = tgpig.y;
+
+    device const T * x = i01 < args.ne01_a
+        ? (device const T *) (src_a + (uint64_t) i02 * args.nb_a2 + (uint64_t) i01 * args.nb_a1)
+        : (device const T *) (src_b + (uint64_t) i02 * args.nb_b2 + (uint64_t) (i01 - args.ne01_a) * args.nb_b1);
+    device       T * y = (device T *) (dst + (uint64_t) i02 * args.nb_d2 + (uint64_t) i01 * args.nb_d1);
+
+    float sumf = 0.0f;
+    for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+        const T v = x[i00];
+        sumf += dot(v, v);
+    }
+
+    sumf = simd_sum(sumf);
+
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sumf = simd_sum(shmem_f32[tiisg]);
+
+    const int n_elem = sizeof(T) == sizeof(float4) ? args.ne00 * 4 : args.ne00;
+    const float scale = 1.0f / sqrt(sumf / (float) n_elem + args.eps);
+
+    for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+        y[i00] = x[i00] * scale;
+    }
+}
+
+typedef decltype(kernel_concat_rms_norm_1sg_impl<float>) kernel_concat_rms_norm_1sg_t;
+typedef decltype(kernel_concat_rms_norm_impl<float>)     kernel_concat_rms_norm_t;
+
+template [[host_name("kernel_concat_rms_norm_f32_1sg")]]   kernel kernel_concat_rms_norm_1sg_t kernel_concat_rms_norm_1sg_impl<float>;
+template [[host_name("kernel_concat_rms_norm_f32_4_1sg")]] kernel kernel_concat_rms_norm_1sg_t kernel_concat_rms_norm_1sg_impl<float4>;
+template [[host_name("kernel_concat_rms_norm_f32")]]       kernel kernel_concat_rms_norm_t     kernel_concat_rms_norm_impl<float>;
+template [[host_name("kernel_concat_rms_norm_f32_4")]]     kernel kernel_concat_rms_norm_t     kernel_concat_rms_norm_impl<float4>;
+
+// fused block attention-residual mix: [rms_norm(cur)] + concat(prev, cur) + dot(q) + softmax + weighted sum
+template <typename T>
+kernel void kernel_attn_res_mix_impl(
+        constant ggml_metal_kargs_attn_res_mix & args,
+        device const char * prev,
+        device const char * cur,
+        device const char * qry,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgptg[[threads_per_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int it     = (int) tgpig.x;
+    const int M      = args.n_prev;
+    const int N      = M + 1;
+    const int Q      = args.n_qry;
+    const int ne00   = args.ne00;
+    const int nsg    = (int) (ntg.x / sgptg);
+    const int stride = 1 + Q * N;
+
+    device const T * cur_row = (device const T *) (cur + (uint64_t) it * args.cur_nb2);
+    device const char * prev_base = prev + (uint64_t) it * args.prev_nb2;
+    device const char * qry_base  = qry  + (uint64_t) it * args.q_nb2;
+    device       char * dst_base  = dst  + (uint64_t) it * args.dst_nb2;
+
+    device const T * qry_ptr[4];
+    for (int q = 0; q < Q; ++q) {
+        qry_ptr[q] = (device const T *) (qry_base + (uint64_t) q * args.q_nb1);
+    }
+
+    for (int m = 0; m < M; ++m) {
+        device const T * pm = (device const T *) (prev_base + (uint64_t) m * args.prev_nb1);
+        float dq[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (int d = tpitg.x; d < ne00; d += ntg.x) {
+            const T pv = pm[d];
+            for (int q = 0; q < Q; ++q) {
+                dq[q] += dot(pv, qry_ptr[q][d]);
+            }
+        }
+        for (int q = 0; q < Q; ++q) {
+            const float s = simd_sum(dq[q]);
+            if (tiisg == 0) {
+                shmem[sgitg * stride + 1 + q * N + m] = s;
+            }
+        }
+    }
+
+    {
+        float sum_sq = 0.0f;
+        float dq[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (int d = tpitg.x; d < ne00; d += ntg.x) {
+            const T cv = cur_row[d];
+            if (args.do_rms) {
+                sum_sq += dot(cv, cv);
+            }
+            for (int q = 0; q < Q; ++q) {
+                dq[q] += dot(cv, qry_ptr[q][d]);
+            }
+        }
+        if (args.do_rms) {
+            const float s = simd_sum(sum_sq);
+            if (tiisg == 0) {
+                shmem[sgitg * stride + 0] = s;
+            }
+        }
+        for (int q = 0; q < Q; ++q) {
+            const float s = simd_sum(dq[q]);
+            if (tiisg == 0) {
+                shmem[sgitg * stride + 1 + q * N + M] = s;
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float * weights = shmem + nsg * stride;
+    const int total_scores = Q * N;
+
+    if (tpitg.x == 0) {
+        float inv_rms = 1.0f;
+        if (args.do_rms) {
+            float ss = 0.0f;
+            for (int g = 0; g < nsg; ++g) {
+                ss += shmem[g * stride + 0];
+            }
+            inv_rms = 1.0f / sqrt(ss / (float) args.d_orig + args.eps);
+        }
+        weights[0] = inv_rms;
+    }
+
+    for (int idx = tpitg.x; idx < total_scores; idx += ntg.x) {
+        float s = 0.0f;
+        for (int g = 0; g < nsg; ++g) {
+            s += shmem[g * stride + 1 + idx];
+        }
+        weights[1 + idx] = s;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if ((int) tpitg.x < Q) {
+        const int   q       = (int) tpitg.x;
+        const float inv_rms = weights[0];
+        threadgroup float * wq = weights + 1 + q * N;
+        wq[M] *= inv_rms;
+
+        float max_s = -INFINITY;
+        for (int m = 0; m < N; ++m) {
+            const float sc = wq[m] * args.scale;
+            wq[m] = sc;
+            max_s = max(max_s, sc);
+        }
+        float sum_e = 0.0f;
+        for (int m = 0; m < N; ++m) {
+            const float e = exp(wq[m] - max_s);
+            wq[m] = e;
+            sum_e += e;
+        }
+        const float inv_e = 1.0f / sum_e;
+        for (int m = 0; m < M; ++m) {
+            wq[m] *= inv_e;
+        }
+        wq[M] *= inv_e * inv_rms;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int d = tpitg.x; d < ne00; d += ntg.x) {
+        T out[4];
+        const T cv = cur_row[d];
+        for (int q = 0; q < Q; ++q) {
+            out[q] = cv * weights[1 + q * N + M];
+        }
+        for (int m = 0; m < M; ++m) {
+            const T pv = ((device const T *) (prev_base + (uint64_t) m * args.prev_nb1))[d];
+            for (int q = 0; q < Q; ++q) {
+                out[q] += pv * weights[1 + q * N + m];
+            }
+        }
+        for (int q = 0; q < Q; ++q) {
+            ((device T *) (dst_base + (uint64_t) q * args.dst_nb1))[d] = out[q];
+        }
+    }
+}
+
+typedef decltype(kernel_attn_res_mix_impl<float>) kernel_attn_res_mix_t;
+
+template [[host_name("kernel_attn_res_mix_f32")]]   kernel kernel_attn_res_mix_t kernel_attn_res_mix_impl<float>;
+template [[host_name("kernel_attn_res_mix_f32_4")]] kernel kernel_attn_res_mix_t kernel_attn_res_mix_impl<float4>;
+
+// fused rms_norm(x) * w * act(z) where act is sigmoid or silu and z may be strided
+template <typename T>
+static inline void rms_norm_mul_gated_store(
+        constant ggml_metal_kargs_norm_mul_gated & args,
+        device const char * src_x,
+        device const char * src_w,
+        device const char * src_z,
+        device       char * dst,
+        uint3   tgpig,
+        ushort3 tpitg,
+        ushort3 ntg,
+        T       x_reg,
+        float   sumf) {
+    const int i01 = tgpig.x;
+    const int i02 = tgpig.y;
+    const int i03 = tgpig.z;
+
+    device const T * x = (device const T *) (src_x + (uint64_t) i03 * args.nb_x3 + (uint64_t) i02 * args.nb_x2 + (uint64_t) i01 * args.nb_x1);
+    device const T * w = (device const T *) (src_w + (uint64_t) (i03 % args.w_ne3) * args.nb_w3 + (uint64_t) (i02 % args.w_ne2) * args.nb_w2 + (uint64_t) (i01 % args.w_ne1) * args.nb_w1);
+    device const T * z = (device const T *) (src_z + (uint64_t) i03 * args.nb_z3 + (uint64_t) i02 * args.nb_z2 + (uint64_t) i01 * args.nb_z1);
+    device       T * y = (device       T *) (dst   + (uint64_t) i03 * args.nb_d3 + (uint64_t) i02 * args.nb_d2 + (uint64_t) i01 * args.nb_d1);
+
+    const float scale = 1.0f / sqrt(sumf / (float) args.d_orig + args.eps);
+
+    if (args.ne00 <= (int) ntg.x) {
+        const int i00 = tpitg.x;
+        if (i00 < args.ne00) {
+            const T zv = z[i00];
+            const T sg = T(1.0f) / (T(1.0f) + exp(-zv));
+            const T g  = args.is_silu ? (zv * sg) : sg;
+            y[i00] = (x_reg * scale) * w[i00] * g;
+        }
+    } else {
+        for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+            const T zv = z[i00];
+            const T sg = T(1.0f) / (T(1.0f) + exp(-zv));
+            const T g  = args.is_silu ? (zv * sg) : sg;
+            y[i00] = (x[i00] * scale) * w[i00] * g;
+        }
+    }
+}
+
+template <typename T>
+kernel void kernel_rms_norm_mul_gated_1sg_impl(
+        constant ggml_metal_kargs_norm_mul_gated & args,
+        device const char * src_x,
+        device const char * src_w,
+        device const char * src_z,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int i01 = tgpig.x;
+    const int i02 = tgpig.y;
+    const int i03 = tgpig.z;
+    device const T * x = (device const T *) (src_x + (uint64_t) i03 * args.nb_x3 + (uint64_t) i02 * args.nb_x2 + (uint64_t) i01 * args.nb_x1);
+
+    T x_reg = T(0.0f);
+    float sumf = 0.0f;
+    if (args.ne00 <= (int) ntg.x) {
+        if ((int) tpitg.x < args.ne00) {
+            x_reg = x[tpitg.x];
+            sumf  = dot(x_reg, x_reg);
+        }
+    } else {
+        for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+            const T xv = x[i00];
+            sumf += dot(xv, xv);
+        }
+    }
+    sumf = simd_sum(sumf);
+    rms_norm_mul_gated_store<T>(args, src_x, src_w, src_z, dst, tgpig, tpitg, ntg, x_reg, sumf);
+}
+
+template <typename T>
+kernel void kernel_rms_norm_mul_gated_impl(
+        constant ggml_metal_kargs_norm_mul_gated & args,
+        device const char * src_x,
+        device const char * src_w,
+        device const char * src_z,
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int i01 = tgpig.x;
+    const int i02 = tgpig.y;
+    const int i03 = tgpig.z;
+    device const T * x = (device const T *) (src_x + (uint64_t) i03 * args.nb_x3 + (uint64_t) i02 * args.nb_x2 + (uint64_t) i01 * args.nb_x1);
+
+    T x_reg = T(0.0f);
+    float sumf = 0.0f;
+    if (args.ne00 <= (int) ntg.x) {
+        if ((int) tpitg.x < args.ne00) {
+            x_reg = x[tpitg.x];
+            sumf  = dot(x_reg, x_reg);
+        }
+    } else {
+        for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+            const T xv = x[i00];
+            sumf += dot(xv, xv);
+        }
+    }
+    sumf = simd_sum(sumf);
+
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sumf = simd_sum(shmem_f32[tiisg]);
+
+    rms_norm_mul_gated_store<T>(args, src_x, src_w, src_z, dst, tgpig, tpitg, ntg, x_reg, sumf);
+}
+
+typedef decltype(kernel_rms_norm_mul_gated_1sg_impl<float>) kernel_rms_norm_mul_gated_1sg_t;
+typedef decltype(kernel_rms_norm_mul_gated_impl<float>)     kernel_rms_norm_mul_gated_t;
+
+template [[host_name("kernel_rms_norm_mul_gated_f32_1sg")]]   kernel kernel_rms_norm_mul_gated_1sg_t kernel_rms_norm_mul_gated_1sg_impl<float>;
+template [[host_name("kernel_rms_norm_mul_gated_f32_4_1sg")]] kernel kernel_rms_norm_mul_gated_1sg_t kernel_rms_norm_mul_gated_1sg_impl<float4>;
+template [[host_name("kernel_rms_norm_mul_gated_f32")]]       kernel kernel_rms_norm_mul_gated_t     kernel_rms_norm_mul_gated_impl<float>;
+template [[host_name("kernel_rms_norm_mul_gated_f32_4")]]     kernel kernel_rms_norm_mul_gated_t     kernel_rms_norm_mul_gated_impl<float4>;
+
 constant bool FC_group_norm_flat [[function_constant(FC_GROUP_NORM + 0)]];
 
 kernel void kernel_group_norm_f32(

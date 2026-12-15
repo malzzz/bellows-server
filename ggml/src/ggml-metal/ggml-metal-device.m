@@ -3325,8 +3325,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
                 op->src[0]->ne[0] >= 64 && op->src[1]->ne[1] > 8;
             // wave64 decode (experimental, opt-in): the width-parameterized mat-vec kernels.
+            const bool short_f =
+                op->src[0]->ne[0] < 32 &&
+                (op->src[0]->type == GGML_TYPE_F32 ||
+                 op->src[0]->type == GGML_TYPE_F16 ||
+                 op->src[0]->type == GGML_TYPE_BF16);
             const bool decode =
-                wave64_decode && op->src[0]->ne[0] >= 32;
+                wave64_decode && (op->src[0]->ne[0] >= 32 || short_f);
             return (prefill || decode) &&
                 ggml_metal_supports_wave64_mul_mat_op(op, true, prefill);
         }

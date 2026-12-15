@@ -2491,6 +2491,124 @@ void kernel_mul_mv_t_t_short_impl(
     dst_f32[(uint64_t)r1*args.ne0 + r0] = res;
 }
 
+// short K matmul where src0 is the un-transposed [ne01, K, ne12] tensor (coalesced reads across ne01)
+kernel void kernel_mul_mv_f32_f32_short_t0(
+        constant ggml_metal_kargs_mul_mv_short_t0 & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int r0 = (int) tgpig.x * (int) ntg.x + tpitg.x;
+    const int r1 = (int) tgpig.y;
+    const int im = (int) tgpig.z;
+    if (r0 >= args.ne01) {
+        return;
+    }
+
+    device const char  * s = src0 + (uint64_t) im * args.s_nb2 + (uint64_t) r0 * sizeof(float);
+    device const float * y = (device const float *) (src1 + (uint64_t) im * args.y_nb2 + (uint64_t) r1 * args.y_nb1);
+
+    float acc = 0.0f;
+    for (int k = 0; k < args.ne00; ++k) {
+        acc += *(device const float *) (s + (uint64_t) k * args.s_nb1) * y[k];
+    }
+
+    *(device float *) (dst + (uint64_t) im * args.d_nb2 + (uint64_t) r1 * args.d_nb1 + (uint64_t) r0 * sizeof(float)) = acc;
+}
+
+// short K (multiple of 4, <= 32) f32x f32 matmul tiling 4 output columns per thread to reuse src0
+kernel void kernel_mul_mv_f32_f32_short_b4(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int r0 = (int) tgpig.x * (int) ntg.x + tpitg.x;
+    const int r1_base = (int) tgpig.y * 4;
+    const int im = (int) tgpig.z;
+    if (r0 >= args.ne01) {
+        return;
+    }
+
+    const uint i12 = (uint) im % (uint) args.ne12;
+    const uint i13 = (uint) im / (uint) args.ne12;
+
+    const uint64_t offset0 = (uint64_t) r0 * args.nb01 + (i12 / (uint) args.r2) * args.nb02 + (i13 / (uint) args.r3) * args.nb03;
+    device const float4 * x4 = (device const float4 *) (src0 + offset0);
+
+    const int n4 = args.ne00 >> 2;
+    float4 xv[8];
+    for (int k = 0; k < n4; ++k) {
+        xv[k] = x4[k];
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t) im * args.ne0 * args.ne1;
+    const uint64_t base1 = (uint64_t) i12 * args.nb12 + (uint64_t) i13 * args.nb13;
+
+    FOR_UNROLL (int j = 0; j < 4; ++j) {
+        const int r1 = r1_base + j;
+        if (r1 < args.ne11) {
+            device const float4 * y4 = (device const float4 *) (src1 + base1 + (uint64_t) r1 * args.nb11);
+            float res = 0.0f;
+            for (int k = 0; k < n4; ++k) {
+                res += dot(xv[k], y4[k]);
+            }
+            dst_f32[(uint64_t) r1 * args.ne0 + r0] = res;
+        }
+    }
+}
+
+// fused PAD(dim1 +1 zero row) + short-K f32 matmul + SUB(sinks)
+kernel void kernel_mul_mv_f32_f32_short_b4_pad_sub(
+        constant ggml_metal_kargs_pad_mm_sub & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * sinks,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int r0 = (int) tgpig.x * (int) ntg.x + tpitg.x;
+    const int r1_base = (int) tgpig.y * 4;
+    const int im = (int) tgpig.z;
+    if (r0 >= args.ne01) {
+        return;
+    }
+
+    const bool is_pad = r0 == args.ne01 - 1;
+    const int n4 = args.ne00 >> 2;
+    float4 xv[8];
+    if (!is_pad) {
+        device const float4 * x4 = (device const float4 *) (src0 + (uint64_t) r0 * args.nb01);
+        for (int k = 0; k < n4; ++k) {
+            xv[k] = x4[k];
+        }
+    }
+
+    const uint64_t base1 = (uint64_t) im * args.nb12;
+    const uint64_t base_d = (uint64_t) im * args.d_nb2 + (uint64_t) r0 * sizeof(float);
+    const uint64_t base_s = (uint64_t) im * args.s_nb2;
+
+    FOR_UNROLL (int j = 0; j < 4; ++j) {
+        const int r1 = r1_base + j;
+        if (r1 < args.ne11) {
+            float res = 0.0f;
+            if (!is_pad) {
+                device const float4 * y4 = (device const float4 *) (src1 + base1 + (uint64_t) r1 * args.nb11);
+                for (int k = 0; k < n4; ++k) {
+                    res += dot(xv[k], y4[k]);
+                }
+            }
+            const float sk = *(device const float *) (sinks + base_s + (uint64_t) r1 * args.s_nb1);
+            *(device float *) (dst + base_d + (uint64_t) r1 * args.d_nb1) = res - sk;
+        }
+    }
+}
+
 template<typename T0, typename T1>
 kernel void kernel_mul_mv_t_t_short(
         constant ggml_metal_kargs_mul_mv & args,

@@ -2,16 +2,6 @@
 #include "../llama-memory-hybrid-iswa.h"
 
 #include <algorithm>
-#include <cstdlib>
-#include <cstring>
-
-// the Metal backend on a 64-lane GPU (AMD GCN/Vega) does not run a mul_mat with few columns, which would put whole
-// layers on the CPU; the graph avoids those shapes only there, every other device keeps the plain form.
-// the width is measured by the Metal backend when it opens the device, see ggml-metal-device.m
-static bool inkling2_wave64() {
-    const char * simd_width = getenv("TOSH_METAL_SIMD_WIDTH");
-    return simd_width != nullptr && strcmp(simd_width, "64") == 0;
-}
 
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     // an early looped GGUF layout (arch inkling2 with num_loops, every pass listed in block_count) is not the
@@ -223,19 +213,10 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+    ggml_build_forward_expand(gf, scores); // keep cont(transpose(states)) adjacent to mul_mat for backend fusion
 
-    if (!inkling2_wave64()) {
-        return ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
-    }
-
-    // the weighted sum over the blocks as mul + sum_rows, one query at a time: a mul_mat with so few columns (n_blocks)
-    // is not run by the wave64 Metal backend and forces a CPU split in every layer
-    ggml_tensor * out = nullptr;
-    for (int64_t q = 0; q < scores->ne[1]; ++q) {
-        ggml_tensor * sq = ggml_view_3d(ctx0, scores, 1, scores->ne[0], n_tokens, scores->nb[0], scores->nb[2], q*scores->nb[1]);
-        ggml_tensor * w  = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, ggml_mul(ctx0, states, sq)))); // [1, n_embd, n_tokens]
-        out = out ? ggml_concat(ctx0, out, w, 0) : w;
-    }
+    ggml_tensor * out = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores); // [n_embd, n_queries, n_tokens]
+    ggml_build_forward_expand(gf, out);
     return out;
 }
 
@@ -343,7 +324,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // the message of controller ctrl, [n_embd, n_tokens]
     auto message = [&](int ctrl) {
-        return ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, messages, 1, n_embd, n_tokens, messages->nb[1], messages->nb[2], ctrl*messages->nb[0])), n_embd, n_tokens);
+        if (n_tokens == 1) {
+            return ggml_view_2d(ctx0, messages, n_embd, 1, messages->nb[1], ctrl*messages->nb[1]);
+        }
+        return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
@@ -356,8 +340,16 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     ggml_tensor * inputs[3] = {cur, cur, cur};
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
-        for (int j = 0; j < 3; ++j) {
-            inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0])), n_embd, n_tokens);
+        if (is_swa) {
+            inputs[0] = inputs[1] = inputs[2] = ggml_reshape_2d(ctx0, mixed, n_embd, n_tokens);
+        } else {
+            for (int j = 0; j < 3; ++j) {
+                if (n_tokens == 1) {
+                    inputs[j] = ggml_view_2d(ctx0, mixed, n_embd, 1, mixed->nb[1], j*mixed->nb[1]);
+                } else {
+                    inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], j*mixed->nb[1]));
+                }
+            }
         }
     }
 
@@ -383,12 +375,30 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // self-attention
     {
-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
-        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
-        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
-        ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+        // keep projections sharing inputs[0] adjacent so backends can fuse them into one mat-vec
+        ggml_tensor * Qcur  = build_lora_mm(layer.wq,             inputs[0]);
+        ggml_tensor * Qgate = build_lora_mm(layer.wqkv_gate,      inputs[0]);
+        ggml_tensor * Rcur  = build_lora_mm(layer.attn_rel,       inputs[0]);
+        ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+        ggml_build_forward_expand(gf, Qcur);
+        ggml_build_forward_expand(gf, Qgate);
+        ggml_build_forward_expand(gf, Rcur);
+        ggml_build_forward_expand(gf, sinks);
+
+        ggml_tensor * Kraw = build_lora_mm(layer.wk, inputs[1]);
+        ggml_tensor * Kdyn = is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]);
+        ggml_tensor * Vraw = build_lora_mm(layer.wv, inputs[2]);
+        ggml_tensor * Vdyn = is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]);
+        ggml_build_forward_expand(gf, Kraw);
+        if (Kdyn) {
+            ggml_build_forward_expand(gf, Kdyn);
+        }
+        ggml_build_forward_expand(gf, Vraw);
+        if (Vdyn) {
+            ggml_build_forward_expand(gf, Vdyn);
+        }
+        ggml_tensor * Kcur = convolve(Kraw, layer.attn_k_conv, Kdyn, state, history, recr, 0);
+        ggml_tensor * Vcur = convolve(Vraw, layer.attn_v_conv, Vdyn, state, history, recr, n_embd_k_gqa);
 
         Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
         Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
@@ -405,14 +415,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
 
-        ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+        // expand inputs first so pad + mul_mat + sub stay consecutive for backend fusion
+        ggml_build_forward_expand(gf, Rcur);
+        ggml_build_forward_expand(gf, sinks);
 
-        // on a wave64 device both operands are zero-padded to 64 columns: the Metal backend does not run a mul_mat with
-        // fewer (n_relative is 16), which would put the bias projection of every layer on the CPU
-        const int64_t n_pad = inkling2_wave64() ? std::max<int64_t>(0, 64 - (int64_t) hparams.n_relative) : 0;
-        ggml_tensor * bias = ggml_mul_mat(ctx0,
-                ggml_pad(ctx0, layer.attn_rel_bias, n_pad, 1, 0, 0),
-                n_pad > 0 ? ggml_pad(ctx0, Rcur, n_pad, 0, 0, 0) : Rcur);
+        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
@@ -428,7 +435,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 nullptr, nullptr,
                 Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
 
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, Qgate));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
         cb(cur, "attn_out", il);
     }

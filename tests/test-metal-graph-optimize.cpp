@@ -8,7 +8,11 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
 
+#include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <functional>
+#include <utility>
 #include <vector>
 
 static constexpr int     n_tensors = 64;
@@ -206,8 +210,8 @@ static bool check_encoder_skips_weight_residual() {
     return ok;
 }
 
-static ggml_context * graph_ctx() {
-    ggml_init_params params = { n_tensors*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+static ggml_context * graph_ctx(int max_tensors = n_tensors) {
+    ggml_init_params params = { (size_t) max_tensors*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     return ggml_init(params);
 }
 
@@ -273,13 +277,969 @@ static bool check_chained_pack_reader() {
     return report_reader("reader of a chained MUL_MAT+ADD sum", packed, after);
 }
 
+// find the fusion starting at target among non-empty nodes in structural mode
+static const ggml_metal_fusion * structural_fusion_at(ggml_cgraph * gf, const ggml_tensor * target, int * n_out = nullptr) {
+    std::vector<int> idxs;
+    int start = -1;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        if (!ggml_op_is_empty(node->op)) {
+            if (node == target) {
+                start = (int) idxs.size();
+            }
+            idxs.push_back(i);
+        }
+    }
+    if (start < 0) {
+        return nullptr;
+    }
+    int len = 1;
+    const ggml_metal_fusion * res = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), start, GGML_METAL_FUSION_STRUCTURAL, &len);
+    if (n_out) {
+        *n_out = len;
+    }
+    return res;
+}
+
+static int count_alloc_deps(ggml_cgraph * gf, const ggml_tensor * until) {
+    struct dep_counter {
+        const ggml_tensor * target;
+        int count;
+    } st = { until, 0 };
+    ggml_metal_fusion_add_alloc_deps(&st, [](void * ud, ggml_tensor *, ggml_tensor * u) {
+        auto * s = (dep_counter *) ud;
+        if (u == s->target) {
+            s->count++;
+        }
+    }, gf);
+    return st.count;
+}
+
+static bool check_ssm_conv_res_broadcast_guard() {
+    auto run = [](bool broadcast_r2) {
+        ggml_context * ctx = graph_ctx();
+        ggml_tensor * sx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 16, 1);
+        ggml_tensor * c    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 16);
+        ggml_tensor * r1   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 1);
+        ggml_tensor * r2   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, broadcast_r2 ? 4 : 1);
+        ggml_tensor * conv = ggml_ssm_conv(ctx, sx, c);
+        ggml_tensor * rv   = ggml_reshape_2d(ctx, conv, 16, 1);
+        ggml_tensor * add1 = ggml_add(ctx, rv, r1);
+        ggml_tensor * sc   = ggml_scale(ctx, add1, 0.5f);
+        ggml_tensor * add2 = ggml_add(ctx, r2, sc);
+        ggml_cgraph * gf   = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, add2);
+        int len = 1;
+        const ggml_metal_fusion * f = structural_fusion_at(gf, conv, &len);
+        const bool matched = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_SSM_CONV_RES;
+        const int  deps    = count_alloc_deps(gf, broadcast_r2 ? sc : add2);
+        ggml_free(ctx);
+        return std::pair<int, int>{ matched ? len : 0, deps };
+    };
+    const auto same  = run(false);
+    const auto bcast = run(true);
+    const bool ok = same.first == 4 && same.second > 0 && bcast.first == 3 && bcast.second > 0;
+    std::printf("SSM_CONV_RES same-shape len=%d (deps=%d), broadcast r2 len=%d (deps=%d) (expected 4, >0, 3, >0): %s\n",
+        same.first, same.second, bcast.first, bcast.second, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool check_convolve_dec_guards() {
+    auto run = [](bool broadcast_r2) {
+        ggml_context * ctx = graph_ctx();
+        ggml_tensor * past = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 16, 1);
+        ggml_tensor * cur  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 16, 1);
+        ggml_tensor * cell = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 48, 1);
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 16);
+        ggml_tensor * r1   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 1);
+        ggml_tensor * r2   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, broadcast_r2 ? 4 : 1);
+        ggml_tensor * cat  = ggml_concat(ctx, past, cur, 0);
+        ggml_tensor * last = ggml_view_3d(ctx, cat, 3, 16, 1, cat->nb[1], cat->nb[2], sizeof(float));
+        ggml_tensor * cpy  = ggml_cpy(ctx, last, cell);
+        ggml_tensor * conv = ggml_ssm_conv(ctx, cat, w);
+        ggml_tensor * rv   = ggml_reshape_2d(ctx, conv, 16, 1);
+        ggml_tensor * add1 = ggml_add(ctx, rv, r1);
+        ggml_tensor * sc   = ggml_scale(ctx, add1, 0.5f);
+        ggml_tensor * add2 = ggml_add(ctx, r2, sc);
+        ggml_cgraph * gf   = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, cpy);
+        ggml_build_forward_expand(gf, add2);
+        int len = 1;
+        const ggml_metal_fusion * f = structural_fusion_at(gf, cat, &len);
+        const bool matched = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_CONVOLVE_DEC;
+        const int  deps    = count_alloc_deps(gf, broadcast_r2 ? sc : add2);
+        ggml_free(ctx);
+        return std::pair<int, int>{ matched ? len : 0, deps };
+    };
+    const auto same  = run(false);
+    const auto bcast = run(true);
+    const bool ok = same.first == 6 && same.second > 0 && bcast.first == 5 && bcast.second > 0;
+    std::printf("CONVOLVE_DEC same-shape len=%d (deps=%d), broadcast r2 len=%d (deps=%d) (expected 6, >0, 5, >0): %s\n",
+        same.first, same.second, bcast.first, bcast.second, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool check_pad_mm_sub_guards() {
+    auto run = [](bool circular) {
+        ggml_context * ctx = graph_ctx();
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 16);
+        ggml_tensor * y     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8, 4, 2);
+        ggml_tensor * sinks = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 2);
+        ggml_tensor * pad   = circular ? ggml_pad_ext_circular(ctx, w, 0, 0, 0, 1, 0, 0, 0, 0)
+                                       : ggml_pad_ext(ctx, w, 0, 0, 0, 1, 0, 0, 0, 0);
+        ggml_tensor * mm    = ggml_mul_mat(ctx, pad, y);
+        ggml_tensor * sr    = ggml_reshape_3d(ctx, sinks, 1, 4, 2);
+        ggml_tensor * sub   = ggml_sub(ctx, mm, sr);
+        ggml_cgraph * gf    = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, sub);
+        const ggml_metal_fusion * f = structural_fusion_at(gf, pad);
+        const bool matched = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_PAD_MM_SUB;
+        const int  deps    = count_alloc_deps(gf, sub);
+        ggml_free(ctx);
+        return std::pair<bool, int>{ matched, deps };
+    };
+    const auto plain = run(false);
+    const auto circ  = run(true);
+    const bool ok = plain.first && plain.second > 0 && !circ.first;
+    std::printf("PAD_MM_SUB plain %d (deps=%d), circular %d (expected 1, >0, 0): %s\n",
+        plain.first, plain.second, circ.first, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool check_cont_mm_short_guards() {
+    auto run = [](bool self_mm) {
+        ggml_context * ctx = graph_ctx();
+        ggml_tensor * s  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8, 8, 1);
+        ggml_tensor * y  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8, 4, 1);
+        ggml_tensor * c  = ggml_cont(ctx, ggml_transpose(ctx, s));
+        ggml_tensor * mm = ggml_mul_mat(ctx, c, self_mm ? c : y);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, mm);
+        const ggml_metal_fusion * f = structural_fusion_at(gf, c);
+        const bool matched = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_CONT_MM_SHORT;
+        ggml_free(ctx);
+        return matched;
+    };
+    const bool ok_normal = run(false);
+    const bool ok_self   = run(true);
+    const bool ok = ok_normal && !ok_self;
+    std::printf("CONT_MM_SHORT normal %d, self-mm %d (expected 1, 0): %s\n",
+        ok_normal, ok_self, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static const ggml_metal_fusion * fusion_at_mode(
+        ggml_cgraph * gf, const ggml_tensor * target, ggml_metal_fusion_mode mode, int * n_out = nullptr) {
+    std::vector<int> idxs;
+    int start = -1;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        if (!ggml_op_is_empty(node->op)) {
+            if (node == target) {
+                start = (int) idxs.size();
+            }
+            idxs.push_back(i);
+        }
+    }
+    if (start < 0) {
+        return nullptr;
+    }
+    int len = 1;
+    const ggml_metal_fusion * res = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), start, mode, &len);
+    if (n_out) {
+        *n_out = len;
+    }
+    return res;
+}
+
+static bool check_mul_mat_multi_guards() {
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU));
+
+    auto run_full = [&](int n_projs, int64_t ne11, ggml_type wt, bool followed_by_swiglu, bool dep_second) {
+        ggml_context * ctx = graph_ctx(128);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, ne11);
+        std::vector<ggml_tensor *> mms;
+        for (int j = 0; j < n_projs; ++j) {
+            const int64_t ne01 = followed_by_swiglu ? 256 : (j == 0 ? 256 : 64 + 16 * j);
+            ggml_tensor * w = (dep_second && j == 1)
+                ? ggml_reshape_2d(ctx, mms[0], 256, 1)
+                : ggml_new_tensor_2d(ctx, wt, 256, ne01);
+            mms.push_back(ggml_mul_mat(ctx, w, x));
+        }
+        ggml_tensor * glu = nullptr;
+        if (followed_by_swiglu && n_projs == 2) {
+            glu = ggml_swiglu_split(ctx, mms[0], mms[1]);
+        }
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+        for (ggml_tensor * mm : mms) {
+            ggml_build_forward_expand(gf, mm);
+        }
+        if (glu) {
+            ggml_build_forward_expand(gf, glu);
+        }
+
+        int len = 1;
+        const ggml_metal_fusion * f = fusion_at_mode(gf, mms[0], GGML_METAL_FUSION_FULL, &len);
+        const bool matched = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_MUL_MAT_MULTI;
+        const int  deps    = count_alloc_deps(gf, mms.back());
+
+        ggml_free(ctx_gf);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return std::pair<int, int>{ matched ? len : 0, deps };
+    };
+
+    const auto q8_4  = run_full(4, 1, GGML_TYPE_Q8_0, false, false);
+    const auto f16_2 = run_full(2, 1, GGML_TYPE_F16,  false, false);
+    const auto batch = run_full(2, 4, GGML_TYPE_Q8_0, false, false);
+    const auto glu   = run_full(2, 1, GGML_TYPE_Q8_0, true,  false);
+    const auto dep   = run_full(2, 1, GGML_TYPE_F32,  false, true);
+
+    const bool ok = q8_4.first == 4 && q8_4.second > 0 &&
+                    f16_2.first == 2 && f16_2.second > 0 &&
+                    batch.first == 0 && glu.first == 0 && dep.first == 0;
+    std::printf("MUL_MAT_MULTI q8x4=%d f16x2=%d batch4=%d swiglu=%d dep=%d (expected 4,2,0,0,0): %s\n",
+        q8_4.first, f16_2.first, batch.first, glu.first, dep.first, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool check_convolve_silu_dec_guards() {
+    auto run = [](int64_t n_seq_tokens, int64_t n_seqs, bool use_silu, bool with_reshape) {
+        ggml_context * ctx = graph_ctx(128);
+        const int64_t C = 32;
+        const int64_t nc = 4;
+        ggml_tensor * past = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc - 1, C, n_seqs);
+        ggml_tensor * cur  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_seq_tokens, C, n_seqs);
+        ggml_tensor * cell = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (nc - 1) * C, n_seqs);
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, C);
+        ggml_tensor * cat  = ggml_concat(ctx, past, cur, 0);
+        ggml_tensor * last = ggml_view_3d(ctx, cat, nc - 1, C, n_seqs, cat->nb[1], cat->nb[2], n_seq_tokens * sizeof(float));
+        ggml_tensor * cpy  = ggml_cpy(ctx, last, cell);
+        ggml_tensor * conv = ggml_ssm_conv(ctx, cat, w);
+        ggml_tensor * cv   = with_reshape ? ggml_reshape_2d(ctx, conv, C, n_seq_tokens * n_seqs) : conv;
+        ggml_tensor * act  = use_silu ? ggml_silu(ctx, cv) : ggml_sigmoid(ctx, cv);
+        ggml_cgraph * gf   = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, cpy);
+        ggml_build_forward_expand(gf, act);
+        int len = 1;
+        const ggml_metal_fusion * f = structural_fusion_at(gf, cat, &len);
+        const bool matched = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_CONVOLVE_SILU_DEC;
+        const int  deps    = count_alloc_deps(gf, act);
+        ggml_free(ctx);
+        return std::pair<int, int>{ matched ? len : 0, deps };
+    };
+    const auto ok1 = run(1, 1, true,  true);
+    const auto ok4 = run(1, 4, true,  false);
+    const auto bad_u = run(1, 1, false, true);
+    const auto bad_t = run(2, 1, true,  true);
+    const bool ok = ok1.first == 4 && ok1.second > 0 &&
+                    ok4.first == 4 && ok4.second > 0 &&
+                    bad_u.first == 0 && bad_t.first == 0;
+    std::printf("CONVOLVE_SILU_DEC s1=%d s4=%d sigmoid=%d ntok2=%d (expected 4,4,0,0): %s\n",
+        ok1.first, ok4.first, bad_u.first, bad_t.first, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool check_convolve_dyn_dec_guards() {
+    auto run = [](int64_t n_seq_tokens, int64_t n_seqs, bool bad_lag) {
+        ggml_context * ctx = graph_ctx(256);
+        const int64_t nc = 4;
+        const int64_t n_heads = 4;
+        const int64_t C = 32;
+        const int64_t n_tok = n_seq_tokens * n_seqs;
+        ggml_tensor * past = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc - 1, C, n_seqs);
+        ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, n_tok);
+        ggml_tensor * cell = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (nc - 1) * C, n_seqs);
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, C);
+        ggml_tensor * dyn  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc * n_heads, n_tok);
+        ggml_tensor * x    = ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, n_seq_tokens, n_seqs));
+        ggml_tensor * cat  = ggml_concat(ctx, past, x, 0);
+        ggml_tensor * last = ggml_view_3d(ctx, cat, nc - 1, C, n_seqs, cat->nb[1], cat->nb[2], n_seq_tokens * sizeof(float));
+        ggml_tensor * cpy  = ggml_cpy(ctx, last, cell);
+        ggml_tensor * out  = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, cat, w), C, n_tok);
+        ggml_tensor * d3   = ggml_reshape_3d(ctx, dyn, nc, n_heads, n_tok);
+        for (int64_t lag = 0; lag < nc; ++lag) {
+            const int64_t tap_lag = (bad_lag && lag == 1) ? 2 : lag;
+            ggml_tensor * tap = ggml_view_3d(ctx, d3, 1, n_heads, n_tok, d3->nb[1], d3->nb[2], tap_lag * d3->nb[0]);
+            ggml_tensor * win = ggml_view_3d(ctx, cat, n_seq_tokens, C, n_seqs, cat->nb[1], cat->nb[2], (nc - 1 - lag) * cat->nb[0]);
+            win = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, win)), C / n_heads, n_heads, n_tok);
+            ggml_tensor * term = ggml_reshape_2d(ctx, ggml_mul(ctx, win, tap), C, n_tok);
+            out = ggml_add(ctx, out, term);
+        }
+        ggml_tensor * sc = ggml_scale(ctx, ggml_add(ctx, cur, out), 1.0f / 3.0f);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, cpy);
+        ggml_build_forward_expand(gf, sc);
+        int len = 1;
+        const ggml_metal_fusion * f = structural_fusion_at(gf, cat, &len);
+        const bool matched = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_CONVOLVE_DYN_DEC;
+        const int  deps    = count_alloc_deps(gf, sc);
+        ggml_free(ctx);
+        return std::pair<int, int>{ matched ? len : 0, deps };
+    };
+    const auto ok1 = run(1, 1, false);
+    const auto ok4 = run(1, 4, false);
+    const auto bad_t = run(2, 1, false);
+    const auto bad_l = run(1, 1, true);
+    const bool ok = ok1.first == 17 && ok1.second > 0 &&
+                    ok4.first == 17 && ok4.second > 0 &&
+                    bad_t.first == 0 && bad_l.first == 0;
+    std::printf("CONVOLVE_DYN_DEC s1=%d s4=%d ntok2=%d badlag=%d (expected 17,17,0,0): %s\n",
+        ok1.first, ok4.first, bad_t.first, bad_l.first, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool check_attn_res_mix_guards() {
+    auto run = [](bool has_rms, bool has_rep, int64_t M, int64_t Q, int64_t T) {
+        ggml_context * ctx = graph_ctx(128);
+        const int64_t D = 64;
+        ggml_tensor * prev = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, M, T);
+        ggml_tensor * cur  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 1, T);
+        ggml_tensor * qry  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, Q);
+        ggml_tensor * cn   = has_rms ? ggml_rms_norm(ctx, cur, norm_eps) : cur;
+        ggml_tensor * cat  = ggml_concat(ctx, prev, cn, 1);
+        ggml_tensor * q_in = has_rep ? ggml_repeat(ctx, qry, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Q, T)) : qry;
+        ggml_tensor * mm1  = ggml_mul_mat(ctx, cat, q_in);
+        ggml_tensor * sm   = ggml_soft_max_ext(ctx, mm1, nullptr, 0.125f, 0.0f);
+        ggml_cgraph * gf   = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, sm);
+        ggml_tensor * mm2  = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, cat)), sm);
+        ggml_build_forward_expand(gf, mm2);
+        int len = 1;
+        const ggml_metal_fusion * f = structural_fusion_at(gf, has_rms ? cn : cat, &len);
+        const bool matched = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_ATTN_RES_MIX;
+        const int  deps    = count_alloc_deps(gf, mm2);
+        ggml_free(ctx);
+        return std::pair<int, int>{ matched ? len : 0, deps };
+    };
+
+    const auto v5  = run(false, false, 5,  4, 1);
+    const auto v6a = run(true,  false, 5,  3, 1);
+    const auto v6b = run(false, true,  11, 4, 4);
+    const auto v7  = run(true,  true,  8,  1, 4);
+    const auto bad_q = run(true, false, 5,  5, 1);
+    const auto bad_m = run(true, false, 32, 1, 1);
+
+    // FULL mode overlap rejection when mm2 aliases prev
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU));
+    ggml_context * ctx = graph_ctx(128);
+    ggml_tensor * prev = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 4, 1);
+    ggml_tensor * cur  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 1, 1);
+    ggml_tensor * qry  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 2);
+    ggml_tensor * cn   = ggml_rms_norm(ctx, cur, norm_eps);
+    ggml_tensor * cat  = ggml_concat(ctx, prev, cn, 1);
+    ggml_tensor * mm1  = ggml_mul_mat(ctx, cat, qry);
+    ggml_tensor * sm   = ggml_soft_max_ext(ctx, mm1, nullptr, 0.125f, 0.0f);
+    ggml_tensor * mm2  = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, cat)), sm);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+    ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+    ggml_build_forward_expand(gf, sm);
+    ggml_build_forward_expand(gf, mm2);
+    const bool ok_disjoint = fusion_at_mode(gf, cn, GGML_METAL_FUSION_FULL) != nullptr;
+    void * saved_data = mm2->data;
+    mm2->data = prev->data;
+    const bool ok_overlap = fusion_at_mode(gf, cn, GGML_METAL_FUSION_FULL) == nullptr;
+    mm2->data = saved_data;
+    ggml_free(ctx_gf);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+
+    const bool ok = v5.first == 5 && v5.second > 0 &&
+                    v6a.first == 6 && v6a.second > 0 &&
+                    v6b.first == 6 && v6b.second > 0 &&
+                    v7.first == 7 && v7.second > 0 &&
+                    bad_q.first == 0 && bad_m.first == 0 &&
+                    ok_disjoint && ok_overlap;
+    std::printf("ATTN_RES_MIX v5=%d v6a=%d v6b=%d v7=%d q5=%d m32=%d disj=%d ovlp_rej=%d: %s\n",
+        v5.first, v6a.first, v6b.first, v7.first, bad_q.first, bad_m.first, ok_disjoint, ok_overlap, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool check_situ_guards() {
+    auto run = [](bool has_lb, bool with_bias) {
+        ggml_context * ctx = graph_ctx(128);
+        ggml_tensor * merged = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 4, 2);
+        ggml_tensor * gate = ggml_view_3d(ctx, merged, 32, 4, 2, merged->nb[1], merged->nb[2], 0);
+        ggml_tensor * up   = ggml_view_3d(ctx, merged, 32, 4, 2, merged->nb[1], merged->nb[2], 32 * sizeof(float));
+        ggml_tensor * s1 = with_bias ? ggml_scale_bias(ctx, gate, 0.25f, 0.5f) : ggml_scale(ctx, gate, 0.25f);
+        ggml_tensor * t1 = ggml_tanh(ctx, s1);
+        ggml_tensor * s2 = ggml_scale(ctx, t1, 4.0f);
+        ggml_tensor * sg = ggml_sigmoid(ctx, gate);
+        ggml_tensor * m1 = ggml_mul(ctx, s2, sg);
+        ggml_tensor * out = nullptr;
+        if (has_lb) {
+            ggml_tensor * s3 = ggml_scale(ctx, up, 0.1f);
+            ggml_tensor * t2 = ggml_tanh(ctx, s3);
+            ggml_tensor * s4 = ggml_scale(ctx, t2, 10.0f);
+            out = ggml_mul(ctx, m1, s4);
+        } else {
+            out = ggml_mul(ctx, m1, up);
+        }
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        int len = 1;
+        const ggml_metal_fusion * f = structural_fusion_at(gf, s1, &len);
+        const bool matched = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_SITU;
+        const int  deps    = count_alloc_deps(gf, out);
+        ggml_free(ctx);
+        return std::pair<int, int>{ matched ? len : 0, deps };
+    };
+    const auto lb = run(true,  false);
+    const auto nl = run(false, false);
+    const auto bs = run(true,  true);
+    const bool ok = lb.first == 9 && lb.second > 0 && nl.first == 6 && nl.second > 0 && bs.first == 0;
+    std::printf("SITU lb=%d nolb=%d bias=%d (expected 9,6,0): %s\n", lb.first, nl.first, bs.first, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool check_unary_mul_guards() {
+    auto run = [](bool with_cont, int kind, bool bcast_mismatch) {
+        ggml_context * ctx = graph_ctx(128);
+        ggml_tensor * raw = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, bcast_mismatch ? 1 : 4, 2);
+        ggml_tensor * g   = ggml_view_3d(ctx, raw, 32, bcast_mismatch ? 1 : 4, 2, raw->nb[1], raw->nb[2], 32 * sizeof(float));
+        ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 4, 2);
+        ggml_tensor * g_in = with_cont ? ggml_cont(ctx, g) : g;
+        ggml_tensor * u   = kind == 0 ? ggml_sigmoid(ctx, g_in) : (kind == 1 ? ggml_silu(ctx, g_in) : ggml_tanh(ctx, g_in));
+        ggml_tensor * m   = ggml_mul(ctx, x, u);
+        ggml_cgraph * gf  = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, m);
+        int len = 1;
+        const ggml_metal_fusion * f = structural_fusion_at(gf, with_cont ? g_in : u, &len);
+        const bool matched = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_UNARY_MUL;
+        const int  deps    = count_alloc_deps(gf, m);
+        ggml_free(ctx);
+        return std::pair<int, int>{ matched ? len : 0, deps };
+    };
+    const auto sig  = run(false, 0, false);
+    const auto csil = run(true,  1, false);
+    const auto tnh  = run(false, 2, false);
+    const auto bcm  = run(false, 0, true);
+    const bool ok = sig.first == 2 && sig.second > 0 &&
+                    csil.first == 3 && csil.second > 0 &&
+                    tnh.first == 0 && bcm.first == 0;
+    std::printf("UNARY_MUL sig=%d cont_silu=%d tanh=%d bcast=%d (expected 2,3,0,0): %s\n",
+        sig.first, csil.first, tnh.first, bcm.first, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool check_sig_scale_hc_post_guards() {
+    auto run = [](bool with_comb, bool with_bias) {
+        ggml_context * ctx = graph_ctx(128);
+        ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 2);
+        ggml_tensor * res  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 4, 2);
+        ggml_tensor * raw  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 2);
+        ggml_tensor * comb = with_comb ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 4, 2) : nullptr;
+        ggml_tensor * sig  = ggml_sigmoid(ctx, raw);
+        ggml_tensor * sc   = with_bias ? ggml_scale_bias(ctx, sig, 2.0f, 0.1f) : ggml_scale(ctx, sig, 2.0f);
+        ggml_tensor * hc   = ggml_dsv4_hc_post(ctx, x, res, sc, comb);
+        ggml_cgraph * gf   = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, hc);
+        int len = 1;
+        const ggml_metal_fusion * f = structural_fusion_at(gf, sig, &len);
+        const bool matched = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_SIG_SCALE_HC_POST;
+        const int  deps    = count_alloc_deps(gf, hc);
+        ggml_free(ctx);
+        return std::pair<int, int>{ matched ? len : 0, deps };
+    };
+    const auto good = run(false, false);
+    const auto comb = run(true,  false);
+    const auto bias = run(false, true);
+    const bool ok = good.first == 3 && good.second > 0 && comb.first == 0 && bias.first == 0;
+    std::printf("SIG_SCALE_HC_POST good=%d comb=%d bias=%d (expected 3,0,0): %s\n",
+        good.first, comb.first, bias.first, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool check_norm_mul_gated_guards() {
+    auto run = [](int kind, bool bcast_z) {
+        ggml_context * ctx = graph_ctx(128);
+        ggml_tensor * x   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 64, 4, 2, 1);
+        ggml_tensor * w   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
+        ggml_tensor * z0  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, bcast_z ? 1 : 4, 2, 1);
+        ggml_tensor * z   = ggml_view_4d(ctx, z0, 64, bcast_z ? 1 : 4, 2, 1, z0->nb[1], z0->nb[2], z0->nb[3], 64 * sizeof(float));
+        ggml_tensor * rn  = ggml_rms_norm(ctx, x, norm_eps);
+        ggml_tensor * mw  = ggml_mul(ctx, rn, w);
+        ggml_tensor * ug  = kind == 0 ? ggml_silu(ctx, z) : (kind == 1 ? ggml_sigmoid(ctx, z) : ggml_tanh(ctx, z));
+        ggml_tensor * mg  = ggml_mul(ctx, mw, ug);
+        ggml_cgraph * gf  = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, mg);
+        int len = 1;
+        const ggml_metal_fusion * f = structural_fusion_at(gf, rn, &len);
+        const bool matched = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_NORM_MUL_GATED;
+        const int  deps    = count_alloc_deps(gf, mg);
+        ggml_free(ctx);
+        return std::pair<int, int>{ matched ? len : 0, deps };
+    };
+    const auto sil = run(0, false);
+    const auto sig = run(1, false);
+    const auto tnh = run(2, false);
+    const auto bcz = run(0, true);
+    const bool ok = sil.first == 4 && sil.second > 0 &&
+                    sig.first == 4 && sig.second > 0 &&
+                    tnh.first == 0 && bcz.first == 0;
+    std::printf("NORM_MUL_GATED silu=%d sig=%d tanh=%d bcast_z=%d (expected 4,4,0,0): %s\n",
+        sil.first, sig.first, tnh.first, bcz.first, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static void fill_tensor_det(ggml_tensor * t, int seed) {
+    const int64_t ne = ggml_nelements(t);
+    std::vector<float> f32((size_t) ne);
+    for (int64_t i = 0; i < ne; ++i) {
+        f32[(size_t) i] = 0.37f * std::sin(0.13f * (float) (i + 1) + 1.7f * (float) seed) +
+                          0.11f * std::cos(0.29f * (float) (i + 3) + 0.7f * (float) seed);
+    }
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_set(t, f32.data(), 0, ggml_nbytes(t));
+    } else {
+        std::vector<uint8_t> raw(ggml_nbytes(t));
+        const int64_t nrows = ggml_nrows(t);
+        ggml_quantize_chunk(t->type, f32.data(), raw.data(), 0, nrows, t->ne[0], nullptr);
+        ggml_backend_tensor_set(t, raw.data(), 0, raw.size());
+    }
+}
+
+using phase2_graph_builder = std::function<void(
+    ggml_context * ctx,
+    std::vector<ggml_tensor *> & inputs,
+    std::vector<ggml_tensor *> & pre_expand,
+    std::vector<ggml_tensor *> & outputs,
+    ggml_tensor * & fusion_start)>;
+
+static bool run_metal_vs_cpu(
+        const char * name,
+        ggml_backend_t gpu,
+        ggml_backend_t cpu,
+        ggml_metal_fusion_id expected_fusion,
+        float tol,
+        const phase2_graph_builder & build) {
+    auto eval = [&](ggml_backend_t backend, bool check_fusion, bool & fused_ok) {
+        ggml_context * ctx = graph_ctx(256);
+        std::vector<ggml_tensor *> inputs, pre_expand, outputs;
+        ggml_tensor * fusion_start = nullptr;
+        build(ctx, inputs, pre_expand, outputs, fusion_start);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            fill_tensor_det(inputs[i], (int) i + 1);
+        }
+
+        ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+        expand_all(gf, pre_expand);
+        expand_all(gf, outputs);
+
+        if (check_fusion) {
+            const ggml_metal_fusion * f = fusion_at_mode(gf, fusion_start, GGML_METAL_FUSION_FULL);
+            fused_ok = f != nullptr && ggml_metal_fusion_get_id(f) == expected_fusion;
+        }
+
+        ggml_backend_graph_compute(backend, gf);
+
+        std::vector<std::vector<float>> res(outputs.size());
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            res[i].resize((size_t) ggml_nelements(outputs[i]));
+            ggml_backend_tensor_get(outputs[i], res[i].data(), 0, ggml_nbytes(outputs[i]));
+        }
+
+        ggml_free(ctx_gf);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return res;
+    };
+
+    bool fused_ok = false;
+    bool dummy    = false;
+    const auto out_gpu = eval(gpu, true,  fused_ok);
+    const auto out_cpu = eval(cpu, false, dummy);
+
+    float max_diff = 0.0f;
+    for (size_t k = 0; k < out_gpu.size(); ++k) {
+        for (size_t i = 0; i < out_gpu[k].size(); ++i) {
+            const float d = std::fabs(out_gpu[k][i] - out_cpu[k][i]);
+            if (std::isnan(d) || d > max_diff) {
+                max_diff = d;
+            }
+        }
+    }
+
+    const bool ok = fused_ok && !std::isnan(max_diff) && max_diff <= tol;
+    std::printf("Metal vs CPU %-28s: fused=%d max_diff=%.6g (tol=%.4g): %s\n",
+        name, fused_ok, max_diff, tol, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static int run_phase2_numerical_cases() {
+    ggml_backend_dev_t dev_gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!dev_gpu || !dev_cpu) {
+        std::printf("skipping Metal vs CPU numerical cases (missing backend)\n");
+        return 0;
+    }
+    ggml_backend_t gpu = ggml_backend_dev_init(dev_gpu, nullptr);
+    ggml_backend_t cpu = ggml_backend_dev_init(dev_cpu, nullptr);
+
+    int failures = 0;
+
+    // CONVOLVE_SILU_DEC (S=4)
+    failures += run_metal_vs_cpu("CONVOLVE_SILU_DEC S=4", gpu, cpu, GGML_METAL_FUSION_CONVOLVE_SILU_DEC, 1e-4f,
+        [](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+            GGML_UNUSED(pre);
+            const int64_t nc = 4, C = 64, S = 4;
+            ggml_tensor * past = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc - 1, C, S);
+            ggml_tensor * cur  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, C, S);
+            ggml_tensor * cell = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (nc - 1) * C, S);
+            ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, C);
+            inputs = { past, cur, w };
+            ggml_tensor * cat  = ggml_concat(ctx, past, cur, 0);
+            ggml_tensor * last = ggml_view_3d(ctx, cat, nc - 1, C, S, cat->nb[1], cat->nb[2], sizeof(float));
+            ggml_tensor * cpy  = ggml_cpy(ctx, last, cell);
+            ggml_tensor * conv = ggml_ssm_conv(ctx, cat, w);
+            ggml_tensor * silu = ggml_silu(ctx, ggml_reshape_2d(ctx, conv, C, S));
+            outputs = { cpy, silu };
+            fstart = cat;
+        }) ? 0 : 1;
+
+    // CONVOLVE_DYN_DEC (S=4, n_heads=4, C=64)
+    failures += run_metal_vs_cpu("CONVOLVE_DYN_DEC S=4", gpu, cpu, GGML_METAL_FUSION_CONVOLVE_DYN_DEC, 1e-4f,
+        [](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+            GGML_UNUSED(pre);
+            const int64_t nc = 4, n_heads = 4, C = 64, S = 4;
+            ggml_tensor * past = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc - 1, C, S);
+            ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, S);
+            ggml_tensor * cell = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (nc - 1) * C, S);
+            ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, C);
+            ggml_tensor * dyn  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc * n_heads, S);
+            inputs = { past, cur, w, dyn };
+            ggml_tensor * x    = ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, 1, S));
+            ggml_tensor * cat  = ggml_concat(ctx, past, x, 0);
+            ggml_tensor * last = ggml_view_3d(ctx, cat, nc - 1, C, S, cat->nb[1], cat->nb[2], sizeof(float));
+            ggml_tensor * cpy  = ggml_cpy(ctx, last, cell);
+            ggml_tensor * out  = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, cat, w), C, S);
+            ggml_tensor * d3   = ggml_reshape_3d(ctx, dyn, nc, n_heads, S);
+            for (int64_t lag = 0; lag < nc; ++lag) {
+                ggml_tensor * tap = ggml_view_3d(ctx, d3, 1, n_heads, S, d3->nb[1], d3->nb[2], lag * d3->nb[0]);
+                ggml_tensor * win = ggml_view_3d(ctx, cat, 1, C, S, cat->nb[1], cat->nb[2], (nc - 1 - lag) * cat->nb[0]);
+                win = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, win)), C / n_heads, n_heads, S);
+                ggml_tensor * term = ggml_reshape_2d(ctx, ggml_mul(ctx, win, tap), C, S);
+                out = ggml_add(ctx, out, term);
+            }
+            ggml_tensor * sc = ggml_scale(ctx, ggml_add(ctx, cur, out), 1.0f / 3.0f);
+            outputs = { cpy, sc };
+            fstart = cat;
+        }) ? 0 : 1;
+
+    // ATTN_RES_MIX (with RMS, T=1, Q=3, M=5)
+    failures += run_metal_vs_cpu("ATTN_RES_MIX rms T=1 Q=3", gpu, cpu, GGML_METAL_FUSION_ATTN_RES_MIX, 1e-4f,
+        [](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+            const int64_t D = 256, M = 5, Q = 3, T = 1;
+            ggml_tensor * prev = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, M, T);
+            ggml_tensor * cur  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 1, T);
+            ggml_tensor * qry  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, Q);
+            inputs = { prev, cur, qry };
+            ggml_tensor * cn   = ggml_rms_norm(ctx, cur, norm_eps);
+            ggml_tensor * cat  = ggml_concat(ctx, prev, cn, 1);
+            ggml_tensor * mm1  = ggml_mul_mat(ctx, cat, qry);
+            ggml_tensor * sm   = ggml_soft_max_ext(ctx, mm1, nullptr, 0.0625f, 0.0f);
+            ggml_tensor * mm2  = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, cat)), sm);
+            pre = { sm };
+            outputs = { mm2 };
+            fstart = cn;
+        }) ? 0 : 1;
+
+    // ATTN_RES_MIX (no RMS, with REPEAT, T=4, Q=4, M=11)
+    failures += run_metal_vs_cpu("ATTN_RES_MIX rep T=4 Q=4", gpu, cpu, GGML_METAL_FUSION_ATTN_RES_MIX, 1e-4f,
+        [](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+            const int64_t D = 256, M = 11, Q = 4, T = 4;
+            ggml_tensor * prev = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, M, T);
+            ggml_tensor * cur  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 1, T);
+            ggml_tensor * qry  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, Q);
+            inputs = { prev, cur, qry };
+            ggml_tensor * cat  = ggml_concat(ctx, prev, cur, 1);
+            ggml_tensor * rep  = ggml_repeat(ctx, qry, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Q, T));
+            ggml_tensor * mm1  = ggml_mul_mat(ctx, cat, rep);
+            ggml_tensor * sm   = ggml_soft_max_ext(ctx, mm1, nullptr, 0.0625f, 0.0f);
+            ggml_tensor * mm2  = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, cat)), sm);
+            pre = { sm };
+            outputs = { mm2 };
+            fstart = cat;
+        }) ? 0 : 1;
+
+    // SITU (9-op with strided views of merged gate_up)
+    failures += run_metal_vs_cpu("SITU strided 9-op", gpu, cpu, GGML_METAL_FUSION_SITU, 1e-4f,
+        [](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+            GGML_UNUSED(pre);
+            ggml_tensor * merged = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 6, 2);
+            inputs = { merged };
+            ggml_tensor * gate = ggml_view_3d(ctx, merged, 64, 6, 2, merged->nb[1], merged->nb[2], 0);
+            ggml_tensor * up   = ggml_view_3d(ctx, merged, 64, 6, 2, merged->nb[1], merged->nb[2], 64 * sizeof(float));
+            ggml_tensor * s1   = ggml_scale(ctx, gate, 0.25f);
+            ggml_tensor * t1   = ggml_tanh(ctx, s1);
+            ggml_tensor * s2   = ggml_scale(ctx, t1, 4.0f);
+            ggml_tensor * sg   = ggml_sigmoid(ctx, gate);
+            ggml_tensor * m1   = ggml_mul(ctx, s2, sg);
+            ggml_tensor * s3   = ggml_scale(ctx, up, 0.125f);
+            ggml_tensor * t2   = ggml_tanh(ctx, s3);
+            ggml_tensor * s4   = ggml_scale(ctx, t2, 8.0f);
+            ggml_tensor * m2   = ggml_mul(ctx, m1, s4);
+            outputs = { m2 };
+            fstart = s1;
+        }) ? 0 : 1;
+
+    // UNARY_MUL (CONT + SILU + MUL with strided view)
+    failures += run_metal_vs_cpu("UNARY_MUL cont+silu", gpu, cpu, GGML_METAL_FUSION_UNARY_MUL, 1e-4f,
+        [](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+            GGML_UNUSED(pre);
+            ggml_tensor * raw = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, 2);
+            ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 4, 2);
+            inputs = { raw, x };
+            ggml_tensor * gv  = ggml_view_3d(ctx, raw, 64, 4, 2, raw->nb[1], raw->nb[2], 64 * sizeof(float));
+            ggml_tensor * gc  = ggml_cont(ctx, gv);
+            ggml_tensor * u   = ggml_silu(ctx, gc);
+            ggml_tensor * m   = ggml_mul(ctx, x, u);
+            outputs = { m };
+            fstart = gc;
+        }) ? 0 : 1;
+
+    // SIG_SCALE_HC_POST
+    failures += run_metal_vs_cpu("SIG_SCALE_HC_POST", gpu, cpu, GGML_METAL_FUSION_SIG_SCALE_HC_POST, 1e-4f,
+        [](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+            GGML_UNUSED(pre);
+            ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 3);
+            ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, 3);
+            ggml_tensor * raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 3);
+            inputs = { x, res, raw };
+            ggml_tensor * sig = ggml_sigmoid(ctx, raw);
+            ggml_tensor * sc  = ggml_scale(ctx, sig, 2.0f);
+            ggml_tensor * hc  = ggml_dsv4_hc_post(ctx, x, res, sc, nullptr);
+            outputs = { hc };
+            fstart = sig;
+        }) ? 0 : 1;
+
+    // NORM_MUL_GATED (1-sg path: head_dim=128, strided 4D z)
+    failures += run_metal_vs_cpu("NORM_MUL_GATED 1sg d=128", gpu, cpu, GGML_METAL_FUSION_NORM_MUL_GATED, 1e-4f,
+        [](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+            GGML_UNUSED(pre);
+            ggml_tensor * x  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 2, 1);
+            ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+            ggml_tensor * z0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256, 4, 2, 1);
+            inputs = { x, w, z0 };
+            ggml_tensor * z  = ggml_view_4d(ctx, z0, 128, 4, 2, 1, z0->nb[1], z0->nb[2], z0->nb[3], 128 * sizeof(float));
+            ggml_tensor * rn = ggml_rms_norm(ctx, x, norm_eps);
+            ggml_tensor * mw = ggml_mul(ctx, rn, w);
+            ggml_tensor * ug = ggml_silu(ctx, z);
+            ggml_tensor * mg = ggml_mul(ctx, mw, ug);
+            outputs = { mg };
+            fstart = rn;
+        }) ? 0 : 1;
+
+    // NORM_MUL_GATED (multi-sg path: head_dim=512, sigmoid)
+    failures += run_metal_vs_cpu("NORM_MUL_GATED multi d=512", gpu, cpu, GGML_METAL_FUSION_NORM_MUL_GATED, 1e-4f,
+        [](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+            GGML_UNUSED(pre);
+            ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 2, 2);
+            ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 512);
+            ggml_tensor * z  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 2, 2);
+            inputs = { x, w, z };
+            ggml_tensor * rn = ggml_rms_norm(ctx, x, norm_eps);
+            ggml_tensor * mw = ggml_mul(ctx, rn, w);
+            ggml_tensor * ug = ggml_sigmoid(ctx, z);
+            ggml_tensor * mg = ggml_mul(ctx, mw, ug);
+            outputs = { mg };
+            fstart = rn;
+        }) ? 0 : 1;
+
+    // MUL_MAT_MULTI (4-way Q8_0 vs exact dequantized f32, 4-way F16, and 2-way BF16)
+    {
+        ggml_context * ctx = graph_ctx(256);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);
+        ggml_tensor * w0 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 64);
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 33);
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 16);
+        ggml_tensor * w3 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 7);
+        ggml_tensor * m0 = ggml_mul_mat(ctx, w0, x);
+        ggml_tensor * m1 = ggml_mul_mat(ctx, w1, x);
+        ggml_tensor * m2 = ggml_mul_mat(ctx, w2, x);
+        ggml_tensor * m3 = ggml_mul_mat(ctx, w3, x);
+        std::vector<ggml_tensor *> ws  = { w0, w1, w2, w3 };
+        std::vector<ggml_tensor *> mms = { m0, m1, m2, m3 };
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+        fill_tensor_det(x, 1);
+        for (size_t j = 0; j < ws.size(); ++j) {
+            fill_tensor_det(ws[j], (int) j + 2);
+        }
+        ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+        expand_all(gf, mms);
+        const ggml_metal_fusion * f = fusion_at_mode(gf, m0, GGML_METAL_FUSION_FULL);
+        const bool fused_ok = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_MUL_MAT_MULTI;
+        ggml_backend_graph_compute(gpu, gf);
+
+        std::vector<float> xv(256);
+        ggml_backend_tensor_get(x, xv.data(), 0, ggml_nbytes(x));
+        const auto * traits = ggml_get_type_traits(GGML_TYPE_Q8_0);
+        float max_diff = 0.0f;
+        for (size_t j = 0; j < ws.size(); ++j) {
+            std::vector<uint8_t> raw(ggml_nbytes(ws[j]));
+            std::vector<float> wf((size_t) ggml_nelements(ws[j]));
+            std::vector<float> got((size_t) ws[j]->ne[1]);
+            ggml_backend_tensor_get(ws[j], raw.data(), 0, raw.size());
+            ggml_backend_tensor_get(mms[j], got.data(), 0, ggml_nbytes(mms[j]));
+            traits->to_float(raw.data(), wf.data(), ggml_nelements(ws[j]));
+            for (int64_t r = 0; r < ws[j]->ne[1]; ++r) {
+                float ref = 0.0f;
+                for (int64_t k = 0; k < 256; ++k) {
+                    ref += wf[(size_t) (r * 256 + k)] * xv[(size_t) k];
+                }
+                const float d = std::fabs(got[(size_t) r] - ref);
+                if (std::isnan(d) || d > max_diff) {
+                    max_diff = d;
+                }
+            }
+        }
+        const bool ok = fused_ok && !std::isnan(max_diff) && max_diff <= 1e-4f;
+        std::printf("Metal vs ref %-28s: fused=%d max_diff=%.6g (tol=0.0001): %s\n",
+            "MUL_MAT_MULTI 4-way Q8_0", fused_ok, max_diff, ok ? "OK" : "FAIL");
+        failures += ok ? 0 : 1;
+
+        ggml_free(ctx_gf);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    failures += run_metal_vs_cpu("MUL_MAT_MULTI 4-way F16", gpu, cpu, GGML_METAL_FUSION_MUL_MAT_MULTI, 2e-3f,
+        [](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+            GGML_UNUSED(pre);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);
+            ggml_tensor * w0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256, 64);
+            ggml_tensor * w1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256, 33);
+            ggml_tensor * w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256, 16);
+            ggml_tensor * w3 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256, 7);
+            inputs = { x, w0, w1, w2, w3 };
+            ggml_tensor * m0 = ggml_mul_mat(ctx, w0, x);
+            ggml_tensor * m1 = ggml_mul_mat(ctx, w1, x);
+            ggml_tensor * m2 = ggml_mul_mat(ctx, w2, x);
+            ggml_tensor * m3 = ggml_mul_mat(ctx, w3, x);
+            outputs = { m0, m1, m2, m3 };
+            fstart = m0;
+        }) ? 0 : 1;
+
+    failures += run_metal_vs_cpu("MUL_MAT_MULTI 2-way BF16", gpu, cpu, GGML_METAL_FUSION_MUL_MAT_MULTI, 5e-3f,
+        [](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+            GGML_UNUSED(pre);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);
+            ggml_tensor * w0 = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 256, 48);
+            ggml_tensor * w1 = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 256, 19);
+            inputs = { x, w0, w1 };
+            ggml_tensor * m0 = ggml_mul_mat(ctx, w0, x);
+            ggml_tensor * m1 = ggml_mul_mat(ctx, w1, x);
+            outputs = { m0, m1 };
+            fstart = m0;
+        }) ? 0 : 1;
+
+    // NVFP4 high-magnitude mul_mat_id (N=1 fused-scale decode + N=48 mul_mm_id prefill)
+    // prefill must accumulate in f32 so unscaled UE4M3 weights do not overflow half
+    for (int64_t N : { (int64_t) 1, (int64_t) 48 }) {
+        auto eval_nvfp4 = [&](ggml_backend_t backend) {
+            ggml_context * ctx = graph_ctx(128);
+            const int64_t K = 256, M = 64, E = 2;
+            ggml_tensor * w   = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, K, M, E);
+            ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, N);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, N);
+            ggml_tensor * sc  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+            ggml_tensor * out = ggml_mul_mat_id_ext(ctx, w, x, ids, sc, nullptr);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+
+            // fill weights with large magnitude (~1200) matching pre-scale NVFP4 expert blocks
+            std::vector<float> wf((size_t) (K * M * E));
+            for (size_t i = 0; i < wf.size(); ++i) {
+                wf[i] = 1200.0f * (0.6f + 0.4f * std::sin(0.17f * (float) (i + 1)));
+            }
+            std::vector<uint8_t> wraw(ggml_nbytes(w));
+            ggml_quantize_chunk(GGML_TYPE_NVFP4, wf.data(), wraw.data(), 0, M * E, K, nullptr);
+            ggml_backend_tensor_set(w, wraw.data(), 0, wraw.size());
+
+            std::vector<float> xf((size_t) (K * N));
+            for (size_t i = 0; i < xf.size(); ++i) {
+                xf[i] = 2.0f + std::cos(0.11f * (float) (i + 1));
+            }
+            ggml_backend_tensor_set(x, xf.data(), 0, ggml_nbytes(x));
+
+            std::vector<int32_t> idv((size_t) N);
+            for (int64_t i = 0; i < N; ++i) {
+                idv[(size_t) i] = (int32_t) (i % E);
+            }
+            ggml_backend_tensor_set(ids, idv.data(), 0, ggml_nbytes(ids));
+
+            const float scv[2] = { 1.0e-3f, 2.0e-3f };
+            ggml_backend_tensor_set(sc, scv, 0, sizeof(scv));
+
+            ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+            ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_graph_compute(backend, gf);
+
+            std::vector<float> res((size_t) ggml_nelements(out));
+            ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+            ggml_free(ctx_gf);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return res;
+        };
+
+        const auto g = eval_nvfp4(gpu);
+        const auto c = eval_nvfp4(cpu);
+        float max_rel = 0.0f;
+        bool has_nonfinite = false;
+        for (size_t i = 0; i < g.size(); ++i) {
+            if (!std::isfinite(g[i])) {
+                has_nonfinite = true;
+            }
+            const float denom = std::max(1.0f, std::fabs(c[i]));
+            const float rel = std::fabs(g[i] - c[i]) / denom;
+            if (rel > max_rel) {
+                max_rel = rel;
+            }
+        }
+        const bool ok = !has_nonfinite && max_rel <= 1e-2f;
+        char label[64];
+        std::snprintf(label, sizeof(label), "NVFP4 mul_mat_id n=%lld", (long long) N);
+        std::printf("Metal vs CPU %-28s: finite=%d max_rel=%.6g (tol=0.01): %s\n",
+            label, !has_nonfinite, max_rel, ok ? "OK" : "FAIL");
+        failures += ok ? 0 : 1;
+    }
+
+    ggml_backend_free(gpu);
+    ggml_backend_free(cpu);
+    return failures;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) +
+        (check_ssm_conv_res_broadcast_guard() ? 0 : 1) +
+        (check_convolve_dec_guards() ? 0 : 1) +
+        (check_pad_mm_sub_guards() ? 0 : 1) +
+        (check_cont_mm_short_guards() ? 0 : 1) +
+        (check_mul_mat_multi_guards() ? 0 : 1) +
+        (check_convolve_silu_dec_guards() ? 0 : 1) +
+        (check_convolve_dyn_dec_guards() ? 0 : 1) +
+        (check_attn_res_mix_guards() ? 0 : 1) +
+        (check_situ_guards() ? 0 : 1) +
+        (check_unary_mul_guards() ? 0 : 1) +
+        (check_sig_scale_hc_post_guards() ? 0 : 1) +
+        (check_norm_mul_gated_guards() ? 0 : 1) +
+        run_phase2_numerical_cases();
 
     return failures == 0 ? 0 : 1;
 }

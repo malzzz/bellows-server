@@ -8694,3 +8694,65 @@ DECL_MV_T_F32_W64(bf16, bfloat)
 #endif
 DECL_MV_T_F32_W64(bf16e, bf16e)
 
+// Multi-projection wave64 mat-vec: 2..4 projections sharing src1 in one grid
+[[host_name("kernel_mul_mv_multi_q8_0_f32_w64")]]
+kernel void kernel_mul_mv_multi_q8_0_f32_w64(
+        constant ggml_metal_kargs_mul_mv_multi & args,
+        device const char * w0,
+        device const char * w1,
+        device const char * w2,
+        device const char * w3,
+        device const char * src,
+        device       char * d0,
+        device       char * d1,
+        device       char * d2,
+        device       char * d3,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    uint3 local = tgpig;
+    if (local.x < args.nwg[0]) {
+        kernel_mul_mv_q8_0_f32_w64_impl<2, constant ggml_metal_kargs_mul_mv &>(args.m[0], w0, src, d0, nullptr, local, tiisg, sgitg);
+    } else if (local.x < args.nwg[1]) {
+        local.x -= args.nwg[0];
+        kernel_mul_mv_q8_0_f32_w64_impl<2, constant ggml_metal_kargs_mul_mv &>(args.m[1], w1, src, d1, nullptr, local, tiisg, sgitg);
+    } else if (args.n_ops > 2 && local.x < args.nwg[2]) {
+        local.x -= args.nwg[1];
+        kernel_mul_mv_q8_0_f32_w64_impl<2, constant ggml_metal_kargs_mul_mv &>(args.m[2], w2, src, d2, nullptr, local, tiisg, sgitg);
+    } else if (args.n_ops > 3) {
+        local.x -= args.nwg[2];
+        kernel_mul_mv_q8_0_f32_w64_impl<2, constant ggml_metal_kargs_mul_mv &>(args.m[3], w3, src, d3, nullptr, local, tiisg, sgitg);
+    }
+}
+
+#define DECL_MV_MULTI_T_W64(TNAME, T0) \
+[[host_name("kernel_mul_mv_multi_" #TNAME "_f32_w64")]] \
+kernel void kernel_mul_mv_multi_##TNAME##_f32_w64( \
+        constant ggml_metal_kargs_mul_mv_multi & args, \
+        device const char * w0, device const char * w1, device const char * w2, device const char * w3, \
+        device const char * src, \
+        device       char * d0, device       char * d1, device       char * d2, device       char * d3, \
+        uint3  tgpig[[threadgroup_position_in_grid]], \
+        ushort tiisg[[thread_index_in_simdgroup]], \
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) { \
+    uint3 local = tgpig; \
+    if (local.x < args.nwg[0]) { \
+        kernel_mul_mv_t_f32_w64_impl<T0, 2, constant ggml_metal_kargs_mul_mv &>(args.m[0], w0, src, d0, nullptr, local, tiisg, sgitg); \
+    } else if (local.x < args.nwg[1]) { \
+        local.x -= args.nwg[0]; \
+        kernel_mul_mv_t_f32_w64_impl<T0, 2, constant ggml_metal_kargs_mul_mv &>(args.m[1], w1, src, d1, nullptr, local, tiisg, sgitg); \
+    } else if (args.n_ops > 2 && local.x < args.nwg[2]) { \
+        local.x -= args.nwg[1]; \
+        kernel_mul_mv_t_f32_w64_impl<T0, 2, constant ggml_metal_kargs_mul_mv &>(args.m[2], w2, src, d2, nullptr, local, tiisg, sgitg); \
+    } else if (args.n_ops > 3) { \
+        local.x -= args.nwg[2]; \
+        kernel_mul_mv_t_f32_w64_impl<T0, 2, constant ggml_metal_kargs_mul_mv &>(args.m[3], w3, src, d3, nullptr, local, tiisg, sgitg); \
+    } \
+}
+
+DECL_MV_MULTI_T_W64(f32, float)
+DECL_MV_MULTI_T_W64(f16, half)
+#if defined(GGML_METAL_HAS_BF16)
+DECL_MV_MULTI_T_W64(bf16, bfloat)
+#endif
+DECL_MV_MULTI_T_W64(bf16e, bf16e)

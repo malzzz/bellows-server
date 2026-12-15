@@ -1152,6 +1152,33 @@ kernel void kernel_dsv4_hc_post_nocomb_f32_w64(
     }
 }
 
+kernel void kernel_dsv4_hc_post_nocomb_sig_f32(
+        constant ggml_metal_kargs_dsv4_hc_post_sig & args,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr ushort hc = 4;
+
+    const int it = (int) tgpig.y;
+    const int i0 = (int) tgpig.x * (int) ntg.x + (int) tpitg.x;
+    if (i0 >= args.n_embd) {
+        return;
+    }
+
+    const float xv = *(device const float *) (x + (uint64_t) i0 * args.nb_x0 + (uint64_t) it * args.nb_x1);
+    device const char * rb = residual + (uint64_t) i0 * args.nb_r0 + (uint64_t) it * args.nb_r2;
+    FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
+        const float raw = *(device const float *) (post + (uint64_t) idst * args.nb_p0 + (uint64_t) it * args.nb_p1);
+        const float pv  = args.post_scale / (1.0f + exp(-raw));
+        const float rv  = *(device const float *) (rb + (uint64_t) idst * args.nb_r1);
+        *(device float *) (dst + (uint64_t) i0 * args.nb_d0 + (uint64_t) idst * args.nb_d1 + (uint64_t) it * args.nb_d2) = xv * pv + rv;
+    }
+}
+
 kernel void kernel_dsv4_hc_post_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,
@@ -1336,3 +1363,61 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
+
+// 16 lanes per output row; works for both 32-lane and 64-lane simdgroups without shmem
+template <typename T>
+kernel void kernel_control_gated(
+        constant ggml_metal_kargs_control & args,
+        device const char * w_forget,
+        device const char * w_gain,
+        device const char * gate,
+        device const char * cur,
+        device const char * msg,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    using T4 = typename value_type_4<T>::type;
+
+    const short rl  = tiisg & 15;
+    const short rg  = tiisg >> 4;
+    const int   row = (int) tgpig.x * (int) (ntg.x >> 4) + rg;
+    const int   col = (int) tgpig.y;
+
+    const int row_safe = row < args.ne01 ? row : 0;
+
+    device const T4     * wf4 = (device const T4     *) (w_forget + (uint64_t) row_safe * args.nb01);
+    device const T4     * wg4 = (device const T4     *) (w_gain   + (uint64_t) row_safe * args.nb01);
+    device const float4 * g4  = (device const float4 *) (gate     + (uint64_t) col      * args.nb11);
+
+    float dot_f = 0.0f;
+    float dot_g = 0.0f;
+    const int n4 = args.ne00 >> 2;
+    for (int k = rl; k < n4; k += 16) {
+        const float4 gv = g4[k];
+        dot_f += dot(float4(wf4[k]), gv);
+        dot_g += dot(float4(wg4[k]), gv);
+    }
+
+    dot_f += simd_shuffle_xor(dot_f, 8); dot_g += simd_shuffle_xor(dot_g, 8);
+    dot_f += simd_shuffle_xor(dot_f, 4); dot_g += simd_shuffle_xor(dot_g, 4);
+    dot_f += simd_shuffle_xor(dot_f, 2); dot_g += simd_shuffle_xor(dot_g, 2);
+    dot_f += simd_shuffle_xor(dot_f, 1); dot_g += simd_shuffle_xor(dot_g, 1);
+
+    if (rl == 0 && row < args.ne01) {
+        const float f = precise::tanh(dot_f);
+        const float g = precise::tanh(dot_g);
+        const float c = *(device const float *) (cur + (uint64_t) col * args.cur_nb1 + (uint64_t) row * sizeof(float));
+        const float m = *(device const float *) (msg + (uint64_t) col * args.msg_nb1 + (uint64_t) row * sizeof(float));
+        *(device float *) (dst + (uint64_t) col * args.dst_nb1 + (uint64_t) row * sizeof(float)) = (c - f * c) + g * m;
+    }
+}
+
+typedef decltype(kernel_control_gated<float>) kernel_control_gated_f32_t;
+typedef decltype(kernel_control_gated<half>)  kernel_control_gated_f16_t;
+template [[host_name("kernel_control_gated_f32")]] kernel kernel_control_gated_f32_t kernel_control_gated<float>;
+template [[host_name("kernel_control_gated_f16")]] kernel kernel_control_gated_f16_t kernel_control_gated<half>;
+#if defined(GGML_METAL_HAS_BF16)
+typedef decltype(kernel_control_gated<bfloat>) kernel_control_gated_bf16_t;
+template [[host_name("kernel_control_gated_bf16")]] kernel kernel_control_gated_bf16_t kernel_control_gated<bfloat>;
+#endif

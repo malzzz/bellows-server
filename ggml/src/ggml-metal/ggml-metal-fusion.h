@@ -20,7 +20,7 @@ struct ggml_metal_device_props;
 
 // the maximum number of nodes that can be fused in a single kernel
 // (also the maximum length of a packed fusion group during graph optimization)
-#define GGML_METAL_FUSION_MAX 16
+#define GGML_METAL_FUSION_MAX 64
 
 typedef enum ggml_metal_fusion_mode {
     // structural checks for the graph optimizer, which runs before the graph tensors are allocated (weights
@@ -42,7 +42,22 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_TOPK_MOE,     // SOFT_MAX + ARGSORT + GET_ROWS + norm/scale (MoE routing)
     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
+    GGML_METAL_FUSION_SSM_CONV_RES,  // SSM_CONV + ADD + SCALE [+ ADD]
+    GGML_METAL_FUSION_CONVOLVE_DEC,  // CONCAT + CPY(state) + SSM_CONV + ADD + SCALE [+ ADD]
+    GGML_METAL_FUSION_CONVOLVE_DYN_DEC,  // CONCAT + CPY(state) + SSM_CONV + dynamic taps + ADD + SCALE
+    GGML_METAL_FUSION_CONVOLVE_SILU_DEC, // CONCAT + CPY(state) + SSM_CONV + SILU
+    GGML_METAL_FUSION_ATTN_RES_MIX,      // [RMS_NORM +] CONCAT + [REPEAT +] MUL_MAT + SOFT_MAX + CONT + MUL_MAT
+    GGML_METAL_FUSION_SITU,              // beta*tanh(g/beta)*sigmoid(g) * [lb*tanh(u/lb) | u]
+    GGML_METAL_FUSION_UNARY_MUL,         // [CONT +] UNARY(sigmoid/silu) + MUL
+    GGML_METAL_FUSION_SIG_SCALE_HC_POST, // UNARY(sigmoid) + SCALE + DSV4_HC_POST(nocomb)
+    GGML_METAL_FUSION_NORM_MUL_GATED,    // RMS_NORM + MUL(w) + UNARY(sigmoid/silu)(z) + MUL
+    GGML_METAL_FUSION_L2_NORM_SCALE, // [MUL +] L2_NORM + SCALE
+    GGML_METAL_FUSION_CONTROL,       // gated mix: (1 - tanh(w_f*g))*cur + tanh(w_g*g)*msg
+    GGML_METAL_FUSION_CONT_MM_SHORT, // CONT(TRANSPOSE(s)) + MUL_MAT(cont, y) for short K
+    GGML_METAL_FUSION_PAD_MM_SUB,    // PAD(0,1) + MUL_MAT(short) + SUB(sinks)
+    GGML_METAL_FUSION_CONCAT_RMS,    // CONCAT(dim=1) + RMS_NORM
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+    GGML_METAL_FUSION_MUL_MAT_MULTI,// 2..4 adjacent decode MUL_MAT sharing src1
     GGML_METAL_FUSION_SCALE_UNARY,   // SCALE + UNARY (silu/sigmoid) [+ SCALE]
 } ggml_metal_fusion_id;
 

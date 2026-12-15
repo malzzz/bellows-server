@@ -130,6 +130,217 @@ kernel void kernel_ssm_conv_f32_f32_decode_4(
     x[0] = sumf;
 }
 
+kernel void kernel_ssm_conv_f32_f32_res(
+        constant ggml_metal_kargs_ssm_conv_res & args,
+        device const void * src0,
+        device const void * src1,
+        device const void * res1,
+        device const void * res2,
+        device       void * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
+    if (ir >= args.ne01) {
+        return;
+    }
+    const int64_t i2 = tgpig.y;
+    const int64_t i3 = tgpig.z;
+    const int64_t nc = args.ne10;
+
+    device const float * s = (device const float *) ((device const char *) src0 + ir*args.nb01 + i2*args.nb00 + i3*args.nb02);
+    device const float * c = (device const float *) ((device const char *) src1 + ir*args.nb11);
+
+    float sumf = 0.0f;
+    for (int64_t i0 = 0; i0 < nc; ++i0) {
+        sumf += s[i0] * c[i0];
+    }
+
+    const uint64_t off = (uint64_t) ((i3 * args.ne1 + i2) * args.ne0 + ir) * sizeof(float);
+    float out = (sumf + *(device const float *) ((device const char *) res1 + off)) * args.scale;
+    if (args.has_res2) {
+        out += *(device const float *) ((device const char *) res2 + off);
+    }
+    *(device float *) ((device char *) dst + off) = out;
+}
+
+kernel void kernel_ssm_conv_f32_f32_res_4(
+        constant ggml_metal_kargs_ssm_conv_res & args,
+        device const void * src0,
+        device const void * src1,
+        device const void * res1,
+        device const void * res2,
+        device       void * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
+    if (ir >= args.ne01) {
+        return;
+    }
+    const int64_t i2 = tgpig.y;
+    const int64_t i3 = tgpig.z;
+    const int64_t nc = args.ne10;
+
+    device const float4 * s = (device const float4 *) ((device const char *) src0 + ir*args.nb01 + i2*args.nb00 + i3*args.nb02);
+    device const float4 * c = (device const float4 *) ((device const char *) src1 + ir*args.nb11);
+
+    float sumf = 0.0f;
+    for (int64_t i0 = 0; i0 < nc/4; ++i0) {
+        sumf += dot(s[i0], c[i0]);
+    }
+
+    const uint64_t off = (uint64_t) ((i3 * args.ne1 + i2) * args.ne0 + ir) * sizeof(float);
+    float out = (sumf + *(device const float *) ((device const char *) res1 + off)) * args.scale;
+    if (args.has_res2) {
+        out += *(device const float *) ((device const char *) res2 + off);
+    }
+    *(device float *) ((device char *) dst + off) = out;
+}
+
+// fused decode short-conv: reads past+cur into registers, stores shifted state, applies conv + residual + scale [+ residual2]
+kernel void kernel_convolve_decode_f32(
+        constant ggml_metal_kargs_conv_decode & args,
+        device const void * past,
+        device const void * cur,
+        device const void * weight,
+        device const void * res1,
+        device const void * res2,
+        device       void * cell,
+        device       void * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
+    if (ir >= args.ne01) {
+        return;
+    }
+    const int64_t i3 = tgpig.z;
+    const int64_t nc = args.nc;
+
+    device const float * p = (device const float *) ((device const char *) past   + (uint64_t) i3 * args.past_nb2 + (uint64_t) ir * args.past_nb1);
+    const        float   v = *(device const float *) ((device const char *) cur    + (uint64_t) i3 * args.cur_nb2  + (uint64_t) ir * args.cur_nb1);
+    device const float * w = (device const float *) ((device const char *) weight + (uint64_t) ir * args.w_nb1);
+
+    float sv[16];
+    for (int64_t k = 0; k < nc - 1; ++k) {
+        sv[k] = p[k];
+    }
+    sv[nc - 1] = v;
+
+    // write shifted history after reading past, so in-place past == cell stays race-free
+    device float * st = (device float *) ((device char *) cell + (uint64_t) i3 * args.cell_nb1 + (uint64_t) ir * (uint64_t) (nc - 1) * sizeof(float));
+    for (int64_t k = 0; k < nc - 1; ++k) {
+        st[k] = sv[k + 1];
+    }
+
+    float sumf = 0.0f;
+    for (int64_t k = 0; k < nc; ++k) {
+        sumf += sv[k] * w[k];
+    }
+
+    const uint64_t off = (uint64_t) (i3 * args.ne01 + ir) * sizeof(float);
+    float out = (sumf + *(device const float *) ((device const char *) res1 + off)) * args.scale;
+    if (args.has_res2) {
+        out += *(device const float *) ((device const char *) res2 + off);
+    }
+    *(device float *) ((device char *) dst + off) = out;
+}
+
+// fused decode short-conv + silu: reads past+cur, writes shifted state, outputs silu(conv)
+kernel void kernel_convolve_silu_decode_f32(
+        constant ggml_metal_kargs_conv_decode & args,
+        device const void * past,
+        device const void * cur,
+        device const void * weight,
+        device       void * cell,
+        device       void * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
+    if (ir >= args.ne01) {
+        return;
+    }
+    const int64_t i3 = tgpig.z;
+    const int64_t nc = args.nc;
+
+    device const float * p = (device const float *) ((device const char *) past   + (uint64_t) i3 * args.past_nb2 + (uint64_t) ir * args.past_nb1);
+    const        float   v = *(device const float *) ((device const char *) cur    + (uint64_t) i3 * args.cur_nb2  + (uint64_t) ir * args.cur_nb1);
+    device const float * w = (device const float *) ((device const char *) weight + (uint64_t) ir * args.w_nb1);
+
+    float sv[16];
+    for (int64_t k = 0; k < nc - 1; ++k) {
+        sv[k] = p[k];
+    }
+    sv[nc - 1] = v;
+
+    // write shifted history after reading past, so in-place past == cell stays race-free
+    device float * st = (device float *) ((device char *) cell + (uint64_t) i3 * args.cell_nb1 + (uint64_t) ir * (uint64_t) (nc - 1) * sizeof(float));
+    for (int64_t k = 0; k < nc - 1; ++k) {
+        st[k] = sv[k + 1];
+    }
+
+    float sumf = 0.0f;
+    for (int64_t k = 0; k < nc; ++k) {
+        sumf += sv[k] * w[k];
+    }
+
+    const uint64_t off = (uint64_t) (i3 * args.ne01 + ir) * sizeof(float);
+    *(device float *) ((device char *) dst + off) = sumf / (1.0f + exp(-sumf));
+}
+
+// fused decode dynamic-tap short-conv: static conv + per-head dynamic taps + residual + scale
+kernel void kernel_convolve_dyn_decode_f32(
+        constant ggml_metal_kargs_conv_dyn_decode & args,
+        device const void * past,
+        device const void * cur,
+        device const void * weight,
+        device const void * dyn,
+        device const void * res1,
+        device       void * cell,
+        device       void * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
+    if (ir >= args.ne01) {
+        return;
+    }
+    const int64_t i3 = tgpig.z;
+    const int64_t nc = args.nc;
+    const int64_t ih = ir / args.head_dim;
+
+    device const float * p = (device const float *) ((device const char *) past   + (uint64_t) i3 * args.past_nb2 + (uint64_t) ir * args.past_nb1);
+    const        float   v = *(device const float *) ((device const char *) cur    + (uint64_t) i3 * args.cur_nb2  + (uint64_t) ir * args.cur_nb1);
+    device const float * w = (device const float *) ((device const char *) weight + (uint64_t) ir * args.w_nb1);
+    device const float * d = (device const float *) ((device const char *) dyn    + (uint64_t) i3 * args.dyn_nb2  + (uint64_t) ih * args.dyn_nb1);
+
+    float sv[16];
+    for (int64_t k = 0; k < nc - 1; ++k) {
+        sv[k] = p[k];
+    }
+    sv[nc - 1] = v;
+
+    device float * st = (device float *) ((device char *) cell + (uint64_t) i3 * args.cell_nb1 + (uint64_t) ir * (uint64_t) (nc - 1) * sizeof(float));
+    for (int64_t k = 0; k < nc - 1; ++k) {
+        st[k] = sv[k + 1];
+    }
+
+    float sumf = 0.0f;
+    for (int64_t k = 0; k < nc; ++k) {
+        sumf += sv[k] * w[k];
+    }
+    // dynamic tap lag k weights window element (nc - 1 - k)
+    for (int64_t k = 0; k < nc; ++k) {
+        sumf += sv[nc - 1 - k] * d[k];
+    }
+
+    const uint64_t off = (uint64_t) (i3 * args.ne01 + ir) * sizeof(float);
+    const float r1 = *(device const float *) ((device const char *) res1 + off);
+    *(device float *) ((device char *) dst + off) = (r1 + sumf) * args.scale;
+}
+
 // Fused decode variants: apply SiLU to the conv output in-register, so the
 // graph's following silu op is dropped (no extra dispatch, no intermediate).
 kernel void kernel_ssm_conv_f32_f32_decode_silu(

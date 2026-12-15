@@ -466,3 +466,71 @@ typedef decltype(kernel_geglu_quick<float>) kernel_geglu_quick_t;
 
 template [[host_name("kernel_geglu_quick_f32")]] kernel kernel_geglu_quick_t kernel_geglu_quick<float>;
 template [[host_name("kernel_geglu_quick_f16")]] kernel kernel_geglu_quick_t kernel_geglu_quick<half>;
+
+// fused SiTU activation: beta*tanh(g/beta)*sigmoid(g) * [lb*tanh(u/lb) | u]
+template <typename T>
+kernel void kernel_situ_impl(
+        constant ggml_metal_kargs_situ & args,
+        device const char * src_g,
+        device const char * src_u,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i2 = (int) tgpig.y;
+    const int k0 = (int) tgpig.x / args.ne1;
+    const int i1 = (int) tgpig.x - k0 * args.ne1;
+    const int i0 = k0 * (int) ntg.x + (int) tpitg.x;
+    if (i0 >= args.ne0) {
+        return;
+    }
+
+    device const T * g_row = (device const T *) (src_g + (uint64_t) i2 * args.nb_g2 + (uint64_t) i1 * args.nb_g1);
+    device const T * u_row = (device const T *) (src_u + (uint64_t) i2 * args.nb_u2 + (uint64_t) i1 * args.nb_u1);
+    device       T * d_row = (device       T *) (dst   + (uint64_t) i2 * args.nb_d2 + (uint64_t) i1 * args.nb_d1);
+
+    const T g   = g_row[i0];
+    const T u   = u_row[i0];
+    const T act = (args.beta * precise::tanh(g * args.inv_beta)) * (T(1.0f) / (T(1.0f) + exp(-g)));
+    const T uv  = args.has_lb ? (args.lb * precise::tanh(u * args.inv_lb)) : u;
+    d_row[i0]   = act * uv;
+}
+
+typedef decltype(kernel_situ_impl<float>) kernel_situ_t;
+
+template [[host_name("kernel_situ_f32")]]   kernel kernel_situ_t kernel_situ_impl<float>;
+template [[host_name("kernel_situ_f32_4")]] kernel kernel_situ_t kernel_situ_impl<float4>;
+
+// fused [cont(g)] + sigmoid/silu(g) * x for same-shape 4D tensors
+template <typename T>
+kernel void kernel_unary_mul_impl(
+        constant ggml_metal_kargs_unary_mul & args,
+        device const char * src_g,
+        device const char * src_x,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i3 = (int) tgpig.z;
+    const int i2 = (int) tgpig.y;
+    const int k0 = (int) tgpig.x / args.ne1;
+    const int i1 = (int) tgpig.x - k0 * args.ne1;
+    const int i0 = k0 * (int) ntg.x + (int) tpitg.x;
+    if (i0 >= args.ne0) {
+        return;
+    }
+
+    device const T * g_row = (device const T *) (src_g + (uint64_t) i3 * args.nb_g3 + (uint64_t) i2 * args.nb_g2 + (uint64_t) i1 * args.nb_g1);
+    device const T * x_row = (device const T *) (src_x + (uint64_t) i3 * args.nb_x3 + (uint64_t) i2 * args.nb_x2 + (uint64_t) i1 * args.nb_x1);
+    device       T * d_row = (device       T *) (dst   + (uint64_t) i3 * args.nb_d3 + (uint64_t) i2 * args.nb_d2 + (uint64_t) i1 * args.nb_d1);
+
+    const T g  = g_row[i0];
+    const T sg = T(1.0f) / (T(1.0f) + exp(-g));
+    const T a  = args.is_silu ? (g * sg) : sg;
+    d_row[i0]  = x_row[i0] * a;
+}
+
+typedef decltype(kernel_unary_mul_impl<float>) kernel_unary_mul_t;
+
+template [[host_name("kernel_unary_mul_f32")]]   kernel kernel_unary_mul_t kernel_unary_mul_impl<float>;
+template [[host_name("kernel_unary_mul_f32_4")]] kernel kernel_unary_mul_t kernel_unary_mul_impl<float4>;
