@@ -1093,6 +1093,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             return ret;
         }
 
+        if (tensor->op == GGML_OP_PAD && tensor->src[0] != nullptr && ggml_nelements(tensor->src[0]) == 0) {
+            // an empty source has unsplit zero-element slices on every device, so padding it yields a mirrored zero tensor
+            return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+        }
+
         std::vector<ggml_backend_meta_split_state> src_ss(GGML_MAX_SRC, {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1});
         for (size_t i = 0; i < GGML_MAX_SRC; i++) {
             if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
@@ -2473,8 +2478,9 @@ struct ggml_backend_meta_context {
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
 
-    void *                               comm_ctx       = nullptr;
-    ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    void *                                 comm_ctx       = nullptr;
+    ggml_backend_comm_allreduce_tensor_t   comm_allreduce = nullptr;
+    ggml_backend_comm_prepare_allreduce_t  comm_prepare   = nullptr;
 
     // Each slot holds what only depends on the graph's shape: the per-device subgraphs and the
     // sizes derived from them. Swapping moves that state in and out of the live members.
@@ -2580,6 +2586,9 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            comm_prepare = (ggml_backend_comm_prepare_allreduce_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_prepare_allreduce");
         }
     }
 
@@ -3312,7 +3321,23 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         serial_encode = s_se ? atoi(s_se) : 0;
     }
 
+    std::vector<ggml_tensor *> ar_nodes;
+    if (n_backends > 1 && backend_ctx->comm_ctx) {
+        ar_nodes.resize(n_backends);
+    }
+
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
+        const bool has_ar = n_backends > 1 && i < backend_ctx->n_subgraphs - 1;
+        if (has_ar && backend_ctx->comm_ctx) {
+            for (size_t j = 0; j < n_backends; j++) {
+                ggml_cgraph * cgraph_ij = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
+                ar_nodes[j] = cgraph_ij->n_nodes > 0 ? cgraph_ij->nodes[cgraph_ij->n_nodes - 1] : nullptr;
+            }
+            if (backend_ctx->comm_prepare) {
+                backend_ctx->comm_prepare(backend_ctx->comm_ctx, ar_nodes.data());
+            }
+        }
+
         if (!serial_encode && n_backends > 1) {
             std::atomic<int> failed{(int) GGML_STATUS_SUCCESS};
             std::atomic<int> * p_failed = &failed;
@@ -3324,6 +3349,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
             });
             if (failed.load() != (int) GGML_STATUS_SUCCESS) {
+                if (has_ar && backend_ctx->comm_ctx && backend_ctx->comm_prepare) {
+                    backend_ctx->comm_prepare(backend_ctx->comm_ctx, nullptr);
+                }
                 return (ggml_status) failed.load();
             }
         } else
@@ -3331,21 +3359,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             auto & bcj = backend_ctx->backend_configs[j];
             const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
             if (status != GGML_STATUS_SUCCESS) {
+                if (has_ar && backend_ctx->comm_ctx && backend_ctx->comm_prepare) {
+                    backend_ctx->comm_prepare(backend_ctx->comm_ctx, nullptr);
+                }
                 return status;
             }
         }
 
-        if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
+        if (has_ar) {
             bool backend_allreduce_success = false;
             if (backend_ctx->comm_ctx) {
-                std::vector<ggml_tensor *> nodes;
-                nodes.reserve(n_backends);
-                for (size_t j = 0; j < n_backends; j++) {
-                    auto & bcj = backend_ctx->backend_configs[j];
-                    ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
-                    nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
-                }
-                backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
+                backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, ar_nodes.data());
             }
 
             if (!backend_allreduce_success) {

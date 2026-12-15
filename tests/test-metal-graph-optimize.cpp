@@ -4188,7 +4188,7 @@ static int run_tier2b_tp2_cases() {
             unsetenv("TOSH_MGPU_ONESHOT_F16");
         }
 
-        for (size_t n_cards : { (size_t) 3, (size_t) 4 }) {
+        for (size_t n_cards : { (size_t) 2, (size_t) 3, (size_t) 4 }) {
             const bool emulated = n_cards > gpus.size();
             ggml_backend_t bks[4]  = {};
             ggml_metal_t   ctxs[4] = {};
@@ -4198,22 +4198,36 @@ static int run_tier2b_tp2_cases() {
             }
             struct ggml_metal_os_ring * ring = nullptr;
 
-            enum tp_fb_kind { TPFB_ADD_RMS_SRC0, TPFB_ADD_RMS_SRC1, TPFB_ADD_DST, TPFB_HC_POST_4OP };
+            enum tp_fb_kind {
+                TPFB_ADD_RMS_SRC0,
+                TPFB_ADD_RMS_SRC1,
+                TPFB_ADD_DST,
+                TPFB_HC_POST_4OP,
+                TPFB_GATE_ADD3_Y,
+                TPFB_GATE_ADD4_Y,
+                TPFB_GATE_ADD4_R,
+                TPFB_GATE_ADD3_OVLP,
+            };
             struct tp_fb_case { tp_fb_kind kind; int64_t D; int64_t nt; uint32_t zmask; const char * tag; };
             const tp_fb_case cases[] = {
-                { TPFB_ADD_RMS_SRC0, 256, 1, 0u, "add_rms_src0 nt=1"  },
-                { TPFB_ADD_RMS_SRC1, 256, 1, 0u, "add_rms_src1c nt=1" },
-                { TPFB_ADD_RMS_SRC1, 256, 8, 0u, "add_rms_src1 nt=8"  },
-                { TPFB_ADD_RMS_SRC1, 256, 4, 1u, "add_rms_zmask nt=4" },
-                { TPFB_ADD_DST,      256, 8, 0u, "add_dst nt=8"       },
-                { TPFB_HC_POST_4OP,  256, 4, 0u, "hc_post_4op nt=4"   },
+                { TPFB_ADD_RMS_SRC0,   256, 1, 0u, "add_rms_src0 nt=1"   },
+                { TPFB_ADD_RMS_SRC1,   256, 1, 0u, "add_rms_src1c nt=1"  },
+                { TPFB_ADD_RMS_SRC1,   256, 8, 0u, "add_rms_src1 nt=8"   },
+                { TPFB_ADD_RMS_SRC1,   256, 4, 1u, "add_rms_zmask nt=4"  },
+                { TPFB_ADD_DST,        256, 8, 0u, "add_dst nt=8"        },
+                { TPFB_HC_POST_4OP,    256, 4, 0u, "hc_post_4op nt=4"    },
+                { TPFB_GATE_ADD3_Y,    256, 1, 0u, "gate_add3_y nt=1"    },
+                { TPFB_GATE_ADD3_Y,    256, 4, 1u, "gate_add3_y zm nt=4" },
+                { TPFB_GATE_ADD4_Y,    256, 4, 0u, "gate_add4_y nt=4"    },
+                { TPFB_GATE_ADD4_R,    256, 1, 0u, "gate_add4_r nt=1"    },
+                { TPFB_GATE_ADD3_OVLP, 256, 4, 0u, "gate_add3_ovlp nt=4" },
             };
 
             uint64_t round_id = 1;
             for (const auto & tc : cases) {
                 const size_t n_el = (size_t) (tc.D * tc.nt);
                 std::vector<std::vector<float>> pvals(n_cards, std::vector<float>(n_el));
-                std::vector<float> rv(n_el), wv((size_t) tc.D);
+                std::vector<float> rv(n_el), wv((size_t) tc.D), xv(n_el), gv((size_t) tc.nt);
                 std::vector<float> hrv(n_el * 4), hraw((size_t) (4 * tc.nt));
                 for (size_t i = 0; i < n_cards; ++i) {
                     for (size_t k = 0; k < n_el; ++k) {
@@ -4222,6 +4236,10 @@ static int run_tier2b_tp2_cases() {
                 }
                 for (size_t k = 0; k < n_el; ++k) {
                     rv[k] = 0.8f * std::cos(0.05f * (float) (k + 1));
+                    xv[k] = 0.4f * std::sin(0.07f * (float) (k + 1));
+                }
+                for (size_t k = 0; k < (size_t) tc.nt; ++k) {
+                    gv[k] = 0.5f * std::cos(0.31f * (float) (k + 1));
                 }
                 for (size_t k = 0; k < (size_t) tc.D; ++k) {
                     wv[k] = 1.0f + 0.2f * std::sin(0.09f * (float) k);
@@ -4270,7 +4288,7 @@ static int run_tier2b_tp2_cases() {
                         out_a[i] = a;
                         gfs[i] = ggml_new_graph(gcs[i]);
                         ggml_build_forward_expand(gfs[i], a);
-                    } else {
+                    } else if (tc.kind == TPFB_HC_POST_4OP) {
                         ggml_tensor * hres = ggml_new_tensor_3d(gcs[i], GGML_TYPE_F32, tc.D, 4, tc.nt);
                         ggml_tensor * raw  = ggml_new_tensor_2d(gcs[i], GGML_TYPE_F32, 4, tc.nt);
                         ggml_tensor * pre  = ggml_scale(gcs[i], raw, 0.25f);
@@ -4285,10 +4303,36 @@ static int run_tier2b_tp2_cases() {
                         out_a[i] = hc;
                         gfs[i] = ggml_new_graph(gcs[i]);
                         ggml_build_forward_expand(gfs[i], hc);
+                    } else {
+                        ggml_tensor * x = ggml_new_tensor_2d(gcs[i], GGML_TYPE_F32, tc.D, tc.nt);
+                        ggml_tensor * g = ggml_new_tensor_2d(gcs[i], GGML_TYPE_F32, 1, tc.nt);
+                        ggml_tensor * r = ggml_new_tensor_2d(gcs[i], GGML_TYPE_F32, tc.D, tc.nt);
+                        ggml_tensor * x_in = tc.kind == TPFB_GATE_ADD3_OVLP ? ggml_scale(gcs[i], x, 1.5f) : x;
+                        ggml_tensor * sg = ggml_sigmoid(gcs[i], g);
+                        ggml_tensor * ml = ggml_mul(gcs[i], x_in, sg);
+                        ggml_tensor * o = nullptr;
+                        if (tc.kind == TPFB_GATE_ADD3_Y || tc.kind == TPFB_GATE_ADD3_OVLP) {
+                            o = ggml_add(gcs[i], ml, part);
+                        } else if (tc.kind == TPFB_GATE_ADD4_Y) {
+                            ggml_tensor * a1 = ggml_add(gcs[i], ml, part);
+                            o = ggml_add(gcs[i], a1, r);
+                        } else {
+                            ggml_tensor * a1 = ggml_add(gcs[i], ml, r);
+                            o = ggml_add(gcs[i], a1, part);
+                        }
+                        ggml_set_output(o);
+                        bufs[i] = ggml_backend_alloc_ctx_tensors(gcs[i], bks[i]);
+                        ggml_backend_tensor_set(part, pvals[i].data(), 0, n_el * sizeof(float));
+                        ggml_backend_tensor_set(x,    xv.data(),       0, n_el * sizeof(float));
+                        ggml_backend_tensor_set(g,    gv.data(),       0, (size_t) tc.nt * sizeof(float));
+                        ggml_backend_tensor_set(r,    rv.data(),       0, n_el * sizeof(float));
+                        out_a[i] = o;
+                        gfs[i] = ggml_new_graph(gcs[i]);
+                        ggml_build_forward_expand(gfs[i], o);
                     }
                 }
 
-                // cards 0, 1 arm fb_residual with n_peers = n_cards - 1; cards 2..n-1 reduce in-place
+                // cards arm fb_residual with n_peers = n_cards - 1 (including tosh_gate_add_f32 and deferred wait overlap)
                 const bool ran = ggml_metal_allreduce_oneshot(&ring, ctxs, parts, n_cards, round_id++, tc.zmask);
                 for (size_t i = 0; i < n_cards; ++i) {
                     ggml_metal_graph_compute(ctxs[i], gfs[i]);
@@ -4341,7 +4385,7 @@ static int run_tier2b_tp2_cases() {
                             if (!std::isfinite(ga[k])) { finite = false; }
                             max_rel = std::max(max_rel, (float) (std::fabs((double) ga[k] - ra) / std::max(1.0, std::fabs(ra))));
                         }
-                    } else {
+                    } else if (tc.kind == TPFB_HC_POST_4OP) {
                         std::vector<float> ghc(hrv.size());
                         ggml_backend_tensor_get(out_a[i], ghc.data(), 0, hrv.size() * sizeof(float));
                         for (int64_t t = 0; t < tc.nt; ++t) {
@@ -4353,6 +4397,20 @@ static int run_tier2b_tp2_cases() {
                                     if (!std::isfinite(ghc[hidx])) { finite = false; }
                                     max_rel = std::max(max_rel, (float) (std::fabs((double) ghc[hidx] - ref) / std::max(1.0, std::fabs(ref))));
                                 }
+                            }
+                        }
+                    } else {
+                        std::vector<float> go(n_el);
+                        ggml_backend_tensor_get(out_a[i], go.data(), 0, n_el * sizeof(float));
+                        const double xscale = tc.kind == TPFB_GATE_ADD3_OVLP ? 1.5 : 1.0;
+                        const bool has_r = (tc.kind == TPFB_GATE_ADD4_Y || tc.kind == TPFB_GATE_ADD4_R);
+                        for (int64_t row = 0; row < tc.nt; ++row) {
+                            const double sv = 1.0 / (1.0 + std::exp(-(double) gv[(size_t) row]));
+                            for (int64_t j = 0; j < tc.D; ++j) {
+                                const size_t idx = (size_t) (row * tc.D + j);
+                                const double ref = (double) xv[idx] * xscale * sv + sum_p[idx] + (has_r ? (double) rv[idx] : 0.0);
+                                if (!std::isfinite(go[idx])) { finite = false; }
+                                max_rel = std::max(max_rel, (float) (std::fabs((double) go[idx] - ref) / std::max(1.0, std::fabs(ref))));
                             }
                         }
                     }
@@ -4880,6 +4938,278 @@ static int run_tier2b_tp2_cases() {
 
             if (old_hier) { setenv("TOSH_MGPU_HIERARCHICAL", saved_hier.c_str(), 1); } else { unsetenv("TOSH_MGPU_HIERARCHICAL"); }
             if (old_sf16) { setenv("TOSH_MGPU_STAGE_F16", saved_sf16.c_str(), 1); } else { unsetenv("TOSH_MGPU_STAGE_F16"); }
+        }
+
+        // 5d. Pack 4B: multi-layer (6 layers > FUSE_BATCH=4) fused pl_pub + shared-expert deferred wait overlap
+        //     + tosh_gate_add_f32 (3-op and 4-op, y and r) + non-folded multi-consumer overlap + mirrored sampling
+        {
+            struct p4b_ud { int64_t shards[4]; };
+            p4b_ud ud = { { 64, 64, 64, 64 } };
+            auto get_split_p4b = [](const ggml_tensor * t, void * p) -> ggml_backend_meta_split_state {
+                const auto * u = (const p4b_ud *) p;
+                ggml_backend_meta_split_state s = {};
+                if (std::strncmp(t->name, "w_up_", 5) == 0) {
+                    s.axis = GGML_BACKEND_SPLIT_AXIS_1;
+                    for (int j = 0; j < 4; ++j) { s.ne[j] = u->shards[j]; }
+                } else if (std::strncmp(t->name, "w_dn_", 5) == 0) {
+                    s.axis = GGML_BACKEND_SPLIT_AXIS_0;
+                    for (int j = 0; j < 4; ++j) { s.ne[j] = u->shards[j]; }
+                } else {
+                    s.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+                }
+                s.nr[0] = 1;
+                s.n_segments = 1;
+                return s;
+            };
+
+            ggml_backend_dev_t meta_dev = ggml_backend_meta_device(devs4, 4, get_split_p4b, &ud);
+            ggml_backend_t meta = ggml_backend_dev_init(meta_dev, nullptr);
+            ggml_backend_t gpu0 = ggml_backend_dev_init(gpus[0], nullptr);
+
+            const int64_t D = 256, H = 256, V = 1024;
+            for (int64_t nt : { (int64_t) 1, (int64_t) 4 }) {
+                auto run_p4b = [&](ggml_backend_t backend, std::vector<int32_t> & out_top_ids, std::vector<float> & out_top_vals, int32_t & out_argmax) {
+                    ggml_context * ctx_in = graph_ctx(128);
+                    ggml_tensor * x = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, D, nt);
+                    ggml_set_name(x, "x");
+                    ggml_tensor * w_up[6] = {}, * w_dn[6] = {}, * w_sh[6] = {}, * w_g[6] = {};
+                    char nm[32];
+                    for (int li = 0; li < 6; ++li) {
+                        w_up[li] = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, D, H);
+                        w_dn[li] = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, H, D);
+                        w_sh[li] = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, D, D);
+                        w_g[li]  = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, D, 1);
+                        std::snprintf(nm, sizeof(nm), "w_up_%d", li); ggml_set_name(w_up[li], nm);
+                        std::snprintf(nm, sizeof(nm), "w_dn_%d", li); ggml_set_name(w_dn[li], nm);
+                        std::snprintf(nm, sizeof(nm), "w_sh_%d", li); ggml_set_name(w_sh[li], nm);
+                        std::snprintf(nm, sizeof(nm), "w_g_%d",  li); ggml_set_name(w_g[li],  nm);
+                    }
+                    ggml_tensor * w_out = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, D, V);
+                    ggml_set_name(w_out, "w_out_mirrored");
+
+                    ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                    fill_tensor_det(x, 13);
+                    for (int li = 0; li < 6; ++li) {
+                        fill_tensor_det(w_up[li], 31 + li * 11);
+                        fill_tensor_det(w_dn[li], 61 + li * 17);
+                        fill_tensor_det(w_sh[li], 97 + li * 19);
+                        fill_tensor_det(w_g[li],  131 + li * 7);
+                    }
+                    fill_tensor_det(w_out, 211);
+
+                    ggml_context * ctx = graph_ctx(256);
+                    ggml_tensor * cur = x;
+                    for (int li = 0; li < 6; ++li) {
+                        ggml_tensor * h  = ggml_mul_mat(ctx, w_up[li], cur);
+                        ggml_tensor * hs = ggml_scale(ctx, h, 1.0f / (float) D);
+                        ggml_tensor * p  = ggml_mul_mat(ctx, w_dn[li], hs);
+                        ggml_tensor * ps = ggml_scale(ctx, p, 1.0f / (float) H);
+
+                        // independent shared-expert work before consuming ps -> exercises deferred wait overlap
+                        ggml_tensor * sh = ggml_scale(ctx, ggml_mul_mat(ctx, w_sh[li], cur), 1.0f / (float) D);
+                        ggml_tensor * gt = ggml_scale(ctx, ggml_mul_mat(ctx, w_g[li], cur), 1.0f / (float) D);
+                        ggml_tensor * sg = ggml_sigmoid(ctx, gt);
+                        ggml_tensor * ml = ggml_mul(ctx, sh, sg);
+
+                        if (li == 4) {
+                            // two consumers of ps after sh -> exercises non-folded (arm == false) deferred wait overlap
+                            ggml_tensor * a1 = ggml_add(ctx, ml, ps);
+                            ggml_tensor * a2 = ggml_scale(ctx, ps, 0.25f);
+                            cur = ggml_add(ctx, a1, a2);
+                        } else if (li % 3 == 0) {
+                            // 3-op gate_add with fb_residual on y
+                            cur = ggml_add(ctx, ml, ps);
+                        } else if (li % 3 == 1) {
+                            // 4-op gate_add with fb_residual on y
+                            ggml_tensor * a1 = ggml_add(ctx, ml, ps);
+                            cur = ggml_add(ctx, a1, cur);
+                        } else {
+                            // 4-op gate_add with fb_residual on r
+                            ggml_tensor * a1 = ggml_add(ctx, ml, cur);
+                            cur = ggml_add(ctx, a1, ps);
+                        }
+                    }
+
+                    // mirrored output projection + backend sampling ops (pad, view, top_k, get_rows, argmax, softmax, cumsum)
+                    ggml_tensor * logits = ggml_mul_mat(ctx, w_out, cur);
+                    ggml_tensor * lpad   = ggml_pad(ctx, logits, 0, 1, 0, 0);
+                    ggml_tensor * lrow   = ggml_view_1d(ctx, lpad, V, (size_t) (nt - 1) * lpad->nb[1]);
+                    ggml_tensor * topk   = ggml_top_k(ctx, lrow, 10);
+                    ggml_tensor * l2d    = ggml_reshape_2d(ctx, lrow, 1, V);
+                    ggml_tensor * topv   = ggml_get_rows(ctx, l2d, topk);
+                    ggml_tensor * probs  = ggml_soft_max(ctx, ggml_reshape_1d(ctx, topv, 10));
+                    ggml_tensor * csum   = ggml_cumsum(ctx, probs);
+                    ggml_tensor * best   = ggml_argmax(ctx, lrow);
+                    ggml_set_output(cur);
+                    ggml_set_output(topk);
+                    ggml_set_output(csum);
+                    ggml_set_output(best);
+
+                    ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+                    ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+                    ggml_build_forward_expand(gf, cur);
+                    ggml_build_forward_expand(gf, topk);
+                    ggml_build_forward_expand(gf, csum);
+                    ggml_build_forward_expand(gf, best);
+
+                    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                    ggml_gallocr_alloc_graph(galloc, gf);
+                    ggml_backend_graph_compute(backend, gf);
+
+                    std::vector<float> vals((size_t) ggml_nelements(cur));
+                    out_top_ids.resize(10);
+                    out_top_vals.resize(10);
+                    ggml_backend_tensor_get(cur,  vals.data(),         0, ggml_nbytes(cur));
+                    ggml_backend_tensor_get(topk, out_top_ids.data(),  0, ggml_nbytes(topk));
+                    ggml_backend_tensor_get(csum, out_top_vals.data(), 0, ggml_nbytes(csum));
+                    ggml_backend_tensor_get(best, &out_argmax,         0, ggml_nbytes(best));
+
+                    ggml_gallocr_free(galloc);
+                    ggml_free(ctx_gf);
+                    ggml_free(ctx);
+                    ggml_backend_buffer_free(buf_in);
+                    ggml_free(ctx_in);
+                    return vals;
+                };
+
+                std::vector<int32_t> id_m, id_g1;
+                std::vector<float>   cs_m, cs_g1;
+                int32_t arg_m = -1, arg_g1 = -1;
+                const auto g  = run_p4b(meta, id_m, cs_m, arg_m);
+                const auto g1 = run_p4b(gpu0, id_g1, cs_g1, arg_g1);
+                float max_rel = 0.0f;
+                bool finite = true;
+                for (size_t k = 0; k < g.size(); ++k) {
+                    if (!std::isfinite(g[k])) { finite = false; break; }
+                    max_rel = std::max(max_rel, std::fabs(g[k] - g1[k]) / std::max(1.0f, std::fabs(g1[k])));
+                }
+                float cs_diff = 0.0f;
+                for (size_t k = 0; k < cs_m.size(); ++k) {
+                    if (!std::isfinite(cs_m[k])) { finite = false; break; }
+                    cs_diff = std::max(cs_diff, std::fabs(cs_m[k] - cs_g1[k]));
+                }
+                const float tol = nt >= 4 ? 5e-3f : 5e-4f;
+                const bool ids_ok = (arg_m == arg_g1) && (id_m == id_g1);
+                const bool ok = finite && max_rel <= tol && cs_diff <= 1e-2f && ids_ok;
+                std::printf("TP4[pack4b] 6-layer ovlp+fuse+sample nt=%lld: vs_gpu=%.6g (<=%.4g) csum=%.4g arg=%d/%d ids=%d: %s\n",
+                    (long long) nt, max_rel, tol, cs_diff, arg_m, arg_g1, ids_ok ? 1 : 0, ok ? "OK" : "FAIL");
+                failures += ok ? 0 : 1;
+            }
+
+            // pad of an empty [V, 0] tensor on Meta BEFORE first consumer of a pending fb_residual
+            // (exercises fb_residual_before overlap scan against an empty NULL-buffer source)
+            {
+                ggml_context * ctx_in = graph_ctx(16);
+                ggml_tensor * x0    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, D, 1);
+                ggml_tensor * w_up0 = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, D, H);
+                ggml_tensor * w_dn0 = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, H, D);
+                ggml_set_name(x0,    "x");
+                ggml_set_name(w_up0, "w_up_0");
+                ggml_set_name(w_dn0, "w_dn_0");
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, meta);
+                fill_tensor_det(x0,    19);
+                fill_tensor_det(w_up0, 37);
+                fill_tensor_det(w_dn0, 73);
+
+                ggml_context * ctx = graph_ctx(32);
+                ggml_tensor * h  = ggml_scale(ctx, ggml_mul_mat(ctx, w_up0, x0), 1.0f / (float) D);
+                ggml_tensor * ps = ggml_scale(ctx, ggml_mul_mat(ctx, w_dn0, h),  1.0f / (float) H);
+                ggml_tensor * empty_logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, V, 0);
+                ggml_tensor * padded = ggml_pad(ctx, empty_logits, 0, 1, 0, 0);
+                ggml_tensor * row0   = ggml_view_1d(ctx, padded, V, 0);
+                ggml_tensor * out_y  = ggml_add(ctx, ps, x0);
+                ggml_set_output(row0);
+                ggml_set_output(out_y);
+
+                ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+                ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+                // expand ps first so the allreduce boundary runs before subgraph 1, then row0 before out_y
+                ggml_build_forward_expand(gf, ps);
+                ggml_build_forward_expand(gf, row0);
+                ggml_build_forward_expand(gf, out_y);
+
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(meta));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                ggml_backend_graph_compute(meta, gf);
+
+                std::vector<float> got((size_t) V, 1.0f);
+                std::vector<float> got_y((size_t) D, 0.0f);
+                ggml_backend_tensor_get(row0,  got.data(),   0, ggml_nbytes(row0));
+                ggml_backend_tensor_get(out_y, got_y.data(), 0, ggml_nbytes(out_y));
+                bool all_zero = true;
+                for (float v : got) {
+                    if (v != 0.0f) { all_zero = false; break; }
+                }
+                bool y_finite = true;
+                for (float v : got_y) {
+                    if (!std::isfinite(v)) { y_finite = false; break; }
+                }
+                const bool ok = all_zero && y_finite;
+                std::printf("TP4[pack4b] pad empty [V,0]->[V,1] after AR on Meta: all_zero=%d y_finite=%d: %s\n",
+                    all_zero ? 1 : 0, y_finite ? 1 : 0, ok ? "OK" : "FAIL");
+                failures += ok ? 0 : 1;
+
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx_gf);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+            }
+
+            // 4-op tosh_gate_add with unaligned r (offs % 16 == 4) must safely fall back
+            {
+                ggml_context * ctx = graph_ctx(32);
+                ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 2);
+                ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 2);
+                ggml_tensor * y = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 2);
+                ggml_tensor * r_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D * 2 + 1);
+                ggml_tensor * r_ua   = ggml_view_2d(ctx, r_base, D, 2, (size_t) D * sizeof(float), sizeof(float));
+                ggml_tensor * sg = ggml_sigmoid(ctx, g);
+                ggml_tensor * ml = ggml_mul(ctx, x, sg);
+                ggml_tensor * a1 = ggml_add(ctx, y, ml);
+                ggml_tensor * a2 = ggml_add(ctx, a1, r_ua);
+                ggml_set_output(a2);
+
+                ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+                ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+                ggml_build_forward_expand(gf, a2);
+
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu0);
+                std::vector<float> gv = { 0.3f, -0.7f };
+                std::vector<float> xv((size_t) D * 2), yv((size_t) D * 2), rbv((size_t) D * 2 + 1);
+                for (size_t k = 0; k < xv.size(); ++k) {
+                    xv[k] = 0.5f * std::sin(0.03f * (float) (k + 1));
+                    yv[k] = 0.4f * std::cos(0.05f * (float) (k + 1));
+                }
+                for (size_t k = 0; k < rbv.size(); ++k) {
+                    rbv[k] = 0.3f * std::sin(0.07f * (float) (k + 1));
+                }
+                ggml_backend_tensor_set(g,      gv.data(),  0, gv.size() * sizeof(float));
+                ggml_backend_tensor_set(x,      xv.data(),  0, xv.size() * sizeof(float));
+                ggml_backend_tensor_set(y,      yv.data(),  0, yv.size() * sizeof(float));
+                ggml_backend_tensor_set(r_base, rbv.data(), 0, rbv.size() * sizeof(float));
+
+                ggml_backend_graph_compute(gpu0, gf);
+                std::vector<float> got((size_t) D * 2);
+                ggml_backend_tensor_get(a2, got.data(), 0, got.size() * sizeof(float));
+                float max_err = 0.0f;
+                for (size_t k = 0; k < got.size(); ++k) {
+                    const float s = 1.0f / (1.0f + std::exp(-gv[k / (size_t) D]));
+                    const float ref = yv[k] + xv[k] * s + rbv[k + 1];
+                    max_err = std::max(max_err, std::fabs(got[k] - ref));
+                }
+                const bool ok = std::isfinite(max_err) && max_err < 1e-5f;
+                std::printf("TP4[pack4b] gate_add4 unaligned r fallback: max_err=%.6g: %s\n",
+                    max_err, ok ? "OK" : "FAIL");
+                failures += ok ? 0 : 1;
+
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx_gf);
+                ggml_free(ctx);
+            }
+
+            ggml_backend_free(gpu0);
+            ggml_backend_free(meta);
         }
     }
 

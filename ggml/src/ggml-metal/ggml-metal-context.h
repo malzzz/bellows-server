@@ -80,6 +80,14 @@ void ggml_metal_os_ring_free(struct ggml_metal_os_ring * ring);
 bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_metal_t * ctxs,
                                   struct ggml_tensor ** tensors, size_t n, uint64_t seq, uint32_t zero_mask);
 
+// Hint to leave each subgraph's compute encoder open when the upcoming all-reduce will run
+// oneshot pl_pub, eliminating one encoder switch and command buffer bubble per boundary.
+// Passing tensors == NULL cancels any pending hint and flushes open held encoders.
+void ggml_metal_prepare_oneshot_pub(struct ggml_metal_os_ring * ring, ggml_metal_t * ctxs,
+                                    struct ggml_tensor ** tensors, size_t n, int64_t peer_min_batch);
+
+void ggml_metal_flush_held_encoders(ggml_metal_t * ctxs, size_t n);
+
 // Zero a tensor with a blit fill on its own device. The allreduce uses it for the slices no
 // device computed, so the metal path can contribute zeros instead of falling back to the
 // generic butterfly. Queued ahead of whatever the collective encodes next on this device.

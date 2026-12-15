@@ -1311,12 +1311,43 @@ static bool ggml_backend_metal_comm_allreduce_noop(void) {
     return v == 1;
 }
 
+static void ggml_backend_metal_comm_flush_enc_holds(ggml_backend_metal_comm_context * comm_ctx) {
+    const size_t n_backends = comm_ctx->backends.size();
+    std::vector<ggml_metal_t> ctxs(n_backends);
+    for (size_t i = 0; i < n_backends; ++i) {
+        ctxs[i] = (ggml_metal_t) comm_ctx->backends[i]->context;
+    }
+    ggml_metal_flush_held_encoders(ctxs.data(), n_backends);
+}
+
+static void ggml_backend_metal_comm_prepare_allreduce(void * comm_ctx_v, ggml_tensor ** tensors) {
+    auto * comm_ctx = (ggml_backend_metal_comm_context *) comm_ctx_v;
+    if (tensors == nullptr) {
+        ggml_backend_metal_comm_flush_enc_holds(comm_ctx);
+        return;
+    }
+    if (ggml_backend_metal_comm_allreduce_noop()) {
+        return;
+    }
+    const size_t n_backends = comm_ctx->backends.size();
+    if (n_backends < 2 || n_backends > 4 || comm_ctx->os_ring == nullptr) {
+        return;
+    }
+    ggml_metal_t ctxs[4];
+    for (size_t i = 0; i < n_backends; ++i) {
+        if (tensors[i] == nullptr || !ggml_backend_buffer_is_metal(tensors[i]->buffer)) {
+            return;
+        }
+        ctxs[i] = (ggml_metal_t) comm_ctx->backends[i]->context;
+    }
+    ggml_metal_prepare_oneshot_pub(comm_ctx->os_ring, ctxs, tensors, n_backends, comm_ctx->peer_min_batch);
+}
+
 static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_tensor ** tensors) {
+    auto * comm_ctx = (ggml_backend_metal_comm_context *) comm_ctx_v;
     if (ggml_backend_metal_comm_allreduce_noop()) {
         return true;
     }
-
-    auto * comm_ctx = (ggml_backend_metal_comm_context *) comm_ctx_v;
 
     const size_t n_backends = comm_ctx->backends.size();
 
@@ -1324,12 +1355,14 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
     if (tosh_trace_al < 0) { tosh_trace_al = getenv("TOSH_MGPU_TRACE") ? 1 : 0; }
 
     if (tensors[0] == nullptr || tensors[0]->type != GGML_TYPE_F32) {
+        ggml_backend_metal_comm_flush_enc_holds(comm_ctx);
         if (tosh_trace_al) fprintf(stderr, "allreduce bail: t0=%p type=%d\n", (void*)tensors[0], tensors[0] ? (int)tensors[0]->type : -1);
         return false;
     }
 
     const int64_t ne = ggml_nelements(tensors[0]);
     if (ne == 0) {
+        ggml_backend_metal_comm_flush_enc_holds(comm_ctx);
         return true;
     }
 
@@ -1341,14 +1374,17 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
     for (size_t i = 0; i < n_backends; i++) {
         ggml_tensor * t = tensors[i];
         if (t == nullptr || t->type != GGML_TYPE_F32 || ggml_nelements(t) != ne) {
+            ggml_backend_metal_comm_flush_enc_holds(comm_ctx);
             if (tosh_trace_al) fprintf(stderr, "allreduce bail: elem i=%zu ne=%lld\n", i, t ? (long long)ggml_nelements(t) : -1);
             return false;
         }
         if (!ggml_are_same_shape(t, tensors[0]) || !ggml_is_contiguous(t)) {
+            ggml_backend_metal_comm_flush_enc_holds(comm_ctx);
             if (tosh_trace_al) fprintf(stderr, "allreduce bail: shape/contig i=%zu %s\n", i, t->name);
             return false;
         }
         if (!ggml_backend_buffer_is_metal(t->buffer)) {
+            ggml_backend_metal_comm_flush_enc_holds(comm_ctx);
             if (tosh_trace_al) fprintf(stderr, "allreduce bail: buft i=%zu %s\n", i, t->name);
             return false;
         }
@@ -1365,6 +1401,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
             const size_t dev_i = k/n_steps;
             ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(comm_ctx->backends[dev_i], size);
             if (buf == nullptr) {
+                ggml_backend_metal_comm_flush_enc_holds(comm_ctx);
                 return false;
             }
             if (comm_ctx->tmp[k] != nullptr) {
@@ -1392,6 +1429,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
         view_tmp(i, 0);
         ggml_metal_t ctx = (ggml_metal_t) comm_ctx->backends[i]->context;
         if (!ggml_metal_add_inplace_supported(ctx, tensors[i], &tmp[i])) {
+            ggml_backend_metal_comm_flush_enc_holds(comm_ctx);
             if (tosh_trace_al) fprintf(stderr, "allreduce bail: add_inplace i=%zu %s op=%s\n", i, tensors[i]->name, ggml_op_name(tensors[i]->op));
             return false;
         }
@@ -1503,6 +1541,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
             return true;
         }
     }
+    ggml_backend_metal_comm_flush_enc_holds(comm_ctx);
 
     // Bailing out is only safe while no device has reduced anything: past that the generic
     // path would add the partial sums a second time.
@@ -1799,6 +1838,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_metal_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_comm_prepare_allreduce") == 0) {
+        return (void *)ggml_backend_metal_comm_prepare_allreduce;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;

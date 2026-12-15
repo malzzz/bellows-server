@@ -730,16 +730,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // output
+        const bool mirror_output = is_dsv4 || ud->model->mirror_output_head;
         if (std::regex_match(tensor_name, pattern_output_weight)) {
-            // A DFlash draft has no head of its own: its selector runs a top-k over the target's
-            // logits, and a head split by vocabulary leaves no device holding a whole row of them.
-            // The caller sets this when it pairs such a draft with a tensor split.
-            if (is_dsv4 || getenv("TOSH_MIRROR_OUTPUT_HEAD") != nullptr) {
+            if (mirror_output) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
         }
         if (std::regex_match(tensor_name, pattern_output_bias)) {
+            if (mirror_output) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
             const ggml_tensor * output_weight = ud->model->get_tensor("output.weight");
             GGML_ASSERT(output_weight != nullptr);
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
@@ -1579,7 +1580,22 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
     }
 }
 
+static bool llama_mirror_output_head_env() {
+    const char * v = getenv("TOSH_MIRROR_OUTPUT_HEAD");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+static bool llama_tensor_on_meta_device(const ggml_tensor * t) {
+    if (t == nullptr || t->buffer == nullptr) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+    ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+    return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META;
+}
+
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
+    mirror_output_head = llama_mirror_output_head_env();
     if (params.tensor_split != nullptr) {
         // llama_model_params stores tensor_split as a borrowed pointer, but the model
         // may need it later for tensor-parallel KV-cache split metadata.
@@ -3027,6 +3043,26 @@ ggml_backend_dev_t llama_model::dev_layer(int il) const {
 
 ggml_backend_dev_t llama_model::dev_output() const {
     return pimpl->dev_output.dev;
+}
+
+bool llama_model::output_head_mirrored() const {
+    if (split_mode() != LLAMA_SPLIT_MODE_TENSOR || tensor_group_size <= 1) {
+        return true;
+    }
+    if (output == nullptr) {
+        return false;
+    }
+    if (output->buffer != nullptr && !llama_tensor_on_meta_device(output)) {
+        return output_b == nullptr || output_b->buffer == nullptr || !llama_tensor_on_meta_device(output_b);
+    }
+    if (arch == LLM_ARCH_HRM_TEXT || arch == LLM_ARCH_METIS16) {
+        return true;
+    }
+    const bool mirror_out = arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || mirror_output_head;
+    if (strcmp(output->name, "output.weight") != 0) {
+        return output_b == nullptr || (output_b->buffer != nullptr && !llama_tensor_on_meta_device(output_b)) || mirror_out;
+    }
+    return mirror_out;
 }
 
 template<typename F>

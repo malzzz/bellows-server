@@ -1023,6 +1023,9 @@ struct llama_model {
     // devices per tensor-parallel group, 1 when there are no groups
     size_t tensor_group_size = 1;
 
+    // replicate output.weight / output.bias across devices in tensor-parallel mode
+    bool mirror_output_head = false;
+
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;
 
@@ -1056,6 +1059,7 @@ struct llama_model {
 
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
+    bool output_head_mirrored() const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 

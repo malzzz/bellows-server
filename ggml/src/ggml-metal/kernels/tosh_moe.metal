@@ -184,12 +184,13 @@ kernel void tosh_dmoe_observe(
     }
 }
 
-// y + x*sigmoid(g) [+ r] over float4, g one value per row: the gated shared expert and the sums
-// that close a MoE block
+// y + x*sigmoid(g) [+ r] [+ peer partials] over float4, g one value per row: the gated shared
+// expert and the sums that close a MoE block. has_peer: bits 0..1 = n_peers (0..3), bit 2 = f16.
 struct tosh_gate_add_args {
     int32_t ne0_4;
     int32_t n_4;
     int32_t has_res;
+    int32_t has_peer;
 };
 
 kernel void tosh_gate_add_f32(
@@ -199,12 +200,28 @@ kernel void tosh_gate_add_f32(
         device const float4 * y,
         device const float4 * r,
         device       float4 * dst,
+        device const char   * p0,
+        device const char   * p1,
+        device const char   * p2,
         uint tpig[[thread_position_in_grid]]) {
     if ((int) tpig >= args.n_4) {
         return;
     }
+    float4 v = y[tpig];
+    const int n_peers = args.has_peer & 3;
+    if (n_peers > 0) {
+        if (args.has_peer & 4) {
+            v += float4(((device const half4 *) p0)[tpig]);
+            if (n_peers > 1) { v += float4(((device const half4 *) p1)[tpig]); }
+            if (n_peers > 2) { v += float4(((device const half4 *) p2)[tpig]); }
+        } else {
+            v += ((device const float4 *) p0)[tpig];
+            if (n_peers > 1) { v += ((device const float4 *) p1)[tpig]; }
+            if (n_peers > 2) { v += ((device const float4 *) p2)[tpig]; }
+        }
+    }
     const float s = 1.0f/(1.0f + exp(-g[tpig/args.ne0_4]));
-    float4 v = y[tpig] + x[tpig]*s;
+    v += x[tpig]*s;
     if (args.has_res) {
         v += r[tpig];
     }

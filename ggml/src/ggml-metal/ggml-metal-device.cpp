@@ -3617,6 +3617,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one(ggml_met
         ggml_metal_cv_set_int16(cv, op_num, FC_BIN + 0);
         ggml_metal_cv_set_int16(cv, 1,      FC_BIN + 1);
         ggml_metal_cv_set_bool (cv, false,  FC_BIN + 2);
+        ggml_metal_cv_set_bool (cv, false,  FC_BIN + 3);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -3655,6 +3656,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one_src1(ggm
         ggml_metal_cv_set_int16(cv, op_num, FC_BIN + 0);
         ggml_metal_cv_set_int16(cv, 1,      FC_BIN + 1);
         ggml_metal_cv_set_bool (cv, false,  FC_BIN + 2);
+        ggml_metal_cv_set_bool (cv, false,  FC_BIN + 3);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
