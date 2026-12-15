@@ -144,7 +144,20 @@ struct ggml_metal_op {
             return false;
         }
 
-        return ggml_can_fuse_ext(gf, idxs.data() + i0, ops, n_ops);
+        if (!ggml_can_fuse_ext(gf, idxs.data() + i0, ops, n_ops)) {
+            return false;
+        }
+
+        // do not swallow a residual add or hc_post that holds an armed TP2 peer partial
+        for (int j = 0; j < n_ops; ++j) {
+            const ggml_tensor * nd = node(i0 + j);
+            if ((nd->op == GGML_OP_ADD || nd->op == GGML_OP_DSV4_HC_POST) &&
+                ggml_metal_fb_residual_armed(dev, nd->src[0])) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // consult the fusion table for the longest pattern starting at i0
@@ -153,7 +166,24 @@ struct ggml_metal_op {
         assert(use_fusion());
         assert(i0 >= 0 && i0 < n_nodes());
 
-        return ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i0, mode, n_out);
+        const ggml_metal_fusion * fusion = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i0, mode, n_out);
+        if (fusion != nullptr) {
+            const enum ggml_metal_fusion_id fid = ggml_metal_fusion_get_id(fusion);
+            for (int j = 0; j < *n_out; ++j) {
+                const ggml_tensor * nd = node(i0 + j);
+                if (nd->op == GGML_OP_ADD && ggml_metal_fb_residual_armed(dev, nd->src[0])) {
+                    *n_out = 1;
+                    return nullptr;
+                }
+                if (nd->op == GGML_OP_DSV4_HC_POST && fid != GGML_METAL_FUSION_SIG_SCALE_HC_POST &&
+                    ggml_metal_fb_residual_armed(dev, nd->src[0])) {
+                    *n_out = 1;
+                    return nullptr;
+                }
+            }
+        }
+
+        return fusion;
     }
 
     // whether to attempt fusion; the toggle lives in the shared fusion debugging context owned
@@ -401,7 +431,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         return 1;
     }
 
-    if ((node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_ADD) && ctx->use_fusion() && !ctx->use_concurrency) {
+    if ((node->op == GGML_OP_RMS_NORM || (node->op == GGML_OP_ADD && !ggml_metal_fb_residual_armed(ctx->dev, node->src[0]))) && ctx->use_fusion() && !ctx->use_concurrency) {
         const int n = ggml_metal_op_rms_norm_fwht(ctx, idx);
         if (n > 0) {
             return n;
@@ -1551,6 +1581,10 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
                 pipeline = ggml_metal_library_compile_pipeline(ctx->lib, kname, kname, nullptr);
             }
 
+            ggml_metal_buffer_id bid_x = ggml_metal_get_buffer_id(x);
+            ggml_metal_buffer_id bid_peers[3] = { bid_x, bid_x, bid_x };
+            const int n_peers = ggml_metal_fb_residual_take_n(ctx->dev, x, bid_peers, 3);
+
             ggml_metal_kargs_dsv4_hc_post_sig hargs = {
                 /*.n_embd     =*/ (int32_t) x->ne[0],
                 /*.n_tokens   =*/ (int32_t) x->ne[1],
@@ -1565,14 +1599,18 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
                 /*.nb_d1      =*/ hc->nb[1],
                 /*.nb_d2      =*/ hc->nb[2],
                 /*.post_scale =*/ ggml_get_op_params_f32(sc, 0),
+                /*.has_peer   =*/ n_peers,
             };
 
             ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
             ggml_metal_encoder_set_bytes   (ctx->enc, &hargs, sizeof(hargs), 0);
-            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(x),   1);
+            ggml_metal_encoder_set_buffer  (ctx->enc, bid_x, 1);
             ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(res), 2);
             ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(raw), 3);
             ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(hc),  4);
+            ggml_metal_encoder_set_buffer  (ctx->enc, bid_peers[0], 5);
+            ggml_metal_encoder_set_buffer  (ctx->enc, bid_peers[1], 6);
+            ggml_metal_encoder_set_buffer  (ctx->enc, bid_peers[2], 7);
 
             const int nth = 128;
             ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (hargs.n_embd + nth - 1)/nth, hargs.n_tokens, 1, nth, 1, 1);
@@ -2523,6 +2561,10 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
                 GGML_ASSERT(op->type       == GGML_TYPE_F32);
                 GGML_ASSERT(residual->ne[1] == 4);
 
+                ggml_metal_buffer_id bid_x = ggml_metal_get_buffer_id(x);
+                ggml_metal_buffer_id bid_peers[3] = { bid_x, bid_x, bid_x };
+                const int n_peers = !comb ? ggml_metal_fb_residual_take_n(ctx->dev, x, bid_peers, 3) : 0;
+
                 ggml_metal_kargs_dsv4_hc_post args = {
                     /*.n_embd   =*/ (int32_t) x->ne[0],
                     /*.n_tokens =*/ (int32_t) x->ne[1],
@@ -2539,10 +2581,12 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
                     /*.nb_d0    =*/ op->nb[0],
                     /*.nb_d1    =*/ op->nb[1],
                     /*.nb_d2    =*/ op->nb[2],
+                    /*.has_peer =*/ n_peers,
+                    /*._pad     =*/ 0,
                 };
 
                 ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
-                ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x),        1);
+                ggml_metal_encoder_set_buffer(enc, bid_x, 1);
                 ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(residual), 2);
                 ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(post),     3);
                 if (comb) {
@@ -2550,6 +2594,9 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
                     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),   5);
                 } else {
                     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),   4);
+                    ggml_metal_encoder_set_buffer(enc, bid_peers[0],                   5);
+                    ggml_metal_encoder_set_buffer(enc, bid_peers[1],                   6);
+                    ggml_metal_encoder_set_buffer(enc, bid_peers[2],                   7);
                 }
 
                 const int n_tiles = (args.n_embd + 31)/32;
@@ -7100,7 +7147,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         const bool wg_dk128 = (ne00 == 128 && ne20 == 128 && wg_dk128_width_ok &&
                                wg_dk128_min_kv > 0 && ne11 >= wg_dk128_min_kv) || wg_dk64;
         const int fa_amd_nwg =
-            (wg_wide_head || wg_dk128) && ne01 == 1 && !has_sinks &&
+            (wg_wide_head || wg_dk128) && ne01 == 1 &&
             (props_dev->simd_width == 32 || props_dev->simd_width == 64) &&
             (wg_dk128 || ne11 >= 1024) &&
             TOSH_ENV("TOSH_FA_WG_DISABLE") == NULL ? 32 : 1;
@@ -7916,8 +7963,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
     {
         ggml_tensor * op = ctx->node(idx);
-        ggml_metal_buffer_id bid_peer;
-        if (op->op == GGML_OP_ADD && ggml_metal_fb_residual_take(ctx->dev, op->src[0], &bid_peer)) {
+        ggml_metal_buffer_id bid_peers[3];
+        const int n_peers = op->op == GGML_OP_ADD ? ggml_metal_fb_residual_take_n(ctx->dev, op->src[0], bid_peers, 3) : 0;
+        if (n_peers == 1) {
+            ggml_metal_buffer_id bid_peer = bid_peers[0];
             // the norm that reads the sum and its weight can run in the same kernel when nothing
             // else reads the unweighted norm
             static int fuse_rms = -1;
@@ -7944,13 +7993,14 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
                 const uint32_t ne00 = (uint32_t) op->ne[0];
                 float eps;
                 memcpy(&eps, rms->op_params, sizeof(float));
+                const int nw   = ggml_metal_device_get_props(ctx->dev)->simd_width;
                 const int nmax = ggml_metal_pipeline_max_theads_per_threadgroup(prms);
-                int nth = 32;
+                int nth = nw;
                 while (nth < (int) n4 && nth < nmax) {
                     nth *= 2;
                 }
                 nth = std::min(nth, nmax);
-                nth = std::min(nth, ((int) n4 + 31)/32*32);
+                nth = std::min(nth, ((int) n4 + nw - 1)/nw*nw);
                 ggml_metal_encoder_set_pipeline(ctx->enc, prms);
                 ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[0]), 0);
                 ggml_metal_encoder_set_buffer  (ctx->enc, bid_peer, 1);
@@ -7972,6 +8022,21 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[1]), 2);
             ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op), 3);
             ggml_metal_encoder_set_bytes   (ctx->enc, (void *) &n4, sizeof(n4), 4);
+            ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (n4 + 255)/256, 1, 1, 256, 1, 1);
+            return 1;
+        } else if (n_peers == 2 || n_peers == 3) {
+            uint32_t n4 = (uint32_t) (ggml_nelements(op)/4);
+            auto pl = n_peers == 2
+                ? ggml_metal_device_pipeline_add4_dst(ctx->dev)
+                : ggml_metal_device_pipeline_add5_dst(ctx->dev);
+            ggml_metal_encoder_set_pipeline(ctx->enc, pl);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[0]), 0);
+            for (int p = 0; p < n_peers; ++p) {
+                ggml_metal_encoder_set_buffer(ctx->enc, bid_peers[p], p + 1);
+            }
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[1]), n_peers + 1);
+            ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op),         n_peers + 2);
+            ggml_metal_encoder_set_bytes   (ctx->enc, &n4, sizeof(n4),                      n_peers + 3);
             ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (n4 + 255)/256, 1, 1, 256, 1, 1);
             return 1;
         }

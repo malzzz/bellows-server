@@ -645,11 +645,11 @@ static void ggml_backend_metal_read_batch_end(ggml_backend_t backend) {
 
 static bool ggml_backend_metal_exchange_reduce(ggml_backend_t backend_self, ggml_backend_t backend_peer,
                                                ggml_tensor * t_self, ggml_tensor * t_peer,
-                                               ggml_tensor * tmp_self, uint64_t seq) {
+                                               ggml_tensor * tmp_self, uint64_t seq, bool allow_fb_res) {
     ggml_metal_t ctx_self = (ggml_metal_t) backend_self->context;
     ggml_metal_t ctx_peer = (ggml_metal_t) backend_peer->context;
 
-    return ggml_metal_exchange_reduce(ctx_self, ctx_peer, t_self, t_peer, tmp_self, seq);
+    return ggml_metal_exchange_reduce(ctx_self, ctx_peer, t_self, t_peer, tmp_self, seq, allow_fb_res);
 }
 
 static bool ggml_backend_metal_cpy_tensor_async_ex(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst, bool prefer_events, bool hold_dst) {
@@ -1533,7 +1533,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
             const size_t self = comm_ctx->leaders[j];
             const size_t peer = comm_ctx->leaders[j ^ 1];
             if (!ggml_backend_metal_exchange_reduce(comm_ctx->backends[self], comm_ctx->backends[peer],
-                                                    tensors[self], nullptr, &tmp[self], seq_round)) {
+                                                    tensors[self], nullptr, &tmp[self], seq_round, false)) {
                 GGML_ABORT("%s: hierarchical leader exchange failed after local reduction\n", __func__);
             }
         }
@@ -1624,6 +1624,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
                 const char * s_cp = getenv("TOSH_MGPU_COMM_PARALLEL");
                 comm_parallel = s_cp ? atoi(s_cp) : 0;
             }
+            const bool last_round = offset == 1 && n_backends == 2*offset_max;
 #ifdef __APPLE__
             if (comm_parallel) {
                 // C++ blocks capture by value, so hand the block only pointers and scalars,
@@ -1638,7 +1639,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
                     const size_t j = flip ? (2*offset_max - 1 - jj) : jj;
                     if (!ggml_backend_metal_exchange_reduce(comm_ctx->backends[j], comm_ctx->backends[j ^ offset],
                                                             tensors[j], pair ? tensors[j ^ offset] : nullptr,
-                                                            &tmp_data[j], seq_round)) {
+                                                            &tmp_data[j], seq_round, last_round)) {
                         p_failed->store(true, std::memory_order_relaxed);
                     }
                 });
@@ -1649,7 +1650,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
                 const size_t j = flip ? (2*offset_max - 1 - jj) : jj;
                 ok = ggml_backend_metal_exchange_reduce(comm_ctx->backends[j], comm_ctx->backends[j ^ offset],
                                                         tensors[j], pair ? tensors[j ^ offset] : nullptr,
-                                                        &tmp[j], seq_round);
+                                                        &tmp[j], seq_round, last_round);
             }
             if (ok) {
                 reduced = true;

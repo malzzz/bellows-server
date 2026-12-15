@@ -189,12 +189,13 @@ kernel void kernel_flash_attn_ext_vec_amd(
     }
     den = simd_sum(den);
 
+    float m_out = gm;
     float scorr = 1.0f;
-    if (args.has_sinks) {
+    if (args.has_sinks && iwg == 0) {
         const float sk = ((device const float *) sinks)[iq2];
-        const float nm = max(gm, sk);
-        scorr = exp(gm - nm);
-        den   = den*scorr + exp(sk - nm);
+        m_out = max(gm, sk);
+        scorr = exp(gm - m_out);
+        den   = den*scorr + exp(sk - m_out);
     }
 
     const float inv = (den > 0.0f ? 1.0f/den : 0.0f)*scorr;
@@ -234,12 +235,12 @@ kernel void kernel_flash_attn_ext_vec_amd(
             }
             v = simd_sum(v);
             if (tiisg == 0) {
-                htmp4[i*NWG + iwg] = v;
+                htmp4[i*NWG + iwg] = v*scorr;
             }
         }
         if (sgitg == 0 && tiisg == 0) {
             ss[rid*(2*NWG) + 2*iwg + 0] = den;
-            ss[rid*(2*NWG) + 2*iwg + 1] = gm;
+            ss[rid*(2*NWG) + 2*iwg + 1] = m_out;
         }
     }
 }

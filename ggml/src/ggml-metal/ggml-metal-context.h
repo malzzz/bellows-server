@@ -52,7 +52,7 @@ bool ggml_metal_add_inplace_f16_src(ggml_metal_t ctx, struct ggml_tensor * acc, 
 // pass NULL and the exchange always stages through the shared host block.
 bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
                                 struct ggml_tensor * t_self, struct ggml_tensor * t_peer,
-                                struct ggml_tensor * tmp_self, uint64_t seq);
+                                struct ggml_tensor * tmp_self, uint64_t seq, bool allow_fb_res);
 
 // Create and reserve both directed links of a pair, so exchange_reduce calls running on
 // different host threads cannot race to create the same lazy link or resize its block while

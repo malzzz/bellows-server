@@ -1023,6 +1023,208 @@ struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add3(ggml_meta
     return res;
 }
 
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add4(ggml_metal_device_t dev) {
+    static ggml_metal_device_t     devs[8];
+    static struct ggml_metal_pipeline pls[8];
+    static dispatch_once_t         once[8];
+    static os_unfair_lock          lock = OS_UNFAIR_LOCK_INIT;
+
+    struct ggml_metal_pipeline_with_params res = { 0 };
+    os_unfair_lock_lock(&lock);
+    int i = 0;
+    for (; i < 8 && devs[i] != NULL && devs[i] != dev; i++) {}
+    if (i < 8) {
+        devs[i] = dev;
+    }
+    os_unfair_lock_unlock(&lock);
+    if (i == 8) {
+        return res;
+    }
+    dispatch_once(&once[i], ^{
+        static const char * src =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "kernel void kernel_add4_f32_4(device float4 * a [[buffer(0)]], device const float4 * b [[buffer(1)]],\n"
+            "                              device const float4 * c [[buffer(2)]], device const float4 * d [[buffer(3)]],\n"
+            "                              constant uint & n [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n) { a[i] = ((a[i] + b[i]) + c[i]) + d[i]; }\n"
+            "}\n";
+        id<MTLDevice> mtl = (id<MTLDevice>) ggml_metal_device_get_obj(dev);
+        NSError * err = nil;
+        id<MTLLibrary> lib = [mtl newLibraryWithSource:[NSString stringWithUTF8String:src] options:nil error:&err];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"kernel_add4_f32_4"];
+        pls[i].obj = fn != nil ? [mtl newComputePipelineStateWithFunction:fn error:&err] : nil;
+        [fn release];
+        [lib release];
+    });
+    if (pls[i].obj != nil) {
+        res.pipeline = &pls[i];
+    }
+    return res;
+}
+
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add4_dst(ggml_metal_device_t dev) {
+    static ggml_metal_device_t     devs[8];
+    static struct ggml_metal_pipeline pls[8];
+    static dispatch_once_t         once[8];
+    static os_unfair_lock          lock = OS_UNFAIR_LOCK_INIT;
+
+    struct ggml_metal_pipeline_with_params res = { 0 };
+    os_unfair_lock_lock(&lock);
+    int i = 0;
+    for (; i < 8 && devs[i] != NULL && devs[i] != dev; i++) {}
+    if (i < 8) {
+        devs[i] = dev;
+    }
+    os_unfair_lock_unlock(&lock);
+    if (i == 8) {
+        return res;
+    }
+    dispatch_once(&once[i], ^{
+        static const char * src =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "kernel void kernel_add4_dst_f32_4(device const float4 * a [[buffer(0)]], device const float4 * b [[buffer(1)]],\n"
+            "                                  device const float4 * c [[buffer(2)]], device const float4 * d [[buffer(3)]],\n"
+            "                                  device float4 * dst [[buffer(4)]], constant uint & n [[buffer(5)]],\n"
+            "                                  uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n) { dst[i] = ((a[i] + b[i]) + c[i]) + d[i]; }\n"
+            "}\n";
+        id<MTLDevice> mtl = (id<MTLDevice>) ggml_metal_device_get_obj(dev);
+        NSError * err = nil;
+        id<MTLLibrary> lib = [mtl newLibraryWithSource:[NSString stringWithUTF8String:src] options:nil error:&err];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"kernel_add4_dst_f32_4"];
+        pls[i].obj = fn != nil ? [mtl newComputePipelineStateWithFunction:fn error:&err] : nil;
+        [fn release];
+        [lib release];
+    });
+    if (pls[i].obj != nil) {
+        res.pipeline = &pls[i];
+    }
+    return res;
+}
+
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add5_dst(ggml_metal_device_t dev) {
+    static ggml_metal_device_t     devs[8];
+    static struct ggml_metal_pipeline pls[8];
+    static dispatch_once_t         once[8];
+    static os_unfair_lock          lock = OS_UNFAIR_LOCK_INIT;
+
+    struct ggml_metal_pipeline_with_params res = { 0 };
+    os_unfair_lock_lock(&lock);
+    int i = 0;
+    for (; i < 8 && devs[i] != NULL && devs[i] != dev; i++) {}
+    if (i < 8) {
+        devs[i] = dev;
+    }
+    os_unfair_lock_unlock(&lock);
+    if (i == 8) {
+        return res;
+    }
+    dispatch_once(&once[i], ^{
+        static const char * src =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "kernel void kernel_add5_dst_f32_4(device const float4 * a [[buffer(0)]], device const float4 * b [[buffer(1)]],\n"
+            "                                  device const float4 * c [[buffer(2)]], device const float4 * d [[buffer(3)]],\n"
+            "                                  device const float4 * e [[buffer(4)]], device float4 * dst [[buffer(5)]],\n"
+            "                                  constant uint & n [[buffer(6)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n) { dst[i] = (((a[i] + b[i]) + c[i]) + d[i]) + e[i]; }\n"
+            "}\n";
+        id<MTLDevice> mtl = (id<MTLDevice>) ggml_metal_device_get_obj(dev);
+        NSError * err = nil;
+        id<MTLLibrary> lib = [mtl newLibraryWithSource:[NSString stringWithUTF8String:src] options:nil error:&err];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"kernel_add5_dst_f32_4"];
+        pls[i].obj = fn != nil ? [mtl newComputePipelineStateWithFunction:fn error:&err] : nil;
+        [fn release];
+        [lib release];
+    });
+    if (pls[i].obj != nil) {
+        res.pipeline = &pls[i];
+    }
+    return res;
+}
+
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_cpy_fanout(ggml_metal_device_t dev, int n_dst) {
+    static ggml_metal_device_t     devs[8];
+    static struct ggml_metal_pipeline pls1[8];
+    static struct ggml_metal_pipeline pls2[8];
+    static struct ggml_metal_pipeline pls3[8];
+    static dispatch_once_t         once[8];
+    static os_unfair_lock          lock = OS_UNFAIR_LOCK_INIT;
+
+    struct ggml_metal_pipeline_with_params res = { 0 };
+    if (n_dst < 1 || n_dst > 3) {
+        return res;
+    }
+    os_unfair_lock_lock(&lock);
+    int i = 0;
+    for (; i < 8 && devs[i] != NULL && devs[i] != dev; i++) {}
+    if (i < 8) {
+        devs[i] = dev;
+    }
+    os_unfair_lock_unlock(&lock);
+    if (i == 8) {
+        return res;
+    }
+    dispatch_once(&once[i], ^{
+        static const char * src =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "kernel void kernel_cpy_fanout1_f32_4(device float4 * src [[buffer(0)]],\n"
+            "        device float4 * d0 [[buffer(1)]],\n"
+            "        constant uint & n [[buffer(2)]], constant uint & zero_src [[buffer(3)]],\n"
+            "        uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n) {\n"
+            "        const float4 v = zero_src ? float4(0.0f) : src[i];\n"
+            "        if (zero_src) { src[i] = v; }\n"
+            "        d0[i] = v;\n"
+            "    }\n"
+            "}\n"
+            "kernel void kernel_cpy_fanout2_f32_4(device float4 * src [[buffer(0)]],\n"
+            "        device float4 * d0 [[buffer(1)]], device float4 * d1 [[buffer(2)]],\n"
+            "        constant uint & n [[buffer(3)]], constant uint & zero_src [[buffer(4)]],\n"
+            "        uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n) {\n"
+            "        const float4 v = zero_src ? float4(0.0f) : src[i];\n"
+            "        if (zero_src) { src[i] = v; }\n"
+            "        d0[i] = v;\n"
+            "        d1[i] = v;\n"
+            "    }\n"
+            "}\n"
+            "kernel void kernel_cpy_fanout3_f32_4(device float4 * src [[buffer(0)]],\n"
+            "        device float4 * d0 [[buffer(1)]], device float4 * d1 [[buffer(2)]], device float4 * d2 [[buffer(3)]],\n"
+            "        constant uint & n [[buffer(4)]], constant uint & zero_src [[buffer(5)]],\n"
+            "        uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n) {\n"
+            "        const float4 v = zero_src ? float4(0.0f) : src[i];\n"
+            "        if (zero_src) { src[i] = v; }\n"
+            "        d0[i] = v;\n"
+            "        d1[i] = v;\n"
+            "        d2[i] = v;\n"
+            "    }\n"
+            "}\n";
+        id<MTLDevice> mtl = (id<MTLDevice>) ggml_metal_device_get_obj(dev);
+        NSError * err = nil;
+        id<MTLLibrary> lib = [mtl newLibraryWithSource:[NSString stringWithUTF8String:src] options:nil error:&err];
+        id<MTLFunction> fn1 = [lib newFunctionWithName:@"kernel_cpy_fanout1_f32_4"];
+        id<MTLFunction> fn2 = [lib newFunctionWithName:@"kernel_cpy_fanout2_f32_4"];
+        id<MTLFunction> fn3 = [lib newFunctionWithName:@"kernel_cpy_fanout3_f32_4"];
+        pls1[i].obj = fn1 != nil ? [mtl newComputePipelineStateWithFunction:fn1 error:&err] : nil;
+        pls2[i].obj = fn2 != nil ? [mtl newComputePipelineStateWithFunction:fn2 error:&err] : nil;
+        pls3[i].obj = fn3 != nil ? [mtl newComputePipelineStateWithFunction:fn3 error:&err] : nil;
+        [fn1 release];
+        [fn2 release];
+        [fn3 release];
+        [lib release];
+    });
+    struct ggml_metal_pipeline * pl = n_dst == 1 ? &pls1[i] : (n_dst == 2 ? &pls2[i] : &pls3[i]);
+    if (pl->obj != nil) {
+        res.pipeline = pl;
+    }
+    return res;
+}
+
 struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add3_rms_mul(ggml_metal_device_t dev) {
     static ggml_metal_device_t        devs[8];
     static struct ggml_metal_pipeline pls[8];

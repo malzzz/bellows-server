@@ -373,6 +373,9 @@ struct ggml_metal {
     // destination command buffer a cross-device copy left open, so the reduction that follows
     // it is encoded into the same one instead of opening another
     id<MTLCommandBuffer> cmd_buf_hold;
+
+    // single per-card ready event shared across all peers in one-shot collectives
+    id<MTLSharedEvent> ev_os_ready;
 };
 
 // TOSH_MGPU_DEFER_WAITS folds a cross-device wait into the next command buffer this context
@@ -888,6 +891,34 @@ static void ggml_metal_encode_pending_waits(ggml_metal_t ctx, id<MTLCommandBuffe
     ctx->n_peer_waits = 0;
 }
 
+static void ggml_metal_fb_residual_flush(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf_in);
+
+#define GGML_METAL_MAX_CTXS 16
+static ggml_metal_t   g_metal_ctxs[GGML_METAL_MAX_CTXS];
+static os_unfair_lock g_metal_ctxs_lock = OS_UNFAIR_LOCK_INIT;
+
+static void ggml_metal_ctx_register(ggml_metal_t ctx) {
+    os_unfair_lock_lock(&g_metal_ctxs_lock);
+    for (int i = 0; i < GGML_METAL_MAX_CTXS; ++i) {
+        if (g_metal_ctxs[i] == NULL) {
+            g_metal_ctxs[i] = ctx;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_metal_ctxs_lock);
+}
+
+static void ggml_metal_ctx_unregister(ggml_metal_t ctx) {
+    os_unfair_lock_lock(&g_metal_ctxs_lock);
+    for (int i = 0; i < GGML_METAL_MAX_CTXS; ++i) {
+        if (g_metal_ctxs[i] == ctx) {
+            g_metal_ctxs[i] = NULL;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_metal_ctxs_lock);
+}
+
 static void ggml_metal_cmd_buf_submit(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf) {
     [cmd_buf commit];
     [ctx->cmd_bufs_ext addObject:cmd_buf];
@@ -907,7 +938,31 @@ static void ggml_metal_cmd_buf_hold_flush(ggml_metal_t ctx) {
     [cmd_buf release];
 }
 
+// flush held buffers and deferred residuals on linked contexts before blocking on sync
+static void ggml_metal_flush_all_held(ggml_metal_t self) {
+    ggml_metal_fb_residual_flush(self, nil);
+    ggml_metal_cmd_buf_hold_flush(self);
+    if (self->n_xlinks == 0) {
+        return;
+    }
+    ggml_metal_t snap[GGML_METAL_MAX_CTXS];
+    int n = 0;
+    os_unfair_lock_lock(&g_metal_ctxs_lock);
+    for (int i = 0; i < GGML_METAL_MAX_CTXS; ++i) {
+        ggml_metal_t c = g_metal_ctxs[i];
+        if (c != NULL && c != self && c->n_xlinks > 0) {
+            snap[n++] = c;
+        }
+    }
+    os_unfair_lock_unlock(&g_metal_ctxs_lock);
+    for (int i = 0; i < n; ++i) {
+        ggml_metal_fb_residual_flush(snap[i], nil);
+        ggml_metal_cmd_buf_hold_flush(snap[i]);
+    }
+}
+
 static id<MTLCommandBuffer> ggml_metal_cmd_buf_new(ggml_metal_t ctx) {
+    ggml_metal_cmd_buf_hold_flush(ctx);
     if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_cmd_all, 1);
     id<MTLCommandBuffer> cmd_buf = [ctx->queue commandBuffer];
     ggml_metal_encode_pending_waits(ctx, cmd_buf);
@@ -921,6 +976,7 @@ static id<MTLCommandBuffer> ggml_metal_cmd_buf_continue(ggml_metal_t ctx) {
     if (ctx->cmd_buf_hold != nil) {
         id<MTLCommandBuffer> cmd_buf = ctx->cmd_buf_hold;
         ctx->cmd_buf_hold = nil;
+        ggml_metal_encode_pending_waits(ctx, cmd_buf);
         return [cmd_buf autorelease];
     }
 
@@ -929,6 +985,7 @@ static id<MTLCommandBuffer> ggml_metal_cmd_buf_continue(ggml_metal_t ctx) {
 
 static void ggml_metal_cmd_buf_end(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf, bool hold) {
     if (hold) {
+        GGML_ASSERT(ctx->cmd_buf_hold == nil);
         ctx->cmd_buf_hold = [cmd_buf retain];
     } else {
         ggml_metal_cmd_buf_submit(ctx, cmd_buf);
@@ -953,6 +1010,7 @@ static void ggml_metal_peer_wait_add(ggml_metal_t ctx, id<MTLSharedEvent> ev, ui
     }
 
     @autoreleasepool {
+        ggml_metal_cmd_buf_hold_flush(ctx);
         if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_cmd_all, 1);
         id<MTLCommandBuffer> cmd_buf = [ctx->queue commandBuffer];
         ggml_metal_encode_pending_waits(ctx, cmd_buf);
@@ -1079,6 +1137,10 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev, bool prefetch) {
 
         res->pipelines_ext = ggml_metal_pipelines_init();
 
+        if (!prefetch) {
+            ggml_metal_ctx_register(res);
+        }
+
         return res;
     }
 }
@@ -1088,7 +1150,8 @@ void ggml_metal_free(ggml_metal_t ctx) {
 
     GGML_LOG_INFO("%s: deallocating\n", __func__);
 
-    ggml_metal_cmd_buf_hold_flush(ctx);
+    ggml_metal_flush_all_held(ctx);
+    ggml_metal_ctx_unregister(ctx);
 
     for (int i = 0; i < ctx->prefetch_stage_count; ++i) {
         if (ctx->prefetch_stage_cmds[i]) {
@@ -1132,6 +1195,9 @@ void ggml_metal_free(ggml_metal_t ctx) {
         [ctx->xlinks[i].ev_x_done release];
         free(ctx->xlinks[i].host);
     }
+
+    [ctx->ev_os_ready release];
+    ctx->ev_os_ready = nil;
 
     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
@@ -1202,8 +1268,8 @@ uint64_t ggml_metal_peer_group_id(ggml_metal_t ctx) {
 }
 
 void ggml_metal_synchronize(ggml_metal_t ctx) {
-    // nothing completes while a command buffer is still held open
-    ggml_metal_cmd_buf_hold_flush(ctx);
+    // nothing completes while a command buffer is still held open on this or a linked context
+    ggml_metal_flush_all_held(ctx);
 
     // pending waits guard memory a peer blit can still be reading, so they must run and complete before synchronize returns
     if (ctx->n_ev_wait_pending > 0 || ctx->n_peer_waits > 0) {
@@ -1700,6 +1766,10 @@ static bool ggml_metal_dmoe_bank_upload(ggml_metal_t ctx, struct ggml_tensor * t
 #endif
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (!ctx->is_prefetch) {
+        ggml_metal_fb_residual_flush(ctx, nil);
+        ggml_metal_cmd_buf_hold_flush(ctx);
+    }
     @autoreleasepool {
         ggml_metal_prof_note(tensor->name, size, false);
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
@@ -1824,6 +1894,8 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
     if (size == 0) {
         return;
     }
+
+    ggml_metal_flush_all_held(ctx);
 
     @autoreleasepool {
         ggml_metal_prof_note(tensor->name, size, true);
@@ -1974,6 +2046,11 @@ static bool ggml_metal_xdev_link_reserve(ggml_metal_t ctx_src, ggml_metal_t ctx_
     }
 
     if (link->cap < size) {
+        // flush any held buffers before waiting on done events during link resize
+        ggml_metal_fb_residual_flush(ctx_src, nil);
+        ggml_metal_fb_residual_flush(ctx_dst, nil);
+        ggml_metal_cmd_buf_hold_flush(ctx_src);
+        ggml_metal_cmd_buf_hold_flush(ctx_dst);
         // resizing frees pages a queued blit may still read; both paths use these buffers, so
         // wait each one out on the events it signals
         if (link->seq > 0 && ![link->ev_done waitUntilSignaledValue:link->seq timeoutMS:10000]) {
@@ -2099,6 +2176,10 @@ static bool ggml_metal_cpy_xdev_peer(ggml_metal_t ctx_src, ggml_metal_t ctx_dst,
         }
 
         if (link->peer_src != metal_src) {
+            ggml_metal_fb_residual_flush(ctx_src, nil);
+            ggml_metal_fb_residual_flush(ctx_dst, nil);
+            ggml_metal_cmd_buf_hold_flush(ctx_src);
+            ggml_metal_cmd_buf_hold_flush(ctx_dst);
             // Wait before replacing a remote view still used by the last blit.
             if (link->peer_view != nil && link->seq > 0 &&
                 ![link->ev_done waitUntilSignaledValue:link->seq timeoutMS:10000]) {
@@ -2124,6 +2205,8 @@ static bool ggml_metal_cpy_xdev_peer(ggml_metal_t ctx_src, ggml_metal_t ctx_dst,
         }
 
         const uint64_t seq = ++link->seq;
+        ggml_metal_cmd_buf_hold_flush(ctx_src);
+        ggml_metal_cmd_buf_hold_flush(ctx_dst);
         @autoreleasepool {
             if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_cmd_all, 1);
             id<MTLCommandBuffer> cmd_src = [ctx_src->queue commandBuffer];
@@ -2267,6 +2350,10 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
 }
 
 bool ggml_metal_cpy_tensor_async_ex(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst, bool prefer_events, bool hold_dst) {
+    ggml_metal_fb_residual_flush(ctx_src, nil);
+    if (ctx_dst != ctx_src) {
+        ggml_metal_fb_residual_flush(ctx_dst, nil);
+    }
     // A Metal blit can't reach a buffer owned by another device, so a multi-GPU layer
     // hand-off goes through host memory (GGML_METAL_CROSS_STAGING_DISABLE uses the generic copy).
     if (ctx_src->dev != ctx_dst->dev) {
@@ -2344,6 +2431,9 @@ bool ggml_metal_cpy_tensor_async_ex(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, 
             return false;
         }
 
+        ggml_metal_cmd_buf_hold_flush(ctx_dst);
+        ggml_metal_cmd_buf_hold_flush(ctx_src);
+
         id<MTLCommandQueue> dst_queue = ctx_dst->queue;
         id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
 
@@ -2414,6 +2504,9 @@ bool ggml_metal_add_inplace_supported(ggml_metal_t ctx, const struct ggml_tensor
 }
 
 static bool ggml_metal_add_inplace_into(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf_in, struct ggml_tensor * acc, const struct ggml_tensor * add) {
+    if (cmd_buf_in == nil) {
+        ggml_metal_fb_residual_flush(ctx, nil);
+    }
     if (!ggml_metal_add_inplace_supported(ctx, acc, add)) {
         // a copy may be holding its buffer open for this add, and nothing else would submit it
         ggml_metal_cmd_buf_hold_flush(ctx);
@@ -2622,13 +2715,14 @@ static bool ggml_metal_fb_residual(void) {
 
 struct ggml_metal_fb_residual_state {
     ggml_metal_device_t        dev;
-    const struct ggml_tensor * t;       // reduced tensor still missing the partner's partial
-    const struct ggml_tensor * alias;   // a same-storage reshape of t that the residual add reads
-    id<MTLBuffer>              buf;
-    size_t                     off;
-    id<MTLSharedEvent>         ev_done;
+    const struct ggml_tensor * t;       // reduced tensor still missing partner partial(s)
+    const struct ggml_tensor * alias;   // a same-storage reshape of t that the consumer reads
+    int                        n_peers; // 1..3
+    id<MTLBuffer>              buf[3];
+    size_t                     off[3];
+    id<MTLSharedEvent>         ev_done[3];
     uint64_t                   seq;
-    int                        state;   // 0 idle, 1 pending, 2 armed for the residual add, 3 folded
+    int                        state;   // 0 idle, 1 pending, 2 armed for consumer, 3 folded
 };
 
 static struct ggml_metal_fb_residual_state g_fb_res[8];
@@ -2657,24 +2751,68 @@ bool ggml_metal_fb_residual_armed(ggml_metal_device_t dev, const struct ggml_ten
     return st != NULL && st->state == 2 && t != NULL && (st->t == t || st->alias == t);
 }
 
-bool ggml_metal_fb_residual_take(ggml_metal_device_t dev, const struct ggml_tensor * t, struct ggml_metal_buffer_id * peer) {
+int ggml_metal_fb_residual_take_n(ggml_metal_device_t dev, const struct ggml_tensor * t, struct ggml_metal_buffer_id * peers, int max_peers) {
     if (!ggml_metal_fb_residual()) {
-        return false;
+        return 0;
     }
     struct ggml_metal_fb_residual_state * st = ggml_metal_fb_residual_get(dev);
-    if (st == NULL || st->state != 2 || (st->t != t && st->alias != t)) {
-        return false;
+    if (st == NULL || st->state != 2 || st->n_peers <= 0 || st->n_peers > max_peers || (st->t != t && st->alias != t)) {
+        return 0;
     }
-    peer->metal = st->buf;
-    peer->offs  = st->off;
+    for (int p = 0; p < st->n_peers; ++p) {
+        peers[p].metal = st->buf[p];
+        peers[p].offs  = st->off[p];
+    }
     st->state = 3;
     if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_res_fold, 1);
-    return true;
+    return st->n_peers;
 }
 
-// before a subgraph: arm the pending partial when its first user here is a residual add
-// with the reduced tensor as src0 and encoded by this command buffer, otherwise fold it the
-// usual way and release the slot
+static void ggml_metal_fb_residual_commit_peers(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf,
+                                                struct ggml_metal_fb_residual_state * st) {
+    struct ggml_tensor * t = (struct ggml_tensor *) st->t;
+    if (st->n_peers == 1) {
+        const bool added = ggml_metal_add_inplace_buffer(ctx, cmd_buf, t, st->buf[0], st->off[0]);
+        GGML_ASSERT(added);
+    } else {
+        struct ggml_metal_buffer_id bid_self = ggml_metal_get_buffer_id(t);
+        const int64_t ne = ggml_nelements(t);
+        struct ggml_metal_pipeline_with_params pl = st->n_peers == 3
+            ? ggml_metal_device_pipeline_add4(ctx->dev)
+            : ggml_metal_device_pipeline_add3(ctx->dev);
+        if (pl.pipeline != NULL && ne % 4 == 0 && bid_self.offs % 16 == 0) {
+            uint32_t n4 = (uint32_t) (ne / 4);
+            ggml_metal_encoder_t enc = ggml_metal_encoder_init((ggml_metal_cmd_buf_t) cmd_buf, false);
+            ggml_metal_encoder_set_pipeline(enc, pl);
+            ggml_metal_encoder_set_buffer  (enc, bid_self, 0);
+            for (int p = 0; p < st->n_peers; ++p) {
+                struct ggml_metal_buffer_id bid_in = { .metal = st->buf[p], .offs = st->off[p] };
+                ggml_metal_encoder_set_buffer(enc, bid_in, p + 1);
+            }
+            if (st->n_peers == 2) {
+                ggml_metal_encoder_set_buffer(enc, bid_self, 3);
+            }
+            ggml_metal_encoder_set_bytes(enc, &n4, sizeof(n4), 4);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (n4 + 255)/256, 1, 1, 256, 1, 1);
+            ggml_metal_encoder_end_encoding(enc);
+            ggml_metal_encoder_free(enc);
+        } else {
+            for (int p = 0; p < st->n_peers; ++p) {
+                const bool added = ggml_metal_add_inplace_buffer(ctx, cmd_buf, t, st->buf[p], st->off[p]);
+                GGML_ASSERT(added);
+            }
+        }
+    }
+    for (int p = 0; p < st->n_peers; ++p) {
+        if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
+        [cmd_buf encodeSignalEvent:st->ev_done[p] value:st->seq];
+    }
+    st->state = 0;
+    st->n_peers = 0;
+}
+
+// before a subgraph: arm pending peer partial(s) when the sole consumer here is a supported
+// residual add or hc_post encoded by this command buffer, otherwise fold inline and release slots
 static void ggml_metal_fb_residual_before(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf,
                                           struct ggml_cgraph * gf, int n_main) {
     struct ggml_metal_fb_residual_state * st = ggml_metal_fb_residual() ? ggml_metal_fb_residual_get(ctx->dev) : NULL;
@@ -2683,7 +2821,9 @@ static void ggml_metal_fb_residual_before(ggml_metal_t ctx, id<MTLCommandBuffer>
     }
     const struct ggml_tensor * t = st->t;
     const struct ggml_tensor * alias = NULL;
-    bool arm = false;
+    const struct ggml_tensor * consumer = NULL;
+    int consumer_idx = -1;
+    int n_consumers = 0;
     for (int i = 0; i < gf->n_nodes; i++) {
         const struct ggml_tensor * node = gf->nodes[i];
         bool uses = node->view_src == t;
@@ -2696,44 +2836,76 @@ static void ggml_metal_fb_residual_before(ggml_metal_t ctx, id<MTLCommandBuffer>
             continue;
         }
         // a reshape or view of the whole tensor at offset 0 moves no data: follow it once
-        if (alias == NULL && (node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW) &&
+        if (alias == NULL && consumer == NULL && (node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW) &&
             node->view_src == t && node->view_offs == 0 && ggml_is_contiguous(node) &&
             ggml_nelements(node) == ggml_nelements(t)) {
             alias = node;
             continue;
         }
-        const struct ggml_tensor * src0 = node->src[0];
-        arm = i < n_main && node->op == GGML_OP_ADD && (src0 == t || (alias != NULL && src0 == alias)) &&
-              node->src[1] != NULL &&
-              node->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
-              ggml_is_contiguous(node) && ggml_is_contiguous(node->src[1]) &&
-              ggml_are_same_shape(node, src0) && ggml_are_same_shape(node->src[1], src0) &&
-              ggml_metal_device_pipeline_add3(ctx->dev).pipeline != NULL;
-        break;
+        if (consumer == NULL) {
+            consumer = node;
+            consumer_idx = i;
+        }
+        n_consumers++;
+    }
+    bool arm = false;
+    if (consumer != NULL && n_consumers == 1 && consumer_idx < n_main) {
+        const struct ggml_tensor * src0 = consumer->src[0];
+        const bool match_src0 = src0 == t || (alias != NULL && src0 == alias);
+        struct ggml_metal_pipeline_with_params pl_add = st->n_peers == 1
+            ? ggml_metal_device_pipeline_add3(ctx->dev)
+            : (st->n_peers == 2 ? ggml_metal_device_pipeline_add4_dst(ctx->dev)
+                                : ggml_metal_device_pipeline_add5_dst(ctx->dev));
+        const bool arm_add = consumer->op == GGML_OP_ADD && match_src0 &&
+              consumer->src[1] != NULL &&
+              consumer->type == GGML_TYPE_F32 && consumer->src[1]->type == GGML_TYPE_F32 &&
+              ggml_is_contiguous(consumer) && ggml_is_contiguous(consumer->src[1]) &&
+              ggml_are_same_shape(consumer, src0) && ggml_are_same_shape(consumer->src[1], src0) &&
+              ggml_nelements(consumer) % 4 == 0 &&
+              pl_add.pipeline != NULL;
+        const bool arm_hc = consumer->op == GGML_OP_DSV4_HC_POST && match_src0 &&
+              consumer->src[1] != NULL && consumer->src[2] != NULL && consumer->src[3] == NULL &&
+              consumer->type == GGML_TYPE_F32 && consumer->src[1]->type == GGML_TYPE_F32 &&
+              consumer->src[2]->type == GGML_TYPE_F32 && consumer->src[1]->ne[1] == 4 &&
+              ggml_is_contiguous(src0) && src0->ne[2] == 1 && src0->ne[3] == 1;
+        arm = arm_add || arm_hc;
     }
     st->alias = arm ? alias : NULL;
     if (arm) {
         st->state = 2;
         return;
     }
-    const bool added = ggml_metal_add_inplace_buffer(ctx, cmd_buf, (struct ggml_tensor *) t, st->buf, st->off);
-    GGML_ASSERT(added);
-    if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
-    [cmd_buf encodeSignalEvent:st->ev_done value:st->seq];
-    st->state = 0;
+    ggml_metal_fb_residual_commit_peers(ctx, cmd_buf, st);
 }
 
-// after the subgraph's encoder closed: the folded slot has been read
+static void ggml_metal_fb_residual_flush(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf_in) {
+    struct ggml_metal_fb_residual_state * st = ggml_metal_fb_residual() ? ggml_metal_fb_residual_get(ctx->dev) : NULL;
+    if (st == NULL || st->state != 1) {
+        return;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmd_buf = cmd_buf_in != nil ? cmd_buf_in : ggml_metal_cmd_buf_continue(ctx);
+        ggml_metal_fb_residual_commit_peers(ctx, cmd_buf, st);
+        if (cmd_buf_in == nil) {
+            ggml_metal_cmd_buf_end(ctx, cmd_buf, false);
+        }
+    }
+}
+
+// after the subgraph's encoder closed: the folded slot(s) have been read
 static void ggml_metal_fb_residual_after(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf) {
     struct ggml_metal_fb_residual_state * st = ggml_metal_fb_residual() ? ggml_metal_fb_residual_get(ctx->dev) : NULL;
     if (st == NULL) {
         return;
     }
-    GGML_ASSERT(st->state != 2 && "an armed TP2 partial was not folded");
+    GGML_ASSERT(st->state != 2 && "an armed peer partial was not folded");
     if (st->state == 3) {
-        if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
-        [cmd_buf encodeSignalEvent:st->ev_done value:st->seq];
+        for (int p = 0; p < st->n_peers; ++p) {
+            if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
+            [cmd_buf encodeSignalEvent:st->ev_done[p] value:st->seq];
+        }
         st->state = 0;
+        st->n_peers = 0;
     }
 }
 
@@ -2768,6 +2940,7 @@ bool ggml_metal_f16_stage_supported(ggml_metal_t ctx, const struct ggml_tensor *
 // local dispatch, its own command buffer: the peer copy that follows is ordered after it by
 // the same queue/event rules that already order a computed source tensor before its push
 bool ggml_metal_cvt_f32_f16(ggml_metal_t ctx, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    ggml_metal_fb_residual_flush(ctx, nil);
     if (ctx->has_error || src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F16) {
         return false;
     }
@@ -2815,6 +2988,7 @@ bool ggml_metal_cvt_f32_f16(ggml_metal_t ctx, const struct ggml_tensor * src, st
 
 // same encode as ggml_metal_add_inplace_into, but src1 is f16 and upcast inside the kernel
 bool ggml_metal_add_inplace_f16_src(ggml_metal_t ctx, struct ggml_tensor * acc, const struct ggml_tensor * add) {
+    ggml_metal_fb_residual_flush(ctx, nil);
     if (ctx->has_error) {
         return false;
     }
@@ -3430,15 +3604,13 @@ static bool ggml_metal_exchange_reduce_peer(ggml_metal_t ctx_self, ggml_metal_t 
 }
 
 // TOSH_MGPU_ONESHOT=1 engages the one-shot round for decode batches. Default off: at n=4 the
-// measurements say the staged butterfly wins, 38.0 vs 35.8 t/s. The one-shot's publish is one
-// round instead of two, but every card then waits on every partner in the same held command
-// buffer, so each queue stalls on the slowest of the four every collective: NOWAIT decode is
-// 45.7 against 35.8 with the waits in. The butterfly's pairwise rounds stall far less.
+// One-shot all-reduce is enabled by default for 3-4 card decode: compute fan-out + fused reduction
+// avoids the butterfly's second round and blit handoffs. TOSH_MGPU_ONESHOT=0 reverts to butterfly.
 static bool ggml_metal_oneshot_enabled(void) {
     static int v = -1;
     if (v < 0) {
         const char * s = TOSH_ENV("TOSH_MGPU_ONESHOT");
-        v = (s && s[0] == '1') ? 1 : 0;
+        v = (s && s[0] == '0') ? 0 : 1;
     }
     return v == 1;
 }
@@ -3469,6 +3641,7 @@ static bool ggml_metal_oneshot_enabled(void) {
 // Queued on the device's own buffer chain, so it lands before anything the collective
 // publishes from this device.
 bool ggml_metal_zero_tensor(ggml_metal_t ctx, struct ggml_tensor * t) {
+    ggml_metal_fb_residual_flush(ctx, nil);
     struct ggml_metal_buffer_id bid = ggml_metal_get_buffer_id(t);
     if (bid.metal == nil) {
         return false;
@@ -3496,12 +3669,13 @@ bool ggml_metal_allreduce_oneshot(ggml_metal_t * ctxs, struct ggml_tensor ** ten
     }
 
     const size_t size = ggml_nbytes(tensors[0]);
-    const size_t slot = (seq & 1) * size;   // two slots side by side, alternating by round
     const int    sp   = (int) (seq & 1);
 
     struct ggml_metal_xdev_link * out_l[4][4]; // out_l[i][j]: card i's publish channel to card j
     struct ggml_metal_xdev_link * in_l[4][4];  // in_l[i][j]:  card j's publish channel to card i
     uint64_t prev[4][4];                       // last seq that wrote this slot on that link, read before any card re-stamps it
+    size_t   out_off[4][4];                    // disjoint half-buffer slot offset for out_l[i][j]
+    size_t   in_off[4][4];                     // disjoint half-buffer slot offset for in_l[i][j]
 
     // resolved in the pre-pass so the encode phase cannot fail halfway through the group
     struct ggml_metal_pipeline_with_params pipelines[4];
@@ -3509,6 +3683,15 @@ bool ggml_metal_allreduce_oneshot(ggml_metal_t * ctxs, struct ggml_tensor ** ten
 
     for (size_t i = 0; i < n; i++) {
         ggml_metal_t ctx_i = ctxs[i];
+        ggml_metal_fb_residual_flush(ctx_i, nil);
+
+        if (ctx_i->ev_os_ready == nil) {
+            id<MTLDevice> dev_i = ggml_metal_device_get_obj(ctx_i->dev);
+            ctx_i->ev_os_ready = [dev_i newSharedEvent];
+            if (ctx_i->ev_os_ready == nil) {
+                return false;
+            }
+        }
 
         if (ggml_metal_get_buffer_id(tensors[i]).metal == nil ||
             ggml_nbytes(tensors[i]) != size ||
@@ -3559,7 +3742,7 @@ bool ggml_metal_allreduce_oneshot(ggml_metal_t * ctxs, struct ggml_tensor ** ten
             /*.nb2  =*/ acc->nb[2],
             /*.nb3  =*/ acc->nb[3],
             /*.offs =*/ 0,
-            /*.o1   =*/ { slot },
+            /*.o1   =*/ { 0 },
         };
         if (pl.c4) {
             args[i].ne00 /= 4;
@@ -3595,6 +3778,9 @@ bool ggml_metal_allreduce_oneshot(ggml_metal_t * ctxs, struct ggml_tensor ** ten
                                                i, j, out_l[i][j]->cap, in_l[i][j]->cap, 2*size);
                 return false;
             }
+            // keep slot 0 in [0, cap/2) and slot 1 in [cap/2, cap) so batch size changes never overlap slots
+            out_off[i][j] = sp ? ((out_l[i][j]->cap / 2) & ~(size_t) 15) : 0;
+            in_off[i][j]  = sp ? ((in_l[i][j]->cap  / 2) & ~(size_t) 15) : 0;
         }
     }
 
@@ -3603,6 +3789,9 @@ bool ggml_metal_allreduce_oneshot(ggml_metal_t * ctxs, struct ggml_tensor ** ten
         logged = true;
         fprintf(stderr, "ggml_metal: one-shot all-reduce enabled for %zu-card groups\n", n);
     }
+
+    static _Atomic uint64_t g_os_ready_seq = 0;
+    const uint64_t os_seq = atomic_fetch_add(&g_os_ready_seq, 1) + 1;
 
     for (size_t i = 0; i < n; i++) {
         ggml_metal_t ctx_i = ctxs[i];
@@ -3633,14 +3822,38 @@ bool ggml_metal_allreduce_oneshot(ggml_metal_t * ctxs, struct ggml_tensor ** ten
                 }
             }
 
-            // publish before waiting: every card signals every partner first, so no subset
-            // of the group can sit on an event the rest are waiting behind.
-            // one blit encoder for all partners, one compute encoder for all adds; encoder
-            // switches are a known per-dispatch cost on this stack and the staged round
-            // spends only ~2 dispatches, so paying them n-1 times was the regression
+            // publish before waiting: every card signals its single ready event first
             struct ggml_metal_buffer_id bid_self = ggml_metal_get_buffer_id(t_self);
+            const int64_t ne_self = ggml_nelements(t_self);
+            const bool can_vec4 = (ne_self % 4 == 0) && (bid_self.offs % 16 == 0);
+            struct ggml_metal_pipeline_with_params pl_pub = can_vec4
+                ? ggml_metal_device_pipeline_cpy_fanout(ctx_i->dev, (int) (n - 1))
+                : (struct ggml_metal_pipeline_with_params) { 0 };
+            struct ggml_metal_pipeline_with_params pl_red = can_vec4
+                ? (n == 4 ? ggml_metal_device_pipeline_add4(ctx_i->dev) : ggml_metal_device_pipeline_add3(ctx_i->dev))
+                : (struct ggml_metal_pipeline_with_params) { 0 };
 
-            {
+            // use a compute fan-out shader instead of a blit encoder to avoid compute-to-blit engine handoff stalls
+            if (pl_pub.pipeline != NULL) {
+                uint32_t n4 = (uint32_t) (ne_self / 4);
+                uint32_t zero_self = (zero_mask & (1u << i)) ? 1u : 0u;
+                ggml_metal_encoder_t ec = ggml_metal_encoder_init((ggml_metal_cmd_buf_t) cmd_buf, false);
+                ggml_metal_encoder_set_pipeline(ec, pl_pub);
+                ggml_metal_encoder_set_buffer  (ec, bid_self, 0);
+                int idx_dst = 1;
+                for (size_t j = 0; j < n; j++) {
+                    if (j == i) {
+                        continue;
+                    }
+                    struct ggml_metal_buffer_id bid_dst = { .metal = out_l[i][j]->wrap_src, .offs = out_off[i][j] };
+                    ggml_metal_encoder_set_buffer(ec, bid_dst, idx_dst++);
+                }
+                ggml_metal_encoder_set_bytes(ec, &n4,        sizeof(n4),        idx_dst++);
+                ggml_metal_encoder_set_bytes(ec, &zero_self, sizeof(zero_self), idx_dst++);
+                ggml_metal_encoder_dispatch_threadgroups(ec, (n4 + 255)/256, 1, 1, 256, 1, 1);
+                ggml_metal_encoder_end_encoding(ec);
+                ggml_metal_encoder_free(ec);
+            } else {
                 id<MTLBlitCommandEncoder> enc_blit = [cmd_buf blitCommandEncoder];
                 // an empty-slice partial joins the sum as zeros, filled in this same encoder
                 if (zero_mask & (1u << i)) {
@@ -3651,17 +3864,12 @@ bool ggml_metal_allreduce_oneshot(ggml_metal_t * ctxs, struct ggml_tensor ** ten
                         continue;
                     }
                     [enc_blit copyFromBuffer:bid_self.metal sourceOffset:bid_self.offs
-                                    toBuffer:out_l[i][j]->wrap_src destinationOffset:slot size:size];
+                                    toBuffer:out_l[i][j]->wrap_src destinationOffset:out_off[i][j] size:size];
                 }
                 [enc_blit endEncoding];
             }
-            for (size_t j = 0; j < n; j++) {
-                if (j == i) {
-                    continue;
-                }
-                if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
-                [cmd_buf encodeSignalEvent:out_l[i][j]->ev_x_ready value:seq];
-            }
+            if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
+            [cmd_buf encodeSignalEvent:ctx_i->ev_os_ready value:os_seq];
             for (size_t j = 0; j < n; j++) {
                 if (j == i) {
                     continue;
@@ -3670,15 +3878,60 @@ bool ggml_metal_allreduce_oneshot(ggml_metal_t * ctxs, struct ggml_tensor ** ten
                 if (ggml_metal_collective_nowait() || ggml_metal_wait_satisfied()) {
                     [cmd_buf encodeWaitForEvent:tosh_wait_dummy(ctx_i) value:1];
                 } else {
-                    [cmd_buf encodeWaitForEvent:in_l[i][j]->ev_x_ready value:seq];
+                    [cmd_buf encodeWaitForEvent:ctxs[j]->ev_os_ready value:os_seq];
                 }
             }
 
-            {
+            const bool os_fb_res = can_vec4 && ggml_metal_fb_residual() && ggml_nrows(t_self) <= 2 &&
+                                   ggml_metal_collective_hold_batch(tosh_batch_of(t_self));
+            if (os_fb_res) {
+                struct ggml_metal_fb_residual_state * st = ggml_metal_fb_residual_get(ctx_i->dev);
+                GGML_ASSERT(st != NULL && st->state == 0);
+                st->t       = t_self;
+                st->n_peers = (int) (n - 1);
+                int p = 0;
+                for (size_t j = 0; j < n; j++) {
+                    if (j == i) {
+                        continue;
+                    }
+                    st->buf[p]     = in_l[i][j]->wrap_dst;
+                    st->off[p]     = in_off[i][j];
+                    st->ev_done[p] = in_l[i][j]->ev_x_done;
+                    p++;
+                }
+                st->seq   = seq;
+                st->state = 1;
+            } else if (pl_red.pipeline != NULL) {
+                uint32_t n4 = (uint32_t) (ne_self / 4);
+                ggml_metal_encoder_t enc = ggml_metal_encoder_init((ggml_metal_cmd_buf_t) cmd_buf, false);
+                ggml_metal_encoder_set_pipeline(enc, pl_red);
+                ggml_metal_encoder_set_buffer  (enc, bid_self, 0);
+                int idx_in = 1;
+                for (size_t j = 0; j < n; j++) {
+                    if (j == i) {
+                        continue;
+                    }
+                    struct ggml_metal_buffer_id bid_in = { .metal = in_l[i][j]->wrap_dst, .offs = in_off[i][j] };
+                    ggml_metal_encoder_set_buffer(enc, bid_in, idx_in++);
+                }
+                if (n == 3) {
+                    ggml_metal_encoder_set_buffer(enc, bid_self, 3);
+                }
+                ggml_metal_encoder_set_bytes(enc, &n4, sizeof(n4), 4);
+                ggml_metal_encoder_dispatch_threadgroups(enc, (n4 + 255)/256, 1, 1, 256, 1, 1);
+                ggml_metal_encoder_end_encoding(enc);
+                ggml_metal_encoder_free(enc);
+                for (size_t j = 0; j < n; j++) {
+                    if (j == i) {
+                        continue;
+                    }
+                    if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
+                    [cmd_buf encodeSignalEvent:in_l[i][j]->ev_x_done value:seq];
+                }
+            } else {
                 ggml_metal_encoder_t enc = ggml_metal_encoder_init((ggml_metal_cmd_buf_t) cmd_buf, false);
 
                 ggml_metal_encoder_set_pipeline(enc, pipelines[i]);
-                ggml_metal_encoder_set_bytes   (enc, &args[i], sizeof(args[i]), 0);
                 ggml_metal_encoder_set_buffer  (enc, bid_self, 1);
                 ggml_metal_encoder_set_buffer  (enc, bid_self, 3);
 
@@ -3686,6 +3939,8 @@ bool ggml_metal_allreduce_oneshot(ggml_metal_t * ctxs, struct ggml_tensor ** ten
                     if (j == i) {
                         continue;
                     }
+                    args[i].o1[0] = in_off[i][j];
+                    ggml_metal_encoder_set_bytes (enc, &args[i], sizeof(args[i]), 0);
                     struct ggml_metal_buffer_id bid_add = { .metal = in_l[i][j]->wrap_dst, .offs = 0 };
                     ggml_metal_encoder_set_buffer(enc, bid_add, 2);
 
@@ -3705,26 +3960,14 @@ bool ggml_metal_allreduce_oneshot(ggml_metal_t * ctxs, struct ggml_tensor ** ten
 
                 ggml_metal_encoder_end_encoding(enc);
                 ggml_metal_encoder_free(enc);
-            }
-            for (size_t j = 0; j < n; j++) {
-                if (j == i) {
-                    continue;
+                for (size_t j = 0; j < n; j++) {
+                    if (j == i) {
+                        continue;
+                    }
+                    if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
+                    [cmd_buf encodeSignalEvent:in_l[i][j]->ev_x_done value:seq];
                 }
-                if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
-                [cmd_buf encodeSignalEvent:in_l[i][j]->ev_x_done value:seq];
             }
-
-    // stamp every link only after every card has encoded: all four contexts live in one
-    // address space, so an early stamp would make a later card wait on a value its partner
-    // is about to signal behind that very wait
-    for (size_t i = 0; i < n; i++) {
-        for (size_t j = 0; j < n; j++) {
-            if (j != i) {
-                out_l[i][j]->seq_x   = seq;
-                out_l[i][j]->x_slot[sp] = seq;
-            }
-        }
-    }
 
             tosh_trace_cmd_buf(cmd_buf);
             tosh_trace_exchange(cmd_buf, seq, (int) (([(id<MTLDevice>) ggml_metal_device_get_obj(ctx_i->dev) peerIndex]) & 1));
@@ -3735,6 +3978,18 @@ bool ggml_metal_allreduce_oneshot(ggml_metal_t * ctxs, struct ggml_tensor ** ten
             atomic_fetch_add(&g_tr_reduce, 1);
             atomic_fetch_add(&g_tr_bytes_host, 2 * size * (n - 1));
             atomic_fetch_add(&g_tr_encode_ns, tosh_now_ns() - t_enter);
+        }
+    }
+
+    // stamp every link only after every card has encoded: all four contexts live in one
+    // address space, so an early stamp would make a later card wait on a value its partner
+    // is about to signal behind that very wait
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = 0; j < n; j++) {
+            if (j != i) {
+                out_l[i][j]->seq_x      = seq;
+                out_l[i][j]->x_slot[sp] = seq;
+            }
         }
     }
 
@@ -3763,7 +4018,8 @@ bool ggml_metal_xdev_prepare(ggml_metal_t ctx_self, ggml_metal_t ctx_peer, size_
 
 bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
                                 struct ggml_tensor * t_self, struct ggml_tensor * t_peer,
-                                struct ggml_tensor * tmp_self, uint64_t seq) {
+                                struct ggml_tensor * tmp_self, uint64_t seq, bool allow_fb_res) {
+    ggml_metal_fb_residual_flush(ctx_self, nil);
     struct ggml_metal_xdev_link * link_out = ggml_metal_xdev_link_get(ctx_self, ctx_peer);
     struct ggml_metal_xdev_link * link_in  = ggml_metal_xdev_link_get(ctx_peer, ctx_self);
     if (link_out == NULL || link_in == NULL) {
@@ -3846,10 +4102,11 @@ bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
     link_out->seq_x = seq;
     // the staged exchange writes offset 0, which is the one-shot's even slot, and a prefill
     // payload can span the odd one too. both slot trackers have to know a publish landed here
-    const bool fb_res = fused_bnd && ggml_metal_fb_residual() && ggml_nrows(t_self) <= 2 &&
+    const bool fb_res = allow_fb_res && fused_bnd && ggml_metal_fb_residual() && ggml_nrows(t_self) <= 2 &&
                         2*size <= [link_out->wrap_src length] && 2*size <= [link_in->wrap_dst length];
     const int    res_slot = (int) (seq & 1);
-    const size_t res_off  = fb_res && res_slot ? [link_out->wrap_src length]/2 : 0;
+    const size_t res_off  = fb_res && res_slot ? (([link_out->wrap_src length]/2) & ~(size_t) 15) : 0;
+    const size_t res_off_in = fb_res && res_slot ? (([link_in->wrap_dst length]/2) & ~(size_t) 15) : 0;
     const uint64_t bp_seq = fb_res ? link_out->x_slot[res_slot] : seq_prev;
     if (fb_res) {
         link_out->x_slot[res_slot] = seq;
@@ -3877,11 +4134,32 @@ bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
             cbase = (atomic_fetch_add(&ctx_self->ct_idx, 1) % TOSH_CT_SLOTS)*TOSH_CT_PER;
         }
 
+        const int64_t ne_self = ggml_nelements(t_self);
+        struct ggml_metal_pipeline_with_params pipe_cpy4 = { 0 };
         struct ggml_metal_pipeline_with_params pipe_cpy = { 0 };
         if (fused_bnd) {
-            pipe_cpy = ggml_metal_library_get_pipeline_cpy(ctx_self->lib, GGML_TYPE_F32, GGML_TYPE_F32, true);
+            if (ne_self % 4 == 0 && bid_self.offs % 16 == 0 && res_off % 16 == 0) {
+                pipe_cpy4 = ggml_metal_device_pipeline_cpy_fanout(ctx_self->dev, 1);
+            }
+            if (pipe_cpy4.pipeline == NULL) {
+                pipe_cpy = ggml_metal_library_get_pipeline_cpy(ctx_self->lib, GGML_TYPE_F32, GGML_TYPE_F32, true);
+            }
         }
-        if (pipe_cpy.pipeline != NULL) {
+        if (pipe_cpy4.pipeline != NULL) {
+            uint32_t n4 = (uint32_t) (ne_self / 4);
+            uint32_t zero_self = 0;
+            struct ggml_metal_buffer_id bid_blk = { .metal = link_out->wrap_src, .offs = res_off };
+            ggml_metal_encoder_t ec = ggml_metal_encoder_init((ggml_metal_cmd_buf_t) cmd_buf, false);
+            ggml_metal_encoder_set_pipeline(ec, pipe_cpy4);
+            ggml_metal_encoder_set_buffer  (ec, bid_self, 0);
+            ggml_metal_encoder_set_buffer  (ec, bid_blk,  1);
+            ggml_metal_encoder_set_bytes   (ec, &n4,        sizeof(n4),        2);
+            ggml_metal_encoder_set_bytes   (ec, &zero_self, sizeof(zero_self), 3);
+            ggml_metal_encoder_dispatch_threadgroups(ec, (n4 + 255)/256, 1, 1, 256, 1, 1);
+            ggml_metal_encoder_end_encoding(ec);
+            ggml_metal_encoder_free(ec);
+            if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_fused_bnd, 1);
+        } else if (pipe_cpy.pipeline != NULL) {
             const int64_t n = ggml_nelements(t_self);
             ggml_metal_kargs_cpy args = {
                 /*.nk0  =*/ n,
@@ -3924,12 +4202,13 @@ bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
             if (fb_res) {
                 struct ggml_metal_fb_residual_state * st = ggml_metal_fb_residual_get(ctx_self->dev);
                 GGML_ASSERT(st != NULL && st->state == 0);
-                st->t       = t_self;
-                st->buf     = link_in->wrap_dst;
-                st->off     = res_off;
-                st->ev_done = link_in->ev_x_done;
-                st->seq     = seq_in;
-                st->state   = 1;
+                st->t          = t_self;
+                st->n_peers    = 1;
+                st->buf[0]     = link_in->wrap_dst;
+                st->off[0]     = res_off_in;
+                st->ev_done[0] = link_in->ev_x_done;
+                st->seq        = seq_in;
+                st->state      = 1;
             } else {
                 const bool added = ggml_metal_add_inplace_buffer(ctx_self, cmd_buf, t_self, link_in->wrap_dst, 0);
                 GGML_ASSERT(added);
@@ -4051,6 +4330,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     }
 
     if (gf->n_nodes == 0) {
+        ggml_metal_fb_residual_flush(ctx, nil);
+        ggml_metal_cmd_buf_hold_flush(ctx);
         return GGML_STATUS_SUCCESS;
     }
 #ifdef TOSH_ENABLE_DYNAMIC_MOE
@@ -4104,6 +4385,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 id<MTLCommandBuffer> cmd_buf = [ctx->queue commandBufferWithUnretainedReferences];
                 ggml_metal_encode_pending_waits(ctx, cmd_buf);
+                if (i0 == 0) {
+                    ggml_metal_fb_residual_flush(ctx, cmd_buf);
+                }
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
@@ -4248,9 +4532,33 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 }
                 i1 = MIN(i1, gf->n_nodes);
 
-                id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
-                [cmd_buf retain];
+                id<MTLCommandBuffer> cmd_buf = nil;
+                if (i0 == 0 && ggml_metal_merge_graph() && ctx->cmd_buf_hold != nil) {
+                    cmd_buf = ctx->cmd_buf_hold;
+                    ctx->cmd_buf_hold = nil;
+                    if (tosh_mgpu_trace()) {
+                        if (ctx->n_ev_wait_pending > 0 || ctx->n_peer_waits > 0) {
+                            atomic_fetch_add(&g_tr_merge_waits, ctx->n_ev_wait_pending + ctx->n_peer_waits);
+                        }
+                        atomic_fetch_add(&g_tr_merge_reuse, 1);
+                    }
+                } else {
+                    if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_cmd_all, 1);
+                    cmd_buf = [queue commandBufferWithUnretainedReferences];
+                    [cmd_buf retain];
+                }
+
+                ggml_metal_encode_pending_waits(ctx, cmd_buf);
+                tosh_cbp_attach(cmd_buf, cbp);
+                if (i0 == 0) {
+                    tosh_trace_graph_end(cmd_buf, (int) (([(id<MTLDevice>) ggml_metal_device_get_obj(ctx->dev) peerIndex]) & 1));
+                }
+
                 [cmd_buf enqueue];
+
+                if (i0 == 0) {
+                    ggml_metal_fb_residual_before(ctx, cmd_buf, gf, i1);
+                }
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
@@ -4266,6 +4574,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_free(ctx_op);
 
+                if (i0 == 0) {
+                    ggml_metal_fb_residual_after(ctx, cmd_buf);
+                }
+
                 [cmd_buf commit];
 
                 // checked and released by ggml_metal_synchronize
@@ -4274,6 +4586,14 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ctx->cmd_buf_last = cmd_buf;
 
                 i0 = i1;
+            }
+
+            if (cbp != NULL) {
+                atomic_fetch_add_explicit(&cbp->bucket->enc_ns,
+                        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - cbp_t0, memory_order_relaxed);
+                if (atomic_fetch_sub_explicit(&cbp->n_left, 1, memory_order_acq_rel) == 1) {
+                    free(cbp);
+                }
             }
 
             return GGML_STATUS_SUCCESS;
@@ -4500,6 +4820,8 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
 }
 
 void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
+    ggml_metal_fb_residual_flush(ctx, nil);
+    ggml_metal_cmd_buf_hold_flush(ctx);
     @autoreleasepool {
         id<MTLCommandQueue> queue = ctx->queue;
         if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_cmd_all, 1);
@@ -4522,6 +4844,9 @@ void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
         ctx->ev_wait_pending[ctx->n_ev_wait_pending++] = ev;
         return;
     }
+
+    ggml_metal_fb_residual_flush(ctx, nil);
+    ggml_metal_cmd_buf_hold_flush(ctx);
 
     @autoreleasepool {
         id<MTLCommandQueue> queue = ctx->queue;

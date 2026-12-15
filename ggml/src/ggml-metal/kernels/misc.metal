@@ -1040,6 +1040,9 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
         device const char * residual,
         device const char * post,
         device       char * dst,
+        device const char * peer0,
+        device const char * peer1,
+        device const char * peer2,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
@@ -1063,7 +1066,17 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
         return;
     }
 
-    const float xv = *(device const float *) (x + i0*args.nb_x0 + it*args.nb_x1);
+    float xv = *(device const float *) (x + i0*args.nb_x0 + it*args.nb_x1);
+    if (args.has_peer > 0) {
+        const uint64_t po = (uint64_t) it * (uint64_t) args.n_embd + (uint64_t) i0;
+        xv += ((device const float *) peer0)[po];
+        if (args.has_peer > 1) {
+            xv += ((device const float *) peer1)[po];
+        }
+        if (args.has_peer > 2) {
+            xv += ((device const float *) peer2)[po];
+        }
+    }
     device const char * rb = residual + i0*args.nb_r0 + it*args.nb_r2;
     FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
         const float rv = *(device const float *) (rb + idst*args.nb_r1);
@@ -1131,6 +1144,9 @@ kernel void kernel_dsv4_hc_post_nocomb_f32_w64(
         device const char * residual,
         device const char * post,
         device       char * dst,
+        device const char * peer0,
+        device const char * peer1,
+        device const char * peer2,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -1143,7 +1159,17 @@ kernel void kernel_dsv4_hc_post_nocomb_f32_w64(
         return;
     }
 
-    const float xv = *(device const float *) (x + i0*args.nb_x0 + it*args.nb_x1);
+    float xv = *(device const float *) (x + i0*args.nb_x0 + it*args.nb_x1);
+    if (args.has_peer > 0) {
+        const uint64_t po = (uint64_t) it * (uint64_t) args.n_embd + (uint64_t) i0;
+        xv += ((device const float *) peer0)[po];
+        if (args.has_peer > 1) {
+            xv += ((device const float *) peer1)[po];
+        }
+        if (args.has_peer > 2) {
+            xv += ((device const float *) peer2)[po];
+        }
+    }
     device const char * rb = residual + i0*args.nb_r0 + it*args.nb_r2;
     FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
         const float pv = *(device const float *) (post + idst*args.nb_p0 + it*args.nb_p1);
@@ -1158,6 +1184,9 @@ kernel void kernel_dsv4_hc_post_nocomb_sig_f32(
         device const char * residual,
         device const char * post,
         device       char * dst,
+        device const char * peer0,
+        device const char * peer1,
+        device const char * peer2,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -1169,7 +1198,17 @@ kernel void kernel_dsv4_hc_post_nocomb_sig_f32(
         return;
     }
 
-    const float xv = *(device const float *) (x + (uint64_t) i0 * args.nb_x0 + (uint64_t) it * args.nb_x1);
+    float xv = *(device const float *) (x + (uint64_t) i0 * args.nb_x0 + (uint64_t) it * args.nb_x1);
+    if (args.has_peer > 0) {
+        const uint64_t po = (uint64_t) it * (uint64_t) args.n_embd + (uint64_t) i0;
+        xv += ((device const float *) peer0)[po];
+        if (args.has_peer > 1) {
+            xv += ((device const float *) peer1)[po];
+        }
+        if (args.has_peer > 2) {
+            xv += ((device const float *) peer2)[po];
+        }
+    }
     device const char * rb = residual + (uint64_t) i0 * args.nb_r0 + (uint64_t) it * args.nb_r2;
     FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
         const float raw = *(device const float *) (post + (uint64_t) idst * args.nb_p0 + (uint64_t) it * args.nb_p1);

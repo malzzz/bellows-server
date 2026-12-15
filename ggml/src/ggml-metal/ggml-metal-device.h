@@ -88,11 +88,19 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
 
 // (a + b) + c over float4, compiled at runtime; the TP2 boundary's residual add
 struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add3(ggml_metal_device_t dev);
+// ((a + b) + c) + d in-place over float4, compiled at runtime; 4-card one-shot reduction
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add4(ggml_metal_device_t dev);
+// ((a + b) + c) + d -> e over float4; 3-card one-shot folded residual add
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add4_dst(ggml_metal_device_t dev);
+// (((a + b) + c) + d) + e -> f over float4; 4-card one-shot folded residual add
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add5_dst(ggml_metal_device_t dev);
+// fan-out copy of one float4 tensor into 1, 2, or 3 peer staging buffers; collective publish
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_cpy_fanout(ggml_metal_device_t dev, int n_dst);
 // the same sum followed by an RMS norm and its weight, one threadgroup per row
 struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add3_rms_mul(ggml_metal_device_t dev);
-// true when t still lacks the peer partial of a TP2 boundary and the caller is its residual add
-bool ggml_metal_fb_residual_take(ggml_metal_device_t dev, const struct ggml_tensor * t, struct ggml_metal_buffer_id * peer);
-// the add whose first source is t folds a TP2 partial, so no fusion may take it in
+// returns 1..3 peer buffers when t still lacks peer partials and the caller is its armed consumer
+int  ggml_metal_fb_residual_take_n(ggml_metal_device_t dev, const struct ggml_tensor * t, struct ggml_metal_buffer_id * peers, int max_peers);
+// the consumer whose first source is t folds deferred peer partials, so no unsupported fusion may take it in
 bool ggml_metal_fb_residual_armed(ggml_metal_device_t dev, const struct ggml_tensor * t);
 
 void ggml_metal_encoder_set_bytes (ggml_metal_encoder_t encoder, void * data, size_t size, int idx);

@@ -1633,6 +1633,8 @@ typedef struct {
     uint64_t nb_d0;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    int32_t  has_peer;
+    int32_t  _pad;
 } ggml_metal_kargs_dsv4_hc_post;
 
 typedef struct {
@@ -1868,6 +1870,7 @@ typedef struct {
     uint64_t nb_d1;
     uint64_t nb_d2;
     float    post_scale;
+    int32_t  has_peer;
 } ggml_metal_kargs_dsv4_hc_post_sig;
 
 typedef struct {

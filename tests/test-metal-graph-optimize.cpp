@@ -1215,6 +1215,82 @@ static int run_phase2_numerical_cases() {
         failures += ok ? 0 : 1;
     }
 
+    // FA-AMD wg32 split-KV with attention sinks (dk=128, n_head=16, n_head_kv=2, n_kv=4096)
+    {
+        auto eval_fa_sinks = [](ggml_backend_t backend) {
+            const int64_t dk = 128, n_head = 16, n_head_kv = 2, n_kv = 4096;
+            ggml_context * ctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+            ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dk, 1, n_head, 1);
+            ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, dk, n_kv, n_head_kv, 1);
+            ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, dk, n_kv, n_head_kv, 1);
+            ggml_tensor * mask  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, 1, 1, 1);
+            ggml_tensor * sinks = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_head);
+            ggml_tensor * out   = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / std::sqrt((float) dk), 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_sinks(out, sinks);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+
+            std::vector<float> qv((size_t) ggml_nelements(q));
+            for (size_t i = 0; i < qv.size(); ++i) {
+                qv[i] = 0.2f * std::sin((float) (i * 17 + 3) * 0.13f);
+            }
+            ggml_backend_tensor_set(q, qv.data(), 0, ggml_nbytes(q));
+
+            std::vector<ggml_fp16_t> kv((size_t) ggml_nelements(k));
+            std::vector<ggml_fp16_t> vv((size_t) ggml_nelements(v));
+            for (size_t i = 0; i < kv.size(); ++i) {
+                kv[i] = ggml_fp32_to_fp16(0.25f * std::cos((float) (i * 7 + 1) * 0.011f));
+                vv[i] = ggml_fp32_to_fp16(0.5f * std::sin((float) (i * 11 + 5) * 0.017f));
+            }
+            ggml_backend_tensor_set(k, kv.data(), 0, ggml_nbytes(k));
+            ggml_backend_tensor_set(v, vv.data(), 0, ggml_nbytes(v));
+
+            // mask off the last 100 positions to exercise mixed finite and -inf mask rows
+            std::vector<ggml_fp16_t> mv((size_t) n_kv);
+            for (int64_t i = 0; i < n_kv; ++i) {
+                mv[(size_t) i] = ggml_fp32_to_fp16(i < n_kv - 100 ? 0.0f : -INFINITY);
+            }
+            ggml_backend_tensor_set(mask, mv.data(), 0, ggml_nbytes(mask));
+
+            // cover negative, zero, and dominant positive sink logits across heads
+            std::vector<float> sv((size_t) n_head);
+            for (int64_t h = 0; h < n_head; ++h) {
+                sv[(size_t) h] = (float) (h - 6) * 0.75f;
+            }
+            ggml_backend_tensor_set(sinks, sv.data(), 0, ggml_nbytes(sinks));
+
+            ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+            ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_graph_compute(backend, gf);
+
+            std::vector<float> res((size_t) ggml_nelements(out));
+            ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+            ggml_free(ctx_gf);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return res;
+        };
+
+        const auto g = eval_fa_sinks(gpu);
+        const auto c = eval_fa_sinks(cpu);
+        float max_diff = 0.0f;
+        bool has_nonfinite = false;
+        for (size_t i = 0; i < g.size(); ++i) {
+            if (!std::isfinite(g[i])) {
+                has_nonfinite = true;
+            }
+            const float diff = std::fabs(g[i] - c[i]);
+            if (diff > max_diff) {
+                max_diff = diff;
+            }
+        }
+        const bool ok = !has_nonfinite && max_diff <= 1e-3f;
+        std::printf("Metal vs CPU %-28s: finite=%d max_diff=%.6g (tol=0.001): %s\n",
+            "FA_AMD wg32 has_sinks", !has_nonfinite, max_diff, ok ? "OK" : "FAIL");
+        failures += ok ? 0 : 1;
+    }
+
     ggml_backend_free(gpu);
     ggml_backend_free(cpu);
     return failures;
