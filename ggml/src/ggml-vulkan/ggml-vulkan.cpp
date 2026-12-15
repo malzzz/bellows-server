@@ -16993,7 +16993,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     VK_LOG_DEBUG("ggml_vk_graph_optimize(" << graph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
-    if (ctx->device->disable_graph_optimize) {
+    if (ctx->device->disable_graph_optimize || (params && params->no_reorder)) {
         return;
     }
 

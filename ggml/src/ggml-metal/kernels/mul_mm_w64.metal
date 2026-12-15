@@ -127,7 +127,11 @@ kernel void kernel_mul_mm_w64(
         } else {
             S0_4x4 temp_a;
             if (loadA) {
-                dequantize_func(x, il, temp_a);
+                if (has_dequantize_words<block_q>()) {
+                    dequantize_words(x, il, temp_a);
+                } else {
+                    dequantize_func(x, il, temp_a);
+                }
             }
 
             if (!FC_mul_mm_double_buffer) {
@@ -428,7 +432,11 @@ kernel void kernel_mul_mm_id_w64(
             }
         } else {
             S0_4x4 temp_a;
-            dequantize_func(x, il, temp_a);
+            if (has_dequantize_words<block_q>()) {
+                dequantize_words(x, il, temp_a);
+            } else {
+                dequantize_func(x, il, temp_a);
+            }
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -486,11 +494,16 @@ kernel void kernel_mul_mm_id_w64(
         constexpr short bstride = (NLR == 8 ? 8 : 4)*64;
 
         if (sg_live) {
-            // packed rank-1 updates on (k, k+1) pairs; partials flush to float every
-            // 8-deep slice when the accumulator cannot hold the products
+            // packed rank-1 updates on (k, k+1) pairs, flushed to float once per NK
             if (FC_mul_mm_acc_f32) {
+                vec<float,2> pacc[NLR][NCC];
+                for (short rr = 0; rr < NLR; rr++) {
+                    for (short cc = 0; cc < NCC; cc++) {
+                        pacc[rr][cc] = 0;
+                    }
+                }
+
                 for (short ik = 0; ik < NK/8; ik++) {
-                    vec<float,2> pacc[NLR][NCC];
                     FOR_UNROLL (short k = 0; k < 8; k += 2) {
                         vec<S0,2> av[NLR];
                         vec<S1,2> bv[NCC];
@@ -502,24 +515,81 @@ kernel void kernel_mul_mm_id_w64(
                         }
                         for (short rr = 0; rr < NLR; rr++) {
                             for (short cc = 0; cc < NCC; cc++) {
-                                const vec<float,2> p = vec<float,2>(av[rr])*vec<float,2>(bv[cc]);
-                                pacc[rr][cc] = k == 0 ? p : p + pacc[rr][cc];
+                                pacc[rr][cc] = vec<float,2>(av[rr])*vec<float,2>(bv[cc]) + pacc[rr][cc];
                             }
-                        }
-                    }
-
-                    for (short rr = 0; rr < NLR; rr++) {
-                        for (short cc = 0; cc < NCC; cc++) {
-                            acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
                         }
                     }
 
                     lsma += 8*64;
                     lsmb += bstride;
                 }
+
+                for (short rr = 0; rr < NLR; rr++) {
+                    for (short cc = 0; cc < NCC; cc++) {
+                        acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
+                    }
+                }
+            } else if (NLR == 8) {
+                vec<S0,2> pacc[NLR][NCC];
+
+                // first block writes its product directly to keep NLR==8 within 512-thread VGPR budget
+                FOR_UNROLL (short k = 0; k < 8; k += 2) {
+                    vec<S0,2> av[NLR];
+                    vec<S1,2> bv[NCC];
+                    for (short rr = 0; rr < NLR; rr++) {
+                        av[rr] = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k);
+                    }
+                    for (short cc = 0; cc < NCC; cc++) {
+                        bv[cc] = *(threadgroup const vec<S1,2> *)(lsmb + 64*cc + 8*lc + k);
+                    }
+                    for (short rr = 0; rr < NLR; rr++) {
+                        for (short cc = 0; cc < NCC; cc++) {
+                            const vec<S0,2> p = vec<S0,2>(av[rr])*vec<S0,2>(bv[cc]);
+                            pacc[rr][cc] = k == 0 ? p : p + pacc[rr][cc];
+                        }
+                    }
+                }
+                lsma += 8*64;
+                lsmb += bstride;
+
+                for (short ik = 1; ik < NK/8; ik++) {
+                    FOR_UNROLL (short k = 0; k < 8; k += 4) {
+                        vec<S1,4> bv[NCC];
+                        for (short cc = 0; cc < NCC; cc++) {
+                            bv[cc] = *(threadgroup const vec<S1,4> *)(lsmb + 64*cc + 8*lc + k);
+                        }
+                        FOR_UNROLL (short h = 0; h < 2; h++) {
+                            vec<S0,2> av[NLR];
+                            for (short rr = 0; rr < NLR; rr++) {
+                                av[rr] = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k + 2*h);
+                            }
+                            for (short rr = 0; rr < NLR; rr++) {
+                                for (short cc = 0; cc < NCC; cc++) {
+                                    const vec<S0,2> b2 = h == 0 ? vec<S0,2>(bv[cc].xy) : vec<S0,2>(bv[cc].zw);
+                                    pacc[rr][cc] = vec<S0,2>(av[rr])*b2 + pacc[rr][cc];
+                                }
+                            }
+                        }
+                    }
+
+                    lsma += 8*64;
+                    lsmb += bstride;
+                }
+
+                for (short rr = 0; rr < NLR; rr++) {
+                    for (short cc = 0; cc < NCC; cc++) {
+                        acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
+                    }
+                }
             } else {
+                vec<S0,2> pacc[NLR][NCC];
+                for (short rr = 0; rr < NLR; rr++) {
+                    for (short cc = 0; cc < NCC; cc++) {
+                        pacc[rr][cc] = 0;
+                    }
+                }
+
                 for (short ik = 0; ik < NK/8; ik++) {
-                    vec<S0,2> pacc[NLR][NCC];
                     FOR_UNROLL (short k = 0; k < 8; k += 2) {
                         vec<S0,2> av[NLR];
                         vec<S1,2> bv[NCC];
@@ -531,20 +601,19 @@ kernel void kernel_mul_mm_id_w64(
                         }
                         for (short rr = 0; rr < NLR; rr++) {
                             for (short cc = 0; cc < NCC; cc++) {
-                                const vec<S0,2> p = vec<S0,2>(av[rr])*vec<S0,2>(bv[cc]);
-                                pacc[rr][cc] = k == 0 ? p : p + pacc[rr][cc];
+                                pacc[rr][cc] = vec<S0,2>(av[rr])*vec<S0,2>(bv[cc]) + pacc[rr][cc];
                             }
-                        }
-                    }
-
-                    for (short rr = 0; rr < NLR; rr++) {
-                        for (short cc = 0; cc < NCC; cc++) {
-                            acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
                         }
                     }
 
                     lsma += 8*64;
                     lsmb += bstride;
+                }
+
+                for (short rr = 0; rr < NLR; rr++) {
+                    for (short cc = 0; cc < NCC; cc++) {
+                        acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
+                    }
                 }
             }
         }

@@ -10586,16 +10586,28 @@ int ggml_metal_op_moe_reduce(ggml_metal_op_t ctx, int idx) {
         /*.ne02 =*/ (int32_t) experts->ne[2],
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_moe_reduce(lib, (int32_t) experts->ne[1]);
+    const ggml_metal_buffer_id bid_experts = ggml_metal_get_buffer_id(experts);
+    const ggml_metal_buffer_id bid_weights = ggml_metal_get_buffer_id(weights);
+    const ggml_metal_buffer_id bid_dst     = ggml_metal_get_buffer_id(dst);
 
-    const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
-    const int n_col_tiles = (args.ne00 + nth - 1) / nth;
+    const bool use_vec4 = (args.ne00 % 4 == 0) &&
+                          ((uintptr_t) experts->data % 16 == 0) &&
+                          ((uintptr_t) dst->data     % 16 == 0) &&
+                          (bid_experts.offs % 16 == 0) &&
+                          (bid_dst.offs     % 16 == 0);
+
+    auto pipeline = ggml_metal_library_get_pipeline_moe_reduce(lib, (int32_t) experts->ne[1], use_vec4);
+
+    const int n_cols      = use_vec4 ? args.ne00 / 4 : args.ne00;
+    const int nth_cap     = use_vec4 ? 64 : 256;
+    const int nth         = std::min(nth_cap, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    const int n_col_tiles = (n_cols + nth - 1) / nth;
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(experts), 1);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weights), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),     3);
+    ggml_metal_encoder_set_buffer  (enc, bid_experts, 1);
+    ggml_metal_encoder_set_buffer  (enc, bid_weights, 2);
+    ggml_metal_encoder_set_buffer  (enc, bid_dst,     3);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) args.ne02, (uint32_t) n_col_tiles, 1, nth, 1, 1);
 

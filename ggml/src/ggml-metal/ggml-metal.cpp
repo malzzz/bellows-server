@@ -718,7 +718,9 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
 
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
 
-    ggml_metal_graph_optimize(ctx, cgraph);
+    if (!params->no_reorder) {
+        ggml_metal_graph_optimize(ctx, cgraph);
+    }
 
     // keep external inputs of fused patterns alive until the fused output so the
     // allocator cannot reuse them while the fused kernel is still reading them

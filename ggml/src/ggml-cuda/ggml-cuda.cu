@@ -3661,7 +3661,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         return env != nullptr && atoi(env) == 1;
     }();
 
-    if (!enable_graph_optimization) {
+    if (!enable_graph_optimization || (params && params->no_reorder)) {
         return;
     }
 

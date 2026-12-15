@@ -75,7 +75,7 @@ static inline bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op
         return false;
     }
     // on real MoE routing (30-120 distinct active experts), mul_mv_id beats mul_mm_id up to ne21 < 32
-    // for all quantized types; bf16 has no w64 mul_mv_id twin so mul_mm_id (af=0) wins from ne21 >= 8.
+    // for quantized types; bf16 weights are 2 bytes/weight so mul_mm_id (af=0) wins from ne21 >= 8.
     const int64_t min_tokens = op->src[0]->type == GGML_TYPE_BF16 ? 8 : 32;
     return op->src[2]->ne[1] >= min_tokens;
 }

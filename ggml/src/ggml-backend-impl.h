@@ -135,6 +135,9 @@ extern "C" {
         struct ggml_tensor * (*add_scratch)(void * user_data, size_t nbytes, struct ggml_tensor * first, struct ggml_tensor * last);
 
         void * user_data;
+
+        // if true, collect alloc deps / scratch only without reordering cgraph->nodes
+        bool no_reorder;
     };
 
     struct ggml_backend_i {
