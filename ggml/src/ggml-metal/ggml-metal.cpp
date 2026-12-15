@@ -645,11 +645,24 @@ static void ggml_backend_metal_read_batch_end(ggml_backend_t backend) {
 
 static bool ggml_backend_metal_exchange_reduce(ggml_backend_t backend_self, ggml_backend_t backend_peer,
                                                ggml_tensor * t_self, ggml_tensor * t_peer,
-                                               ggml_tensor * tmp_self, uint64_t seq, bool allow_fb_res) {
+                                               ggml_tensor * tmp_self, uint64_t seq, bool allow_fb_res,
+                                               int64_t peer_min_batch) {
     ggml_metal_t ctx_self = (ggml_metal_t) backend_self->context;
     ggml_metal_t ctx_peer = (ggml_metal_t) backend_peer->context;
 
-    return ggml_metal_exchange_reduce(ctx_self, ctx_peer, t_self, t_peer, tmp_self, seq, allow_fb_res);
+    return ggml_metal_exchange_reduce(ctx_self, ctx_peer, t_self, t_peer, tmp_self, seq, allow_fb_res, peer_min_batch);
+}
+
+static bool ggml_backend_metal_cpy_xdev_async(ggml_backend_t backend_src, ggml_backend_t backend_dst,
+                                              const ggml_tensor * src, ggml_tensor * dst) {
+    if (!ggml_backend_is_metal(backend_src) || !ggml_backend_is_metal(backend_dst)) {
+        return false;
+    }
+    if (!ggml_backend_buffer_is_metal(src->buffer) || !ggml_backend_buffer_is_metal(dst->buffer)) {
+        return false;
+    }
+    return ggml_metal_cpy_xdev_async((ggml_metal_t) backend_src->context,
+                                     (ggml_metal_t) backend_dst->context, src, dst);
 }
 
 static bool ggml_backend_metal_cpy_tensor_async_ex(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst, bool prefer_events, bool hold_dst) {
@@ -673,21 +686,10 @@ static bool ggml_backend_metal_cpy_tensor_async_ex(ggml_backend_t backend_src, g
     return ggml_metal_cpy_tensor_async_ex(ctx_src, ctx_dst, src, dst, prefer_events, hold_dst);
 }
 
-// Peer costs a third of the decode, so it only pays from a batch up. Both the layer
-// hand-off below and the allreduce read the same threshold.
-static int64_t ggml_metal_peer_min_batch(void) {
-    static int64_t v = -1;
-    if (v < 0) {
-        const char * s = getenv("TOSH_MGPU_PEER_MIN_BATCH");
-        v = s ? atoll(s) : 32;
-    }
-    return v;
-}
-
 static bool ggml_backend_metal_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     // A layer hand-off crosses one token at a time, which is the shape peer is worst at.
     const int64_t batch = src->ne[0] > 0 ? ggml_nelements(src)/src->ne[0] : 1;
-    const bool prefer_events = batch < ggml_metal_peer_min_batch();
+    const bool prefer_events = batch < ggml_metal_peer_min_batch_cpy();
     return ggml_backend_metal_cpy_tensor_async_ex(backend_src, backend_dst, src, dst, prefer_events, /*hold_dst =*/ false);
 }
 
@@ -1139,6 +1141,9 @@ struct ggml_backend_metal_comm_context {
     size_t                              n_steps = 0;
     bool                                hierarchical = false;
     bool                                bridged_group = false;
+    bool                                peer_enabled = true;
+    int                                 stage_f16_env = -1;
+    int64_t                             peer_min_batch = 32;
     uint64_t                            seq_round = 0;
     size_t                              leaders[2] = {};
     size_t                              followers[2] = {};
@@ -1243,6 +1248,10 @@ static void * ggml_backend_metal_comm_init(ggml_backend_t * backends, size_t n_b
     const char * hierarchical = getenv("TOSH_MGPU_HIERARCHICAL");
     const char * peer = getenv("TOSH_MGPU_PEER");
     const bool peer_enabled = peer == nullptr || peer[0] != '0';
+    comm_ctx->peer_enabled = peer_enabled;
+    const char * stage_env = getenv("TOSH_MGPU_STAGE_F16");
+    comm_ctx->stage_f16_env = (stage_env && stage_env[0] != '\0') ? (stage_env[0] == '1' ? 1 : 0) : -1;
+    comm_ctx->peer_min_batch = ggml_metal_peer_min_batch_for(n_backends, ggml_metal_oneshot_f16_active());
     if (peer_enabled && (hierarchical == nullptr || hierarchical[0] != '0')) {
         comm_ctx->hierarchical = ggml_backend_metal_comm_hierarchical_init(comm_ctx);
         if (comm_ctx->hierarchical) {
@@ -1353,11 +1362,13 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
 
     for (size_t k = 0; k < n_backends*n_steps; k++) {
         if (comm_ctx->tmp_size[k] < size) {
-            ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(comm_ctx->backends[k/n_steps], size);
+            const size_t dev_i = k/n_steps;
+            ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(comm_ctx->backends[dev_i], size);
             if (buf == nullptr) {
                 return false;
             }
             if (comm_ctx->tmp[k] != nullptr) {
+                ggml_metal_synchronize((ggml_metal_t) comm_ctx->backends[dev_i]->context);
                 ggml_backend_buffer_free(comm_ctx->tmp[k]);
             }
             comm_ctx->tmp[k] = buf;
@@ -1388,33 +1399,18 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
 
     // The peer copy has the higher bandwidth and the event hand-off the lower fixed cost, so
     // the batch decides: peer wins the prefill, events the decode.
-    const bool prefer_events = ne / tensors[0]->ne[0] < ggml_metal_peer_min_batch();
+    const int64_t batch = tensors[0]->ne[0] > 0 ? ne / tensors[0]->ne[0] : 1;
+    const bool prefer_events = batch < comm_ctx->peer_min_batch;
 
-    // TOSH_MGPU_STAGE_F16=1: carry the partials across the bridge as f16 and fold them in
-    // with an upcast add. At prefill payloads the copy butterfly is fabric-bound, so halving
-    // the bytes is the lever; decode is latency-bound and stays f32. All-or-nothing per
-    // collective: every device must support both kernels or today's path runs unchanged.
-    // bf16 was the first attempt: the scalar bf16e kernels (these cards have no bfloat type)
-    // faulted the AMD driver within minutes - see .bench/bf16-stage/fault-hunt.md.
-    static int stage = -2;
-    if (stage == -2) {
-        const char * v = getenv("TOSH_MGPU_STAGE_F16");
-        stage = v ? (v[0] == '1' ? 1 : 0) : -1;
-    }
-    static int peer_on = -1;
-    if (peer_on < 0) {
-        const char * v = getenv("TOSH_MGPU_PEER");
-        peer_on = (v && v[0] == '0') ? 0 : 1;
-    }
-
+    // TOSH_MGPU_STAGE_F16=1: carry partials across the bridge/PCIe as f16 and fold them in
+    // with an upcast add. Default on for bridged 2-die and hierarchical 4-die prefill;
+    // TOSH_MGPU_STAGE_F16=0 disables it. All-or-nothing per collective.
     // v < n_backends: inbox view, v >= n_backends: outbox view (see the registry below)
     std::vector<ggml_tensor> tmp_f16(2*n_backends);
-    // the lever only exists at fabric-sized payloads; decode rounds are latency, and the two
-    // extra kernel dispatches per push would cost more there than the bytes they save
-    // Keep the topology-aware path in f32: its directed schedule already halves the slow-link
-    // traffic, and combining two numerical/transport changes needs its own validation.
-    const bool stage_want = stage == 1 || (stage < 0 && peer_on == 1 && comm_ctx->bridged_group);
-    bool stage_f16 = stage_want && !prefer_events && !comm_ctx->hierarchical;
+    const bool stage_want = comm_ctx->stage_f16_env == 1 ||
+                            (comm_ctx->stage_f16_env < 0 && comm_ctx->peer_enabled &&
+                             (comm_ctx->bridged_group || comm_ctx->hierarchical));
+    bool stage_f16 = stage_want && !prefer_events;
     if (stage_f16) {
         for (size_t i = 0; i < n_backends; i++) {
             ggml_metal_t ctx = (ggml_metal_t) comm_ctx->backends[i]->context;
@@ -1436,18 +1432,35 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
             comm_ctx->tmp_f16.resize(2*n_backends*n_steps, nullptr);
             comm_ctx->tmp_f16_size.resize(2*n_backends*n_steps, 0);
         }
-        for (size_t k = 0; k < 2*n_backends*n_steps; k++) {
+        auto alloc_tmp_f16 = [&](size_t k) {
             if (comm_ctx->tmp_f16_size[k] < size_f16) {
-                ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(comm_ctx->backends[(k/n_steps) % n_backends], size_f16);
+                const size_t dev_i = (k/n_steps) % n_backends;
+                ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(comm_ctx->backends[dev_i], size_f16);
                 if (buf == nullptr) {
-                    stage_f16 = false;
-                    break;
+                    return false;
                 }
                 if (comm_ctx->tmp_f16[k] != nullptr) {
+                    ggml_metal_synchronize((ggml_metal_t) comm_ctx->backends[dev_i]->context);
                     ggml_backend_buffer_free(comm_ctx->tmp_f16[k]);
                 }
                 comm_ctx->tmp_f16[k]      = buf;
                 comm_ctx->tmp_f16_size[k] = size_f16;
+            }
+            return true;
+        };
+        if (comm_ctx->hierarchical) {
+            for (size_t j = 0; j < 2; j++) {
+                if (!alloc_tmp_f16(comm_ctx->leaders[j]*n_steps + 1)) {
+                    stage_f16 = false;
+                    break;
+                }
+            }
+        } else {
+            for (size_t k = 0; k < 2*n_backends*n_steps; k++) {
+                if (!alloc_tmp_f16(k)) {
+                    stage_f16 = false;
+                    break;
+                }
             }
         }
     }
@@ -1491,24 +1504,13 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
         }
     }
 
-    // The one-shot encodes its own zero fills in the merged blit encoder; only paths that
-    // continue past it need the standalone ones, and they must land before the first publish.
-    for (size_t i = 0; i < n_backends; i++) {
-        if (zero_mask & ((size_t) 1 << i)) {
-            ggml_metal_t ctx = (ggml_metal_t) comm_ctx->backends[i]->context;
-            if (!ggml_metal_zero_tensor(ctx, tensors[i])) {
-                return false;
-            }
-        }
-    }
-
     // Bailing out is only safe while no device has reduced anything: past that the generic
     // path would add the partial sums a second time.
     bool reduced = false;
-    auto push = [&](size_t j_src, size_t j_dst, size_t step, bool hold, bool events) {
+    auto push = [&](size_t j_src, size_t j_dst, size_t step, bool hold, bool events, bool use_f16) {
         view_tmp(j_dst, step);
         bool ok;
-        if (stage_f16) {
+        if (use_f16) {
             view_tmp_f16(n_backends + j_src, step);   // this card's outbox
             view_tmp_f16(j_dst, step);                // the receiving card's inbox
             ggml_metal_t ctx_src = (ggml_metal_t) comm_ctx->backends[j_src]->context;
@@ -1526,9 +1528,9 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
         }
         return ok;
     };
-    auto reduce = [&](size_t j_dst) {
+    auto reduce = [&](size_t j_dst, bool use_f16) {
         ggml_metal_t ctx = (ggml_metal_t) comm_ctx->backends[j_dst]->context;
-        const bool ok = stage_f16
+        const bool ok = use_f16
             ? ggml_metal_add_inplace_f16_src(ctx, tensors[j_dst], &tmp_f16[j_dst])
             : ggml_metal_add_inplace_async(ctx, tensors[j_dst], &tmp[j_dst]);
         if (!ok) {
@@ -1542,31 +1544,82 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
     };
 
     if (comm_ctx->hierarchical && !prefer_events) {
-        // Phase 1: one directed reduction inside each peer group. The leaders retain the
-        // complete per-group sums; follower tensors may be overwritten only after phase 2.
+        bool z_lead[2], z_foll[2], group_zero[2];
         for (size_t j = 0; j < 2; ++j) {
-            if (!push(comm_ctx->followers[j], comm_ctx->leaders[j], 0, hold_dst, false)) {
-                return false;
+            z_lead[j]     = (zero_mask & ((size_t) 1 << comm_ctx->leaders[j]))   != 0;
+            z_foll[j]     = (zero_mask & ((size_t) 1 << comm_ctx->followers[j])) != 0;
+            group_zero[j] = z_lead[j] && z_foll[j];
+        }
+
+        if (group_zero[0] && group_zero[1]) {
+            for (size_t i = 0; i < n_backends; ++i) {
+                ggml_metal_t ctx = (ggml_metal_t) comm_ctx->backends[i]->context;
+                if (!ggml_metal_zero_tensor(ctx, tensors[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Phase 1: intra-group reduction over Infinity Fabric (stays F32 to keep one remote view
+        // per peer link and avoid extra cvt dispatches on the fast bridge).
+        // Skip idle followers; if only the follower computed, overwrite the idle leader directly.
+        for (size_t j = 0; j < 2; ++j) {
+            if (!z_lead[j] && !z_foll[j]) {
+                if (!push(comm_ctx->followers[j], comm_ctx->leaders[j], 0, hold_dst, false, false)) {
+                    return false;
+                }
             }
         }
         for (size_t j = 0; j < 2; ++j) {
-            if (!reduce(comm_ctx->leaders[j])) {
-                return false;
+            if (z_lead[j] && !z_foll[j]) {
+                const size_t src = comm_ctx->followers[j];
+                const size_t dst = comm_ctx->leaders[j];
+                if (!ggml_backend_metal_cpy_tensor_async_ex(comm_ctx->backends[src], comm_ctx->backends[dst],
+                                                            tensors[src], tensors[dst], /*prefer_events =*/ false,
+                                                            /*hold_dst =*/ false)) {
+                    if (reduced) {
+                        GGML_ABORT("%s: hierarchical phase-1 copy failed after partial reduction\n", __func__);
+                    }
+                    return false;
+                }
+                reduced = true;
+            }
+        }
+        for (size_t j = 0; j < 2; ++j) {
+            if (!z_lead[j] && !z_foll[j]) {
+                if (!reduce(comm_ctx->leaders[j], false)) {
+                    return false;
+                }
             }
         }
 
-        // Phase 2: only the leaders cross the peer-group boundary. Passing no peer tensor
-        // forces the destination-side staged path on machines without a direct bridge.
-        const uint64_t seq_round = ++comm_ctx->seq_round;
-        for (size_t j = 0; j < 2; ++j) {
-            view_tmp(comm_ctx->leaders[j], 1);
-        }
-        for (size_t j = 0; j < 2; ++j) {
-            const size_t self = comm_ctx->leaders[j];
-            const size_t peer = comm_ctx->leaders[j ^ 1];
-            if (!ggml_backend_metal_exchange_reduce(comm_ctx->backends[self], comm_ctx->backends[peer],
-                                                    tensors[self], nullptr, &tmp[self], seq_round, false)) {
-                GGML_ABORT("%s: hierarchical leader exchange failed after local reduction\n", __func__);
+        // Phase 2: cross-PCIe exchange between group leaders (or one-way copy if one group is empty).
+        if (!group_zero[0] && !group_zero[1]) {
+            const uint64_t seq_round = ++comm_ctx->seq_round;
+            for (size_t j = 0; j < 2; ++j) {
+                if (stage_f16) {
+                    view_tmp_f16(comm_ctx->leaders[j], 1);
+                } else {
+                    view_tmp(comm_ctx->leaders[j], 1);
+                }
+            }
+            for (size_t j = 0; j < 2; ++j) {
+                const size_t self = comm_ctx->leaders[j];
+                const size_t peer = comm_ctx->leaders[j ^ 1];
+                ggml_tensor * tmp_ex = stage_f16 ? &tmp_f16[self] : &tmp[self];
+                if (!ggml_backend_metal_exchange_reduce(comm_ctx->backends[self], comm_ctx->backends[peer],
+                                                        tensors[self], nullptr, tmp_ex, seq_round, false,
+                                                        comm_ctx->peer_min_batch)) {
+                    GGML_ABORT("%s: hierarchical leader exchange failed after local reduction\n", __func__);
+                }
+            }
+        } else {
+            const size_t src = group_zero[0] ? comm_ctx->leaders[1] : comm_ctx->leaders[0];
+            const size_t dst = group_zero[0] ? comm_ctx->leaders[0] : comm_ctx->leaders[1];
+            if (!ggml_backend_metal_cpy_xdev_async(comm_ctx->backends[src], comm_ctx->backends[dst],
+                                                   tensors[src], tensors[dst])) {
+                GGML_ABORT("%s: hierarchical leader one-way copy failed\n", __func__);
             }
         }
         reduced = true;
@@ -1586,17 +1639,28 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
         return true;
     }
 
+    // The one-shot and hierarchical paths handle zero_mask directly; only the flat butterfly
+    // below needs standalone zero fills before its first publish.
+    for (size_t i = 0; i < n_backends; i++) {
+        if (zero_mask & ((size_t) 1 << i)) {
+            ggml_metal_t ctx = (ggml_metal_t) comm_ctx->backends[i]->context;
+            if (!ggml_metal_zero_tensor(ctx, tensors[i])) {
+                return false;
+            }
+        }
+    }
+
     const size_t offset_max = ggml_backend_metal_comm_offset_max(n_backends);
 
     size_t step = 0;
     if (n_backends > 2*offset_max) {
         for (size_t j_src = 2*offset_max; j_src < n_backends; j_src++) {
-            if (!push(j_src, j_src - 2*offset_max, step, hold_dst, prefer_events)) {
+            if (!push(j_src, j_src - 2*offset_max, step, hold_dst, prefer_events, stage_f16)) {
                 return false;
             }
         }
         for (size_t j_src = 2*offset_max; j_src < n_backends; j_src++) {
-            if (!reduce(j_src - 2*offset_max)) {
+            if (!reduce(j_src - 2*offset_max, stage_f16)) {
                 return false;
             }
         }
@@ -1657,6 +1721,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
                 comm_parallel = s_cp ? atoi(s_cp) : 0;
             }
             const bool last_round = offset == 1 && n_backends == 2*offset_max;
+            const int64_t pmb = comm_ctx->peer_min_batch;
 #ifdef __APPLE__
             if (comm_parallel) {
                 // C++ blocks capture by value, so hand the block only pointers and scalars,
@@ -1671,7 +1736,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
                     const size_t j = flip ? (2*offset_max - 1 - jj) : jj;
                     if (!ggml_backend_metal_exchange_reduce(comm_ctx->backends[j], comm_ctx->backends[j ^ offset],
                                                             tensors[j], pair ? tensors[j ^ offset] : nullptr,
-                                                            &tmp_data[j], seq_round, last_round)) {
+                                                            &tmp_data[j], seq_round, last_round, pmb)) {
                         p_failed->store(true, std::memory_order_relaxed);
                     }
                 });
@@ -1682,7 +1747,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
                 const size_t j = flip ? (2*offset_max - 1 - jj) : jj;
                 ok = ggml_backend_metal_exchange_reduce(comm_ctx->backends[j], comm_ctx->backends[j ^ offset],
                                                         tensors[j], pair ? tensors[j ^ offset] : nullptr,
-                                                        &tmp[j], seq_round, last_round);
+                                                        &tmp[j], seq_round, last_round, pmb);
             }
             if (ok) {
                 reduced = true;
@@ -1694,12 +1759,12 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
             }
         }
         for (size_t j = 0; j < 2*offset_max; j++) {
-            if (!push(j, j ^ offset, step, hold_dst, prefer_events)) {
+            if (!push(j, j ^ offset, step, hold_dst, prefer_events, stage_f16)) {
                 return false;
             }
         }
         for (size_t j = 0; j < 2*offset_max; j++) {
-            if (!reduce(j)) {
+            if (!reduce(j, stage_f16)) {
                 return false;
             }
         }

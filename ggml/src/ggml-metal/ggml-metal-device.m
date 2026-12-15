@@ -1717,6 +1717,12 @@ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
+void ggml_metal_encoder_sample_counters(ggml_metal_encoder_t encoder, void * cs_buf, uint64_t idx, bool barrier) {
+    if (@available(macOS 10.15, *)) {
+        [encoder->obj sampleCountersInBuffer:(id<MTLCounterSampleBuffer>) cs_buf atSampleIndex:(NSUInteger) idx withBarrier:barrier];
+    }
+}
+
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
     [encoder->obj endEncoding];
 }

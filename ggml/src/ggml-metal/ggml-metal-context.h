@@ -50,9 +50,20 @@ bool ggml_metal_add_inplace_f16_src(ggml_metal_t ctx, struct ggml_tensor * acc, 
 // One command buffer per card per butterfly step: both copies and the add together.
 // t_peer lets a peer-connected pair read the partner's partial straight out of its VRAM;
 // pass NULL and the exchange always stages through the shared host block.
+// If tmp_self has type F16, the staged exchange transports partials across the host block in F16.
 bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
                                 struct ggml_tensor * t_self, struct ggml_tensor * t_peer,
-                                struct ggml_tensor * tmp_self, uint64_t seq, bool allow_fb_res);
+                                struct ggml_tensor * tmp_self, uint64_t seq, bool allow_fb_res,
+                                int64_t peer_min_batch);
+
+// Async one-way cross-device copy through shared host staging + MTLSharedEvents (no CPU sync).
+bool ggml_metal_cpy_xdev_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst,
+                               const struct ggml_tensor * src, struct ggml_tensor * dst);
+
+// Batch threshold below which event-staged collectives or copies replace peer-direct transfers.
+int64_t ggml_metal_peer_min_batch_for(size_t n_backends, bool oneshot_f16);
+int64_t ggml_metal_peer_min_batch_cpy(void);
+bool    ggml_metal_oneshot_f16_active(void);
 
 // Create and reserve both directed links of a pair, so exchange_reduce calls running on
 // different host threads cannot race to create the same lazy link or resize its block while

@@ -123,6 +123,8 @@ void ggml_metal_encoder_event(ggml_metal_encoder_t encoder, ggml_metal_cmd_buf_t
 
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder);
 
+void ggml_metal_encoder_sample_counters(ggml_metal_encoder_t encoder, void * cs_buf, uint64_t idx, bool barrier);
+
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder);
 
 //
