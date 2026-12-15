@@ -454,6 +454,166 @@ template [[host_name("kernel_concat_rms_norm_f32_4_1sg")]] kernel kernel_concat_
 template [[host_name("kernel_concat_rms_norm_f32")]]       kernel kernel_concat_rms_norm_t     kernel_concat_rms_norm_impl<float>;
 template [[host_name("kernel_concat_rms_norm_f32_4")]]     kernel kernel_concat_rms_norm_t     kernel_concat_rms_norm_impl<float4>;
 
+inline float4 concat_rms_load4(device const float  * p, int k) { return *(device const float4  *) (p + k); }
+inline float4 concat_rms_load4(device const half   * p, int k) { return float4(*(device const half4   *) (p + k)); }
+#if defined(GGML_METAL_HAS_BF16)
+inline float4 concat_rms_load4(device const bfloat * p, int k) { return float4(*(device const bfloat4 *) (p + k)); }
+#endif
+inline float4 concat_rms_load4(device const bf16e  * p, int k) { return float4(*(device const bf16e4  *) (p + k)); }
+
+// fused concat(a, b, dim=1) + rms_norm + reshape + mul_mat(w) in one pass (up to 4 simdgroups/row)
+template <typename TW>
+kernel void kernel_concat_rms_mm_t_f32_impl(
+        constant ggml_metal_kargs_concat_rms_mm & args,
+        device const char * src_a,
+        device const char * src_b,
+        device const char * src_w,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgptg[[threads_per_simdgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int r = (int) tgpig.x;
+    const int t = (int) tgpig.y;
+
+    device const float * pa = (device const float *) (src_a + (uint64_t) t * args.nb_a2);
+    device const float * pb = (device const float *) (src_b + (uint64_t) t * args.nb_b2);
+    device const TW    * wa = (device const TW    *) (src_w + (uint64_t) r * args.nb_w1);
+    device const TW    * wb = wa + args.d;
+
+    float ss_a  = 0.0f;
+    float ss_b  = 0.0f;
+    float dot_a = 0.0f;
+    float dot_b = 0.0f;
+
+    for (int k = (int) tpitg.x * 4; k < args.d; k += (int) ntg.x * 4) {
+        const float4 xa = float4(pa[k], pa[k + 1], pa[k + 2], pa[k + 3]);
+        const float4 xb = float4(pb[k], pb[k + 1], pb[k + 2], pb[k + 3]);
+        const float4 va = concat_rms_load4(wa, k);
+        const float4 vb = concat_rms_load4(wb, k);
+        ss_a  += dot(xa, xa);
+        ss_b  += dot(xb, xb);
+        dot_a += dot(va, xa);
+        dot_b += dot(vb, xb);
+    }
+
+    ss_a  = simd_sum(ss_a);
+    ss_b  = simd_sum(ss_b);
+    dot_a = simd_sum(dot_a);
+    dot_b = simd_sum(dot_b);
+
+    threadgroup float sm[128];
+    if (tiisg == 0) {
+        sm[sgitg * 4 + 0] = ss_a;
+        sm[sgitg * 4 + 1] = ss_b;
+        sm[sgitg * 4 + 2] = dot_a;
+        sm[sgitg * 4 + 3] = dot_b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0 && tiisg == 0) {
+        const ushort nsg = ntg.x / sgptg;
+        float ta = 0.0f, tb = 0.0f, da = 0.0f, db = 0.0f;
+        for (ushort s = 0; s < nsg; ++s) {
+            ta += sm[s * 4 + 0];
+            tb += sm[s * 4 + 1];
+            da += sm[s * 4 + 2];
+            db += sm[s * 4 + 3];
+        }
+        const float sa = 1.0f / sqrt(ta / (float) args.d + args.eps);
+        const float sb = 1.0f / sqrt(tb / (float) args.d + args.eps);
+        device float * dst_t = (device float *) (dst + (uint64_t) t * args.nb_d1);
+        dst_t[r] = da * sa + db * sb;
+    }
+}
+
+typedef decltype(kernel_concat_rms_mm_t_f32_impl<float>) kernel_concat_rms_mm_f32_t;
+typedef decltype(kernel_concat_rms_mm_t_f32_impl<half>)  kernel_concat_rms_mm_f16_t;
+template [[host_name("kernel_concat_rms_mm_f32_f32")]]   kernel kernel_concat_rms_mm_f32_t kernel_concat_rms_mm_t_f32_impl<float>;
+template [[host_name("kernel_concat_rms_mm_f16_f32")]]   kernel kernel_concat_rms_mm_f16_t kernel_concat_rms_mm_t_f32_impl<half>;
+#if defined(GGML_METAL_HAS_BF16)
+typedef decltype(kernel_concat_rms_mm_t_f32_impl<bfloat>) kernel_concat_rms_mm_bf16_t;
+template [[host_name("kernel_concat_rms_mm_bf16_f32")]]  kernel kernel_concat_rms_mm_bf16_t kernel_concat_rms_mm_t_f32_impl<bfloat>;
+#endif
+typedef decltype(kernel_concat_rms_mm_t_f32_impl<bf16e>) kernel_concat_rms_mm_bf16e_t;
+template [[host_name("kernel_concat_rms_mm_bf16e_f32")]] kernel kernel_concat_rms_mm_bf16e_t kernel_concat_rms_mm_t_f32_impl<bf16e>;
+
+struct concat_rms_q8_0_blk {
+    half   d;
+    int8_t qs[32];
+};
+
+kernel void kernel_concat_rms_mm_q8_0_f32(
+        constant ggml_metal_kargs_concat_rms_mm & args,
+        device const char * src_a,
+        device const char * src_b,
+        device const char * src_w,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgptg[[threads_per_simdgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int r  = (int) tgpig.x;
+    const int t  = (int) tgpig.y;
+    const int nb = args.d >> 5;
+
+    device const float * pa = (device const float *) (src_a + (uint64_t) t * args.nb_a2);
+    device const float * pb = (device const float *) (src_b + (uint64_t) t * args.nb_b2);
+    device const concat_rms_q8_0_blk * wa = (device const concat_rms_q8_0_blk *) (src_w + (uint64_t) r * args.nb_w1);
+    device const concat_rms_q8_0_blk * wb = wa + nb;
+
+    float ss_a  = 0.0f;
+    float ss_b  = 0.0f;
+    float dot_a = 0.0f;
+    float dot_b = 0.0f;
+
+    for (int k = (int) tpitg.x * 4; k < args.d; k += (int) ntg.x * 4) {
+        const int ib = k >> 5;
+        const int iq = k & 31;
+        const float4 xa = float4(pa[k], pa[k + 1], pa[k + 2], pa[k + 3]);
+        const float4 xb = float4(pb[k], pb[k + 1], pb[k + 2], pb[k + 3]);
+        ss_a += dot(xa, xa);
+        ss_b += dot(xb, xb);
+        const float4 qa = float4(wa[ib].qs[iq], wa[ib].qs[iq + 1], wa[ib].qs[iq + 2], wa[ib].qs[iq + 3]);
+        const float4 qb = float4(wb[ib].qs[iq], wb[ib].qs[iq + 1], wb[ib].qs[iq + 2], wb[ib].qs[iq + 3]);
+        dot_a += float(wa[ib].d) * dot(qa, xa);
+        dot_b += float(wb[ib].d) * dot(qb, xb);
+    }
+
+    ss_a  = simd_sum(ss_a);
+    ss_b  = simd_sum(ss_b);
+    dot_a = simd_sum(dot_a);
+    dot_b = simd_sum(dot_b);
+
+    threadgroup float sm[128];
+    if (tiisg == 0) {
+        sm[sgitg * 4 + 0] = ss_a;
+        sm[sgitg * 4 + 1] = ss_b;
+        sm[sgitg * 4 + 2] = dot_a;
+        sm[sgitg * 4 + 3] = dot_b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0 && tiisg == 0) {
+        const ushort nsg = ntg.x / sgptg;
+        float ta = 0.0f, tb = 0.0f, da = 0.0f, db = 0.0f;
+        for (ushort s = 0; s < nsg; ++s) {
+            ta += sm[s * 4 + 0];
+            tb += sm[s * 4 + 1];
+            da += sm[s * 4 + 2];
+            db += sm[s * 4 + 3];
+        }
+        const float sa = 1.0f / sqrt(ta / (float) args.d + args.eps);
+        const float sb = 1.0f / sqrt(tb / (float) args.d + args.eps);
+        device float * dst_t = (device float *) (dst + (uint64_t) t * args.nb_d1);
+        dst_t[r] = da * sa + db * sb;
+    }
+}
+
 // fused block attention-residual mix: [rms_norm(cur)] + concat(prev, cur) + dot(q) + softmax + weighted sum
 template <typename T>
 kernel void kernel_attn_res_mix_impl(

@@ -17,6 +17,7 @@
 
 #include <Metal/Metal.h>
 
+#include <dispatch/dispatch.h>
 #include <stdatomic.h>
 #include <unistd.h>
 
@@ -1284,6 +1285,377 @@ struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add3_rms_mul(g
     });
     if (pls[i].obj != nil) {
         res.pipeline = &pls[i];
+    }
+    return res;
+}
+
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_cpy_fanout_f16(ggml_metal_device_t dev) {
+    static ggml_metal_device_t        devs[8];
+    static struct ggml_metal_pipeline pls[8];
+    static dispatch_once_t            once[8];
+    static os_unfair_lock             lock = OS_UNFAIR_LOCK_INIT;
+
+    struct ggml_metal_pipeline_with_params res = { 0 };
+    os_unfair_lock_lock(&lock);
+    int i = 0;
+    for (; i < 8 && devs[i] != NULL && devs[i] != dev; i++) {}
+    if (i < 8) {
+        devs[i] = dev;
+    }
+    os_unfair_lock_unlock(&lock);
+    if (i == 8) {
+        return res;
+    }
+    dispatch_once(&once[i], ^{
+        static const char * src =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "kernel void kernel_cpy_fanout1_f16_4(device float4 * src [[buffer(0)]], device half4 * d0 [[buffer(1)]],\n"
+            "        constant uint & n4 [[buffer(2)]], constant uint & zero_src [[buffer(3)]],\n"
+            "        uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) {\n"
+            "        const float4 v = zero_src ? float4(0.0f) : src[i];\n"
+            "        if (zero_src) { src[i] = v; }\n"
+            "        d0[i] = half4(v);\n"
+            "    }\n"
+            "}\n";
+        id<MTLDevice> mtl = (id<MTLDevice>) ggml_metal_device_get_obj(dev);
+        NSError * err = nil;
+        id<MTLLibrary> lib = [mtl newLibraryWithSource:[NSString stringWithUTF8String:src] options:nil error:&err];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"kernel_cpy_fanout1_f16_4"];
+        pls[i].obj = fn != nil ? [mtl newComputePipelineStateWithFunction:fn error:&err] : nil;
+        [fn release];
+        [lib release];
+    });
+    if (pls[i].obj != nil) {
+        res.pipeline = &pls[i];
+    }
+    return res;
+}
+
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add_inplace(ggml_metal_device_t dev, int n_peers, bool peer_f16) {
+    static ggml_metal_device_t        devs[8];
+    static struct ggml_metal_pipeline pls[8][2][3];
+    static dispatch_once_t            once[8];
+    static os_unfair_lock             lock = OS_UNFAIR_LOCK_INIT;
+
+    struct ggml_metal_pipeline_with_params res = { 0 };
+    if (n_peers < 1 || n_peers > 3) {
+        return res;
+    }
+    os_unfair_lock_lock(&lock);
+    int i = 0;
+    for (; i < 8 && devs[i] != NULL && devs[i] != dev; i++) {}
+    if (i < 8) {
+        devs[i] = dev;
+    }
+    os_unfair_lock_unlock(&lock);
+    if (i == 8) {
+        return res;
+    }
+    dispatch_once(&once[i], ^{
+        static const char * src =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "kernel void kernel_add_inp1_f32_4(device float4 * a [[buffer(0)]], device const float4 * p0 [[buffer(1)]],\n"
+            "        constant uint & n4 [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) { a[i] = a[i] + p0[i]; }\n"
+            "}\n"
+            "kernel void kernel_add_inp2_f32_4(device float4 * a [[buffer(0)]], device const float4 * p0 [[buffer(1)]],\n"
+            "        device const float4 * p1 [[buffer(2)]], constant uint & n4 [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) { a[i] = (a[i] + p0[i]) + p1[i]; }\n"
+            "}\n"
+            "kernel void kernel_add_inp3_f32_4(device float4 * a [[buffer(0)]], device const float4 * p0 [[buffer(1)]],\n"
+            "        device const float4 * p1 [[buffer(2)]], device const float4 * p2 [[buffer(3)]],\n"
+            "        constant uint & n4 [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) { a[i] = ((a[i] + p0[i]) + p1[i]) + p2[i]; }\n"
+            "}\n"
+            "kernel void kernel_add_inp1_f16_4(device float4 * a [[buffer(0)]], device const half4 * p0 [[buffer(1)]],\n"
+            "        constant uint & n4 [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) { a[i] = a[i] + float4(p0[i]); }\n"
+            "}\n"
+            "kernel void kernel_add_inp2_f16_4(device float4 * a [[buffer(0)]], device const half4 * p0 [[buffer(1)]],\n"
+            "        device const half4 * p1 [[buffer(2)]], constant uint & n4 [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) { a[i] = (a[i] + float4(p0[i])) + float4(p1[i]); }\n"
+            "}\n"
+            "kernel void kernel_add_inp3_f16_4(device float4 * a [[buffer(0)]], device const half4 * p0 [[buffer(1)]],\n"
+            "        device const half4 * p1 [[buffer(2)]], device const half4 * p2 [[buffer(3)]],\n"
+            "        constant uint & n4 [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) { a[i] = ((a[i] + float4(p0[i])) + float4(p1[i])) + float4(p2[i]); }\n"
+            "}\n";
+        static NSString * names[2][3] = {
+            { @"kernel_add_inp1_f32_4", @"kernel_add_inp2_f32_4", @"kernel_add_inp3_f32_4" },
+            { @"kernel_add_inp1_f16_4", @"kernel_add_inp2_f16_4", @"kernel_add_inp3_f16_4" },
+        };
+        id<MTLDevice> mtl = (id<MTLDevice>) ggml_metal_device_get_obj(dev);
+        NSError * err = nil;
+        id<MTLLibrary> lib = [mtl newLibraryWithSource:[NSString stringWithUTF8String:src] options:nil error:&err];
+        for (int f = 0; f < 2; ++f) {
+            for (int k = 0; k < 3; ++k) {
+                id<MTLFunction> fn = [lib newFunctionWithName:names[f][k]];
+                pls[i][f][k].obj = fn != nil ? [mtl newComputePipelineStateWithFunction:fn error:&err] : nil;
+                [fn release];
+            }
+        }
+        [lib release];
+    });
+    struct ggml_metal_pipeline * pl = &pls[i][peer_f16 ? 1 : 0][n_peers - 1];
+    if (pl->obj != nil) {
+        res.pipeline = pl;
+    }
+    return res;
+}
+
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add_dst(ggml_metal_device_t dev, int n_peers, bool peer_f16) {
+    static ggml_metal_device_t        devs[8];
+    static struct ggml_metal_pipeline pls[8][2][3];
+    static dispatch_once_t            once[8];
+    static os_unfair_lock             lock = OS_UNFAIR_LOCK_INIT;
+
+    struct ggml_metal_pipeline_with_params res = { 0 };
+    if (n_peers < 1 || n_peers > 3) {
+        return res;
+    }
+    os_unfair_lock_lock(&lock);
+    int i = 0;
+    for (; i < 8 && devs[i] != NULL && devs[i] != dev; i++) {}
+    if (i < 8) {
+        devs[i] = dev;
+    }
+    os_unfair_lock_unlock(&lock);
+    if (i == 8) {
+        return res;
+    }
+    dispatch_once(&once[i], ^{
+        static const char * src =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "kernel void kernel_add_dst1_f32_4(device const float4 * a [[buffer(0)]], device const float4 * p0 [[buffer(1)]],\n"
+            "        device const float4 * r [[buffer(2)]], device float4 * d [[buffer(3)]],\n"
+            "        constant uint & n4 [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) { d[i] = (a[i] + p0[i]) + r[i]; }\n"
+            "}\n"
+            "kernel void kernel_add_dst2_f32_4(device const float4 * a [[buffer(0)]], device const float4 * p0 [[buffer(1)]],\n"
+            "        device const float4 * p1 [[buffer(2)]], device const float4 * r [[buffer(3)]],\n"
+            "        device float4 * d [[buffer(4)]], constant uint & n4 [[buffer(5)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) { d[i] = ((a[i] + p0[i]) + p1[i]) + r[i]; }\n"
+            "}\n"
+            "kernel void kernel_add_dst3_f32_4(device const float4 * a [[buffer(0)]], device const float4 * p0 [[buffer(1)]],\n"
+            "        device const float4 * p1 [[buffer(2)]], device const float4 * p2 [[buffer(3)]],\n"
+            "        device const float4 * r [[buffer(4)]], device float4 * d [[buffer(5)]],\n"
+            "        constant uint & n4 [[buffer(6)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) { d[i] = (((a[i] + p0[i]) + p1[i]) + p2[i]) + r[i]; }\n"
+            "}\n"
+            "kernel void kernel_add_dst1_f16_4(device const float4 * a [[buffer(0)]], device const half4 * p0 [[buffer(1)]],\n"
+            "        device const float4 * r [[buffer(2)]], device float4 * d [[buffer(3)]],\n"
+            "        constant uint & n4 [[buffer(4)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) { d[i] = (a[i] + float4(p0[i])) + r[i]; }\n"
+            "}\n"
+            "kernel void kernel_add_dst2_f16_4(device const float4 * a [[buffer(0)]], device const half4 * p0 [[buffer(1)]],\n"
+            "        device const half4 * p1 [[buffer(2)]], device const float4 * r [[buffer(3)]],\n"
+            "        device float4 * d [[buffer(4)]], constant uint & n4 [[buffer(5)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) { d[i] = ((a[i] + float4(p0[i])) + float4(p1[i])) + r[i]; }\n"
+            "}\n"
+            "kernel void kernel_add_dst3_f16_4(device const float4 * a [[buffer(0)]], device const half4 * p0 [[buffer(1)]],\n"
+            "        device const half4 * p1 [[buffer(2)]], device const half4 * p2 [[buffer(3)]],\n"
+            "        device const float4 * r [[buffer(4)]], device float4 * d [[buffer(5)]],\n"
+            "        constant uint & n4 [[buffer(6)]], uint i [[thread_position_in_grid]]) {\n"
+            "    if (i < n4) { d[i] = (((a[i] + float4(p0[i])) + float4(p1[i])) + float4(p2[i])) + r[i]; }\n"
+            "}\n";
+        static NSString * names[2][3] = {
+            { @"kernel_add_dst1_f32_4", @"kernel_add_dst2_f32_4", @"kernel_add_dst3_f32_4" },
+            { @"kernel_add_dst1_f16_4", @"kernel_add_dst2_f16_4", @"kernel_add_dst3_f16_4" },
+        };
+        id<MTLDevice> mtl = (id<MTLDevice>) ggml_metal_device_get_obj(dev);
+        NSError * err = nil;
+        id<MTLLibrary> lib = [mtl newLibraryWithSource:[NSString stringWithUTF8String:src] options:nil error:&err];
+        for (int f = 0; f < 2; ++f) {
+            for (int k = 0; k < 3; ++k) {
+                id<MTLFunction> fn = [lib newFunctionWithName:names[f][k]];
+                pls[i][f][k].obj = fn != nil ? [mtl newComputePipelineStateWithFunction:fn error:&err] : nil;
+                [fn release];
+            }
+        }
+        [lib release];
+    });
+    struct ggml_metal_pipeline * pl = &pls[i][peer_f16 ? 1 : 0][n_peers - 1];
+    if (pl->obj != nil) {
+        res.pipeline = pl;
+    }
+    return res;
+}
+
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add_rms_mul(ggml_metal_device_t dev, int n_peers, bool peer_f16) {
+    static ggml_metal_device_t        devs[8];
+    static struct ggml_metal_pipeline pls[8][2][3];
+    static dispatch_once_t            once[8];
+    static os_unfair_lock             lock = OS_UNFAIR_LOCK_INIT;
+
+    struct ggml_metal_pipeline_with_params res = { 0 };
+    if (n_peers < 1 || n_peers > 3) {
+        return res;
+    }
+    os_unfair_lock_lock(&lock);
+    int i = 0;
+    for (; i < 8 && devs[i] != NULL && devs[i] != dev; i++) {}
+    if (i < 8) {
+        devs[i] = dev;
+    }
+    os_unfair_lock_unlock(&lock);
+    if (i == 8) {
+        return res;
+    }
+    dispatch_once(&once[i], ^{
+        static const char * src0 =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "template <typename TP>\n"
+            "static inline void add_rms_mul_1_impl(device const float4 * a, device const TP * p0, device const float4 * res,\n"
+            "        device float4 * x, device const float4 * w, device float4 * y,\n"
+            "        uint n4, float eps, uint ne00, threadgroup float * shmem,\n"
+            "        uint row, ushort tp, ushort sg, ushort ti, ushort ntg) {\n"
+            "    if (sg == 0) { shmem[ti] = 0.0f; }\n"
+            "    const uint r = row * n4;\n"
+            "    float sumf = 0.0f;\n"
+            "    for (uint i = tp; i < n4; i += ntg) {\n"
+            "        const float4 v = (a[r + i] + float4(p0[r + i])) + res[r + i];\n"
+            "        x[r + i] = v;\n"
+            "        sumf += dot(v, v);\n"
+            "    }\n"
+            "    sumf = simd_sum(sumf);\n"
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    if (ti == 0) { shmem[sg] = sumf; }\n"
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    sumf = simd_sum(shmem[ti]);\n"
+            "    const float scale = 1.0f / sqrt(sumf / ne00 + eps);\n"
+            "    for (uint i = tp; i < n4; i += ntg) {\n"
+            "        y[r + i] = (x[r + i] * scale) * w[i];\n"
+            "    }\n"
+            "}\n"
+            "template <typename TP>\n"
+            "static inline void add_rms_mul_2_impl(device const float4 * a, device const TP * p0, device const TP * p1,\n"
+            "        device const float4 * res, device float4 * x, device const float4 * w, device float4 * y,\n"
+            "        uint n4, float eps, uint ne00, threadgroup float * shmem,\n"
+            "        uint row, ushort tp, ushort sg, ushort ti, ushort ntg) {\n"
+            "    if (sg == 0) { shmem[ti] = 0.0f; }\n"
+            "    const uint r = row * n4;\n"
+            "    float sumf = 0.0f;\n"
+            "    for (uint i = tp; i < n4; i += ntg) {\n"
+            "        const float4 v = ((a[r + i] + float4(p0[r + i])) + float4(p1[r + i])) + res[r + i];\n"
+            "        x[r + i] = v;\n"
+            "        sumf += dot(v, v);\n"
+            "    }\n"
+            "    sumf = simd_sum(sumf);\n"
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    if (ti == 0) { shmem[sg] = sumf; }\n"
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    sumf = simd_sum(shmem[ti]);\n"
+            "    const float scale = 1.0f / sqrt(sumf / ne00 + eps);\n"
+            "    for (uint i = tp; i < n4; i += ntg) {\n"
+            "        y[r + i] = (x[r + i] * scale) * w[i];\n"
+            "    }\n"
+            "}\n"
+            "template <typename TP>\n"
+            "static inline void add_rms_mul_3_impl(device const float4 * a, device const TP * p0, device const TP * p1,\n"
+            "        device const TP * p2, device const float4 * res, device float4 * x, device const float4 * w, device float4 * y,\n"
+            "        uint n4, float eps, uint ne00, threadgroup float * shmem,\n"
+            "        uint row, ushort tp, ushort sg, ushort ti, ushort ntg) {\n"
+            "    if (sg == 0) { shmem[ti] = 0.0f; }\n"
+            "    const uint r = row * n4;\n"
+            "    float sumf = 0.0f;\n"
+            "    for (uint i = tp; i < n4; i += ntg) {\n"
+            "        const float4 v = (((a[r + i] + float4(p0[r + i])) + float4(p1[r + i])) + float4(p2[r + i])) + res[r + i];\n"
+            "        x[r + i] = v;\n"
+            "        sumf += dot(v, v);\n"
+            "    }\n"
+            "    sumf = simd_sum(sumf);\n"
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    if (ti == 0) { shmem[sg] = sumf; }\n"
+            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    sumf = simd_sum(shmem[ti]);\n"
+            "    const float scale = 1.0f / sqrt(sumf / ne00 + eps);\n"
+            "    for (uint i = tp; i < n4; i += ntg) {\n"
+            "        y[r + i] = (x[r + i] * scale) * w[i];\n"
+            "    }\n"
+            "}\n";
+        static const char * src1 =
+            "kernel void kernel_add3_rms_mul_p_f32_4(device const float4 * a [[buffer(0)]], device const float4 * p0 [[buffer(1)]],\n"
+            "        device const float4 * res [[buffer(2)]], device float4 * x [[buffer(3)]], device const float4 * w [[buffer(4)]],\n"
+            "        device float4 * y [[buffer(5)]], constant uint & n4 [[buffer(6)]], constant float & eps [[buffer(7)]],\n"
+            "        constant uint & ne00 [[buffer(8)]], threadgroup float * shmem [[threadgroup(0)]],\n"
+            "        uint row [[threadgroup_position_in_grid]], ushort tp [[thread_position_in_threadgroup]],\n"
+            "        ushort sg [[simdgroup_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]],\n"
+            "        ushort ntg [[threads_per_threadgroup]]) {\n"
+            "    add_rms_mul_1_impl<float4>(a, p0, res, x, w, y, n4, eps, ne00, shmem, row, tp, sg, ti, ntg);\n"
+            "}\n"
+            "kernel void kernel_add4_rms_mul_p_f32_4(device const float4 * a [[buffer(0)]], device const float4 * p0 [[buffer(1)]],\n"
+            "        device const float4 * p1 [[buffer(2)]], device const float4 * res [[buffer(3)]], device float4 * x [[buffer(4)]],\n"
+            "        device const float4 * w [[buffer(5)]], device float4 * y [[buffer(6)]], constant uint & n4 [[buffer(7)]],\n"
+            "        constant float & eps [[buffer(8)]], constant uint & ne00 [[buffer(9)]], threadgroup float * shmem [[threadgroup(0)]],\n"
+            "        uint row [[threadgroup_position_in_grid]], ushort tp [[thread_position_in_threadgroup]],\n"
+            "        ushort sg [[simdgroup_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]],\n"
+            "        ushort ntg [[threads_per_threadgroup]]) {\n"
+            "    add_rms_mul_2_impl<float4>(a, p0, p1, res, x, w, y, n4, eps, ne00, shmem, row, tp, sg, ti, ntg);\n"
+            "}\n"
+            "kernel void kernel_add5_rms_mul_p_f32_4(device const float4 * a [[buffer(0)]], device const float4 * p0 [[buffer(1)]],\n"
+            "        device const float4 * p1 [[buffer(2)]], device const float4 * p2 [[buffer(3)]], device const float4 * res [[buffer(4)]],\n"
+            "        device float4 * x [[buffer(5)]], device const float4 * w [[buffer(6)]], device float4 * y [[buffer(7)]],\n"
+            "        constant uint & n4 [[buffer(8)]], constant float & eps [[buffer(9)]], constant uint & ne00 [[buffer(10)]],\n"
+            "        threadgroup float * shmem [[threadgroup(0)]],\n"
+            "        uint row [[threadgroup_position_in_grid]], ushort tp [[thread_position_in_threadgroup]],\n"
+            "        ushort sg [[simdgroup_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]],\n"
+            "        ushort ntg [[threads_per_threadgroup]]) {\n"
+            "    add_rms_mul_3_impl<float4>(a, p0, p1, p2, res, x, w, y, n4, eps, ne00, shmem, row, tp, sg, ti, ntg);\n"
+            "}\n";
+        static const char * src2 =
+            "kernel void kernel_add3_rms_mul_p_f16_4(device const float4 * a [[buffer(0)]], device const half4 * p0 [[buffer(1)]],\n"
+            "        device const float4 * res [[buffer(2)]], device float4 * x [[buffer(3)]], device const float4 * w [[buffer(4)]],\n"
+            "        device float4 * y [[buffer(5)]], constant uint & n4 [[buffer(6)]], constant float & eps [[buffer(7)]],\n"
+            "        constant uint & ne00 [[buffer(8)]], threadgroup float * shmem [[threadgroup(0)]],\n"
+            "        uint row [[threadgroup_position_in_grid]], ushort tp [[thread_position_in_threadgroup]],\n"
+            "        ushort sg [[simdgroup_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]],\n"
+            "        ushort ntg [[threads_per_threadgroup]]) {\n"
+            "    add_rms_mul_1_impl<half4>(a, p0, res, x, w, y, n4, eps, ne00, shmem, row, tp, sg, ti, ntg);\n"
+            "}\n"
+            "kernel void kernel_add4_rms_mul_p_f16_4(device const float4 * a [[buffer(0)]], device const half4 * p0 [[buffer(1)]],\n"
+            "        device const half4 * p1 [[buffer(2)]], device const float4 * res [[buffer(3)]], device float4 * x [[buffer(4)]],\n"
+            "        device const float4 * w [[buffer(5)]], device float4 * y [[buffer(6)]], constant uint & n4 [[buffer(7)]],\n"
+            "        constant float & eps [[buffer(8)]], constant uint & ne00 [[buffer(9)]], threadgroup float * shmem [[threadgroup(0)]],\n"
+            "        uint row [[threadgroup_position_in_grid]], ushort tp [[thread_position_in_threadgroup]],\n"
+            "        ushort sg [[simdgroup_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]],\n"
+            "        ushort ntg [[threads_per_threadgroup]]) {\n"
+            "    add_rms_mul_2_impl<half4>(a, p0, p1, res, x, w, y, n4, eps, ne00, shmem, row, tp, sg, ti, ntg);\n"
+            "}\n"
+            "kernel void kernel_add5_rms_mul_p_f16_4(device const float4 * a [[buffer(0)]], device const half4 * p0 [[buffer(1)]],\n"
+            "        device const half4 * p1 [[buffer(2)]], device const half4 * p2 [[buffer(3)]], device const float4 * res [[buffer(4)]],\n"
+            "        device float4 * x [[buffer(5)]], device const float4 * w [[buffer(6)]], device float4 * y [[buffer(7)]],\n"
+            "        constant uint & n4 [[buffer(8)]], constant float & eps [[buffer(9)]], constant uint & ne00 [[buffer(10)]],\n"
+            "        threadgroup float * shmem [[threadgroup(0)]],\n"
+            "        uint row [[threadgroup_position_in_grid]], ushort tp [[thread_position_in_threadgroup]],\n"
+            "        ushort sg [[simdgroup_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]],\n"
+            "        ushort ntg [[threads_per_threadgroup]]) {\n"
+            "    add_rms_mul_3_impl<half4>(a, p0, p1, p2, res, x, w, y, n4, eps, ne00, shmem, row, tp, sg, ti, ntg);\n"
+            "}\n";
+        static NSString * names[2][3] = {
+            { @"kernel_add3_rms_mul_p_f32_4", @"kernel_add4_rms_mul_p_f32_4", @"kernel_add5_rms_mul_p_f32_4" },
+            { @"kernel_add3_rms_mul_p_f16_4", @"kernel_add4_rms_mul_p_f16_4", @"kernel_add5_rms_mul_p_f16_4" },
+        };
+        id<MTLDevice> mtl = (id<MTLDevice>) ggml_metal_device_get_obj(dev);
+        NSError * err = nil;
+        NSString * src = [NSString stringWithFormat:@"%s%s%s", src0, src1, src2];
+        id<MTLLibrary> lib = [mtl newLibraryWithSource:src options:nil error:&err];
+        for (int f = 0; f < 2; ++f) {
+            for (int k = 0; k < 3; ++k) {
+                id<MTLFunction> fn = [lib newFunctionWithName:names[f][k]];
+                pls[i][f][k].obj = fn != nil ? [mtl newComputePipelineStateWithFunction:fn error:&err] : nil;
+                [fn release];
+            }
+        }
+        [lib release];
+    });
+    struct ggml_metal_pipeline * pl = &pls[i][peer_f16 ? 1 : 0][n_peers - 1];
+    if (pl->obj != nil) {
+        res.pipeline = pl;
     }
     return res;
 }
@@ -4212,8 +4584,9 @@ bool ggml_metal_device_stage_set(ggml_metal_device_t dev, struct ggml_metal_buff
     id<MTLBuffer> stage = dev->stage_set_bufs[slot];
     if (stage == nil || stage.length < size) {
         [stage release];
-        static int wc_off = -1;
-        if (wc_off < 0) { wc_off = TOSH_ENV("TOSH_STAGE_WC_OFF") != NULL; }
+        static int wc_off = 0;
+        static dispatch_once_t wc_once;
+        dispatch_once(&wc_once, ^{ wc_off = TOSH_ENV("TOSH_STAGE_WC_OFF") != NULL; });
         stage = [dev->mtl_device newBufferWithLength:MAX(size, (size_t) 256*1024)
                                              options:wc_off ? MTLResourceStorageModeShared
                                                             : (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined)];
@@ -4287,8 +4660,12 @@ bool ggml_metal_device_stage_set_2d(ggml_metal_device_t dev, struct ggml_metal_b
         id<MTLBuffer> stage = dev->stage_set_bufs[slot];
         if (stage == nil || stage.length < need) {
             [stage release];
+            static int wc_off = 0;
+            static dispatch_once_t wc_once;
+            dispatch_once(&wc_once, ^{ wc_off = TOSH_ENV("TOSH_STAGE_WC_OFF") != NULL; });
             stage = [dev->mtl_device newBufferWithLength:MAX(need, (size_t) 256*1024)
-                                                 options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+                                                 options:wc_off ? MTLResourceStorageModeShared
+                                                                : (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined)];
             dev->stage_set_bufs[slot] = stage;
         }
         if (stage == nil) {
@@ -4296,8 +4673,12 @@ bool ggml_metal_device_stage_set_2d(ggml_metal_device_t dev, struct ggml_metal_b
             return false;
         }
 
-        for (size_t r = 0; r < k; r++) {
-            memcpy((char *) stage.contents + r*size, (const char *) data + (i + r)*stride_data, size);
+        if (stride_data == size) {
+            memcpy(stage.contents, (const char *) data + i*stride_data, need);
+        } else {
+            for (size_t r = 0; r < k; r++) {
+                memcpy((char *) stage.contents + r*size, (const char *) data + (i + r)*stride_data, size);
+            }
         }
 
         id<MTLCommandBuffer> cmd_buf = [dev->mtl_queue commandBuffer];
@@ -4305,12 +4686,20 @@ bool ggml_metal_device_stage_set_2d(ggml_metal_device_t dev, struct ggml_metal_b
         {
             id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
 
-            for (size_t r = 0; r < k; r++) {
+            if (stride_tensor == size) {
                 [encoder copyFromBuffer:stage
-                           sourceOffset:r*size
+                           sourceOffset:0
                                toBuffer:bid_dst.metal
-                      destinationOffset:bid_dst.offs + (i + r)*stride_tensor
-                                   size:size];
+                      destinationOffset:bid_dst.offs + i*stride_tensor
+                                   size:need];
+            } else {
+                for (size_t r = 0; r < k; r++) {
+                    [encoder copyFromBuffer:stage
+                               sourceOffset:r*size
+                                   toBuffer:bid_dst.metal
+                          destinationOffset:bid_dst.offs + (i + r)*stride_tensor
+                                       size:size];
+                }
             }
 
             [encoder endEncoding];
@@ -4538,8 +4927,9 @@ static void ggml_metal_buffer_set_tensor_impl(ggml_metal_buffer_t buf, struct gg
             // A large transfer wrapped whole registers the caller's pages with the device for the
             // whole blit; feeding it through the ring in slices keeps the copy pipelined instead.
             // Only measured with one device so far, so several cards keep the wrap until it is.
-            static int stage_load = -1;
-            if (stage_load < 0) {
+            static int stage_load = 0;
+            static dispatch_once_t stage_load_once;
+            dispatch_once(&stage_load_once, ^{
                 if (TOSH_ENV("TOSH_STAGE_LOAD_DISABLE") != NULL) {
                     stage_load = 0;
                 } else if (TOSH_ENV("TOSH_STAGE_LOAD") != NULL) {
@@ -4548,16 +4938,17 @@ static void ggml_metal_buffer_set_tensor_impl(ggml_metal_buffer_t buf, struct gg
                     const char * n = TOSH_ENV("GGML_METAL_DEVICES");
                     stage_load = (n == NULL || atoi(n) <= 1) && TOSH_ENV("GGML_METAL_DEVICE_LIST") == NULL;
                 }
-            }
+            });
             if (stage_load) {
+                static size_t slice = 0;
+                static dispatch_once_t slice_once;
+                dispatch_once(&slice_once, ^{
+                    const char * v = TOSH_ENV("TOSH_STAGE_SLICE_MB");
+                    slice = v ? MIN((size_t) atoi(v)*1024*1024, GGML_METAL_STAGE_BUF_MAX) : GGML_METAL_STAGE_BUF_MAX;
+                    if (slice == 0) { slice = GGML_METAL_STAGE_BUF_MAX; }
+                });
                 bool done_all = true;
                 for (size_t done = 0; done < size;) {
-                    static size_t slice = 0;
-                    if (slice == 0) {
-                        const char * v = TOSH_ENV("TOSH_STAGE_SLICE_MB");
-                        slice = v ? MIN((size_t) atoi(v)*1024*1024, GGML_METAL_STAGE_BUF_MAX) : GGML_METAL_STAGE_BUF_MAX;
-                        if (slice == 0) { slice = GGML_METAL_STAGE_BUF_MAX; }
-                    }
                     const size_t n = MIN(slice, size - done);
 
                     struct ggml_metal_buffer_id bid = bid_dst;
@@ -4582,8 +4973,9 @@ static void ggml_metal_buffer_set_tensor_impl(ggml_metal_buffer_t buf, struct gg
         void * data_ptr = (void *)(uintptr_t) data; // "const cast" the src data
         // wrapping the caller's pointer registers the whole tensor as a Metal resource for the
         // blit; TOSH_NO_HOST_WRAP skips it so the chunked staging path below is used instead
-        static int no_wrap = -1;
-        if (no_wrap < 0) { no_wrap = TOSH_ENV("TOSH_NO_HOST_WRAP") != NULL; }
+        static int no_wrap = 0;
+        static dispatch_once_t no_wrap_once;
+        dispatch_once(&no_wrap_once, ^{ no_wrap = TOSH_ENV("TOSH_NO_HOST_WRAP") != NULL; });
         id<MTLBuffer> buf_src = no_wrap ? nil : [buf->dev->mtl_device newBufferWithBytesNoCopy:data_ptr
                                                                length:size
                                                               options:MTLResourceStorageModeShared

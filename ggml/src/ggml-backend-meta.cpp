@@ -15,6 +15,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
@@ -497,6 +498,8 @@ struct ggml_backend_meta_buffer_context {
     std::map<std::pair<const ggml_tensor *, bool>, std::pair<ggml_backend_meta_split_state, char[nbtc]>> split_state_cache;
 
     int debug;
+    std::mutex set_pack_mtx;
+    std::vector<uint8_t> set_pack_buf;
 
     ggml_backend_meta_buffer_context(
             ggml_backend_meta_simple_tensor_container & stc_static,
@@ -1759,69 +1762,201 @@ static void ggml_backend_meta_buffer_memset_tensor(
     }
 }
 
+#ifdef __APPLE__
+static bool ggml_backend_meta_distinct_devs(const std::vector<ggml_tensor *> & st, const size_t * active) {
+    for (size_t i = 0; i < st.size(); i++) {
+        if (active && active[i] == 0) {
+            continue;
+        }
+        ggml_backend_dev_t di = (st[i] && st[i]->buffer) ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(st[i]->buffer)) : nullptr;
+        if (di == nullptr) {
+            return false;
+        }
+        for (size_t j = 0; j < i; j++) {
+            if (active && active[j] == 0) {
+                continue;
+            }
+            ggml_backend_dev_t dj = (st[j] && st[j]->buffer) ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(st[j]->buffer)) : nullptr;
+            if (di == dj) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+#endif
+
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+    ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
+    const size_t max_dev_chunk = std::min<size_t>(16*1024*1024, (32*1024*1024) / std::max<size_t>(n_bufs, (size_t) 1));
 
     if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
         GGML_ASSERT(split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS);
         GGML_ASSERT(split_state.nr[0] != 0);
         GGML_ASSERT(tensor->ne[3] == 1);
 
-        size_t offset_data = 0;
-        std::vector<size_t> simple_offsets(n_bufs, 0);
-        if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+        struct meta_copy_seg {
+            size_t src_off;
+            size_t dst_off;
+            size_t nbytes;
+            size_t dev;
+        };
+
+        const bool is_axis_0 = (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0);
+        if (is_axis_0) {
             GGML_ASSERT(tensor->ne[2] == 1);
-
-            const size_t row_stride = tensor->nb[1];
-            GGML_ASSERT(offset % row_stride == 0);
-            GGML_ASSERT(size   % row_stride == 0);
-            const int64_t row_start = offset / row_stride;
-            const int64_t row_count = size   / row_stride;
-            GGML_ASSERT(row_start + row_count <= tensor->ne[1]);
-
-            const int64_t blck_size = ggml_blck_size(tensor->type);
-            for (size_t s = 0; s < split_state.n_segments; s++) {
-                for (size_t r = 0; r < split_state.nr[s]; r++) {
-                    for (size_t j = 0; j < n_bufs; j++) {
-                        ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                        GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
-                        const size_t nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
-                        ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_data,
-                            simple_offsets[j] + row_start * simple_tensor->nb[1], nbytes,
-                            row_count, simple_tensor->nb[1], tensor->nb[1]);
-                        offset_data       += nbytes;
-                        simple_offsets[j] += nbytes;
-                    }
-                }
-            }
-            GGML_ASSERT(offset_data*row_count == size);
-            return;
+        } else {
+            GGML_ASSERT(split_state.axis == GGML_BACKEND_SPLIT_AXIS_1);
         }
-        GGML_ASSERT(split_state.axis == GGML_BACKEND_SPLIT_AXIS_1);
 
-        const size_t row_stride = tensor->nb[2];
+        const size_t row_stride = is_axis_0 ? tensor->nb[1] : tensor->nb[2];
         GGML_ASSERT(offset % row_stride == 0);
         GGML_ASSERT(size   % row_stride == 0);
         const int64_t row_start = offset / row_stride;
         const int64_t row_count = size   / row_stride;
-        GGML_ASSERT(row_start + row_count <= tensor->ne[2]);
+        GGML_ASSERT(row_start + row_count <= (is_axis_0 ? tensor->ne[1] : tensor->ne[2]));
 
+        std::vector<ggml_tensor *> simple_tensors(n_bufs);
+        std::vector<size_t> simple_row_stride(n_bufs);
+        std::vector<size_t> simple_offsets(n_bufs, 0);
+        for (size_t j = 0; j < n_bufs; j++) {
+            simple_tensors[j]    = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+            simple_row_stride[j] = is_axis_0 ? simple_tensors[j]->nb[1] : simple_tensors[j]->nb[2];
+        }
+
+        std::vector<meta_copy_seg> segs;
+        size_t offset_data = 0;
+        const int64_t blck_size = is_axis_0 ? ggml_blck_size(tensor->type) : 1;
         for (size_t s = 0; s < split_state.n_segments; s++) {
             for (size_t r = 0; r < split_state.nr[s]; r++) {
                 for (size_t j = 0; j < n_bufs; j++) {
-                    ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                    const size_t nbytes = split_state.ne[s*n_bufs + j] * tensor->nb[1];
-                    ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_data,
-                        simple_offsets[j] + row_start * simple_tensor->nb[2], nbytes,
-                        row_count, simple_tensor->nb[2], tensor->nb[2]);
+                    size_t nbytes = 0;
+                    if (is_axis_0) {
+                        GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
+                        nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
+                    } else {
+                        nbytes = split_state.ne[s*n_bufs + j] * tensor->nb[1];
+                    }
+                    if (nbytes > 0) {
+                        segs.push_back({offset_data, simple_offsets[j], nbytes, j});
+                    }
                     offset_data       += nbytes;
                     simple_offsets[j] += nbytes;
                 }
             }
         }
         GGML_ASSERT(offset_data*row_count == size);
+
+        if (row_count == 0) {
+            return;
+        }
+
+        bool can_pack = true;
+        size_t max_dev_row = 0;
+        for (size_t j = 0; j < n_bufs; j++) {
+            if (simple_offsets[j] == 0) {
+                continue;
+            }
+            if (simple_offsets[j] != simple_row_stride[j]) {
+                can_pack = false;
+                break;
+            }
+            max_dev_row = std::max(max_dev_row, simple_row_stride[j]);
+        }
+
+        if (can_pack && max_dev_row > 0 && max_dev_row <= max_dev_chunk) {
+            const int64_t batch_rows = std::max<int64_t>(1, std::min<int64_t>(row_count, (int64_t) (max_dev_chunk / max_dev_row)));
+            std::vector<size_t> dev_base(n_bufs, 0);
+            size_t total_pack = 0;
+            for (size_t j = 0; j < n_bufs; j++) {
+                dev_base[j] = total_pack;
+                if (simple_offsets[j] > 0) {
+                    total_pack += (size_t) batch_rows * simple_row_stride[j];
+                }
+            }
+
+            std::lock_guard<std::mutex> lock(buf_ctx->set_pack_mtx);
+            if (buf_ctx->set_pack_buf.size() < total_pack) {
+                buf_ctx->set_pack_buf.resize(total_pack);
+            }
+            uint8_t * pack = buf_ctx->set_pack_buf.data();
+
+            for (int64_t r0 = 0; r0 < row_count; r0 += batch_rows) {
+                const int64_t cnt = std::min<int64_t>(batch_rows, row_count - r0);
+                const char * src_base = (const char *) data + (size_t) r0 * row_stride;
+                const size_t n_thr = (cnt >= 4 && (size_t) cnt * row_stride >= 1024*1024)
+                    ? std::min<size_t>(8, (size_t) cnt) : 1;
+                if (n_thr > 1) {
+#ifdef __APPLE__
+                    const meta_copy_seg * segs_ptr = segs.data();
+                    const size_t n_segs = segs.size();
+                    const size_t * dev_base_ptr = dev_base.data();
+                    const size_t * simple_stride_ptr = simple_row_stride.data();
+                    dispatch_apply(n_thr, DISPATCH_APPLY_AUTO, ^(size_t t) {
+                        const int64_t r_beg = (int64_t) ((size_t) cnt * t / n_thr);
+                        const int64_t r_end = (int64_t) ((size_t) cnt * (t + 1) / n_thr);
+                        for (int64_t r = r_beg; r < r_end; r++) {
+                            const char * src_row = src_base + (size_t) r * row_stride;
+                            for (size_t si = 0; si < n_segs; si++) {
+                                const meta_copy_seg & seg = segs_ptr[si];
+                                memcpy(pack + dev_base_ptr[seg.dev] + (size_t) r * simple_stride_ptr[seg.dev] + seg.dst_off,
+                                       src_row + seg.src_off, seg.nbytes);
+                            }
+                        }
+                    });
+#else
+                    for (int64_t r = 0; r < cnt; r++) {
+                        const char * src_row = src_base + (size_t) r * row_stride;
+                        for (const meta_copy_seg & seg : segs) {
+                            memcpy(pack + dev_base[seg.dev] + (size_t) r * simple_row_stride[seg.dev] + seg.dst_off,
+                                   src_row + seg.src_off, seg.nbytes);
+                        }
+                    }
+#endif
+                } else {
+                    for (int64_t r = 0; r < cnt; r++) {
+                        const char * src_row = src_base + (size_t) r * row_stride;
+                        for (const meta_copy_seg & seg : segs) {
+                            memcpy(pack + dev_base[seg.dev] + (size_t) r * simple_row_stride[seg.dev] + seg.dst_off,
+                                   src_row + seg.src_off, seg.nbytes);
+                        }
+                    }
+                }
+#ifdef __APPLE__
+                if (n_bufs > 1 && (size_t) cnt * max_dev_row >= 256*1024 &&
+                    ggml_backend_meta_distinct_devs(simple_tensors, simple_offsets.data())) {
+                    ggml_tensor * const * st_ptr = simple_tensors.data();
+                    const size_t * dev_base_ptr = dev_base.data();
+                    const size_t * simple_stride_ptr = simple_row_stride.data();
+                    const size_t * simple_off_ptr = simple_offsets.data();
+                    dispatch_apply(n_bufs, DISPATCH_APPLY_AUTO, ^(size_t j) {
+                        if (simple_off_ptr[j] > 0) {
+                            ggml_backend_tensor_set(st_ptr[j], pack + dev_base_ptr[j],
+                                (size_t) (row_start + r0) * simple_stride_ptr[j], (size_t) cnt * simple_stride_ptr[j]);
+                        }
+                    });
+                } else
+#endif
+                {
+                    for (size_t j = 0; j < n_bufs; j++) {
+                        if (simple_offsets[j] > 0) {
+                            ggml_backend_tensor_set(simple_tensors[j], pack + dev_base[j],
+                                (size_t) (row_start + r0) * simple_row_stride[j], (size_t) cnt * simple_row_stride[j]);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        for (const meta_copy_seg & seg : segs) {
+            ggml_backend_tensor_set_2d(simple_tensors[seg.dev], (const char *) data + seg.src_off,
+                seg.dst_off + (size_t) row_start * simple_row_stride[seg.dev], seg.nbytes,
+                row_count, simple_row_stride[seg.dev], row_stride);
+        }
         return;
     }
 
@@ -1835,20 +1970,146 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             GGML_ASSERT(size   % chunk_size_full == 0);
             const int64_t i_start =  offset        /chunk_size_full;
             const int64_t i_stop  = (offset + size)/chunk_size_full;
+            const int64_t n_rows  = i_stop - i_start;
+
+            std::vector<ggml_tensor *> simple_tensors(n_bufs);
+            std::vector<size_t> chunk_size_j(n_bufs);
+            std::vector<size_t> src_off_j(n_bufs);
             size_t offset_j = 0;
+            size_t max_chunk_j = 0;
             for (size_t j = 0; j < n_bufs; j++) {
-                ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                const size_t chunk_size_j = simple_tensor->nb[split_state.axis + 1];
-                if (chunk_size_j == 0) {
-                    continue;
-                }
-                const size_t simple_offset = i_start * chunk_size_j;
-                ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_j, simple_offset, chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full);
-                offset_j += chunk_size_j;
+                simple_tensors[j] = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+                chunk_size_j[j]   = simple_tensors[j]->nb[split_state.axis + 1];
+                src_off_j[j]      = offset_j;
+                offset_j         += chunk_size_j[j];
+                max_chunk_j       = std::max(max_chunk_j, chunk_size_j[j]);
             }
             GGML_ASSERT(offset_j == chunk_size_full);
+
+            if (n_rows == 0) {
+                break;
+            }
+            if (n_rows == 1) {
+                for (size_t j = 0; j < n_bufs; j++) {
+                    if (chunk_size_j[j] == 0) {
+                        continue;
+                    }
+                    ggml_backend_tensor_set(simple_tensors[j], (const char *) data + src_off_j[j],
+                        (size_t) i_start * chunk_size_j[j], chunk_size_j[j]);
+                }
+                break;
+            }
+            if (max_chunk_j == chunk_size_full) {
+                for (size_t j = 0; j < n_bufs; j++) {
+                    if (chunk_size_j[j] > 0) {
+                        ggml_backend_tensor_set(simple_tensors[j], data, (size_t) i_start * chunk_size_j[j], size);
+                    }
+                }
+                break;
+            }
+
+            if (max_chunk_j > 0 && max_chunk_j <= max_dev_chunk) {
+                const int64_t batch_rows = std::max<int64_t>(1, std::min<int64_t>(n_rows, (int64_t) (max_dev_chunk / max_chunk_j)));
+                std::vector<size_t> dev_base(n_bufs, 0);
+                size_t total_pack = 0;
+                for (size_t j = 0; j < n_bufs; j++) {
+                    dev_base[j] = total_pack;
+                    if (chunk_size_j[j] > 0) {
+                        total_pack += (size_t) batch_rows * chunk_size_j[j];
+                    }
+                }
+
+                std::lock_guard<std::mutex> lock(buf_ctx->set_pack_mtx);
+                if (buf_ctx->set_pack_buf.size() < total_pack) {
+                    buf_ctx->set_pack_buf.resize(total_pack);
+                }
+                uint8_t * pack = buf_ctx->set_pack_buf.data();
+
+                for (int64_t r0 = 0; r0 < n_rows; r0 += batch_rows) {
+                    const int64_t cnt = std::min<int64_t>(batch_rows, n_rows - r0);
+                    const char * src_base = (const char *) data + (size_t) r0 * chunk_size_full;
+                    const size_t n_thr = (cnt >= 4 && (size_t) cnt * chunk_size_full >= 1024*1024)
+                        ? std::min<size_t>(8, (size_t) cnt) : 1;
+#ifdef __APPLE__
+                    if (n_thr > 1) {
+                        const size_t * dev_base_ptr = dev_base.data();
+                        const size_t * chunk_sz_ptr = chunk_size_j.data();
+                        const size_t * src_off_ptr  = src_off_j.data();
+                        dispatch_apply(n_thr, DISPATCH_APPLY_AUTO, ^(size_t t) {
+                            const int64_t r_beg = (int64_t) ((size_t) cnt * t / n_thr);
+                            const int64_t r_end = (int64_t) ((size_t) cnt * (t + 1) / n_thr);
+                            for (int64_t r = r_beg; r < r_end; r++) {
+                                const char * src_row = src_base + (size_t) r * chunk_size_full;
+                                for (size_t j = 0; j < n_bufs; j++) {
+                                    if (chunk_sz_ptr[j] > 0) {
+                                        memcpy(pack + dev_base_ptr[j] + (size_t) r * chunk_sz_ptr[j], src_row + src_off_ptr[j], chunk_sz_ptr[j]);
+                                    }
+                                }
+                            }
+                        });
+                    } else
+#endif
+                    {
+                        for (int64_t r = 0; r < cnt; r++) {
+                            const char * src_row = src_base + (size_t) r * chunk_size_full;
+                            for (size_t j = 0; j < n_bufs; j++) {
+                                if (chunk_size_j[j] > 0) {
+                                    memcpy(pack + dev_base[j] + (size_t) r * chunk_size_j[j], src_row + src_off_j[j], chunk_size_j[j]);
+                                }
+                            }
+                        }
+                    }
+#ifdef __APPLE__
+                    if (n_bufs > 1 && (size_t) cnt * max_chunk_j >= 256*1024 &&
+                        ggml_backend_meta_distinct_devs(simple_tensors, chunk_size_j.data())) {
+                        ggml_tensor * const * st_ptr = simple_tensors.data();
+                        const size_t * dev_base_ptr = dev_base.data();
+                        const size_t * chunk_sz_ptr = chunk_size_j.data();
+                        dispatch_apply(n_bufs, DISPATCH_APPLY_AUTO, ^(size_t j) {
+                            if (chunk_sz_ptr[j] > 0) {
+                                ggml_backend_tensor_set(st_ptr[j], pack + dev_base_ptr[j],
+                                    (size_t) (i_start + r0) * chunk_sz_ptr[j], (size_t) cnt * chunk_sz_ptr[j]);
+                            }
+                        });
+                    } else
+#endif
+                    {
+                        for (size_t j = 0; j < n_bufs; j++) {
+                            if (chunk_size_j[j] > 0) {
+                                ggml_backend_tensor_set(simple_tensors[j], pack + dev_base[j],
+                                    (size_t) (i_start + r0) * chunk_size_j[j], (size_t) cnt * chunk_size_j[j]);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+
+            for (size_t j = 0; j < n_bufs; j++) {
+                if (chunk_size_j[j] == 0) {
+                    continue;
+                }
+                const size_t simple_offset = (size_t) i_start * chunk_size_j[j];
+                ggml_backend_tensor_set_2d(simple_tensors[j], (const char *) data + src_off_j[j],
+                    simple_offset, chunk_size_j[j], n_rows, chunk_size_j[j], chunk_size_full);
+            }
         } break;
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
+#ifdef __APPLE__
+            if (n_bufs > 1 && size >= 1024*1024) {
+                std::vector<ggml_tensor *> st(n_bufs);
+                for (size_t j = 0; j < n_bufs; j++) {
+                    st[j] = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+                }
+                if (ggml_backend_meta_distinct_devs(st, nullptr)) {
+                    ggml_tensor * const * st_ptr = st.data();
+                    dispatch_apply(n_bufs, DISPATCH_APPLY_AUTO, ^(size_t j) {
+                        ggml_backend_tensor_set(st_ptr[j], data, offset, size);
+                    });
+                    break;
+                }
+            }
+#endif
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                 ggml_backend_tensor_set(simple_tensor, data, offset, size);

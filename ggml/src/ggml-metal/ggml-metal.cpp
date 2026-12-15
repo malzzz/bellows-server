@@ -1142,6 +1142,7 @@ struct ggml_backend_metal_comm_context {
     uint64_t                            seq_round = 0;
     size_t                              leaders[2] = {};
     size_t                              followers[2] = {};
+    struct ggml_metal_os_ring *         os_ring = nullptr;
 };
 
 // A four-device machine can expose two peer groups of two devices. A flat butterfly starts
@@ -1265,6 +1266,13 @@ static void * ggml_backend_metal_comm_init(ggml_backend_t * backends, size_t n_b
 
 static void ggml_backend_metal_comm_free(void * comm_ctx_v) {
     auto * comm_ctx = (ggml_backend_metal_comm_context *) comm_ctx_v;
+    if (comm_ctx->os_ring != nullptr) {
+        for (auto * b : comm_ctx->backends) {
+            ggml_metal_synchronize((ggml_metal_t) b->context);
+        }
+        ggml_metal_os_ring_free(comm_ctx->os_ring);
+        comm_ctx->os_ring = nullptr;
+    }
     for (auto & buf : comm_ctx->tmp) {
         if (buf != nullptr) {
             ggml_backend_buffer_free(buf);
@@ -1477,7 +1485,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
         for (size_t i = 0; i < n_backends; i++) {
             ctxs[i] = (ggml_metal_t) comm_ctx->backends[i]->context;
         }
-        if (ggml_metal_allreduce_oneshot(ctxs, tensors, n_backends, comm_ctx->seq_round + 1, (uint32_t) zero_mask)) {
+        if (ggml_metal_allreduce_oneshot(&comm_ctx->os_ring, ctxs, tensors, n_backends, comm_ctx->seq_round + 1, (uint32_t) zero_mask)) {
             comm_ctx->seq_round++;
             return true;
         }

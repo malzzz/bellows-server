@@ -59,12 +59,15 @@ bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
 // a partner is encoding against it. Must run serially before a parallel encode round.
 bool ggml_metal_xdev_prepare(ggml_metal_t ctx_self, ggml_metal_t ctx_peer, size_t size);
 
-// One-shot all-reduce for decode batches: every card pushes its partial into every partner's
-// inbox in a single round and reduces from local VRAM, replacing the staged butterfly. The
-// seq must come from the same counter the exchanges use: links may skip values but never go
-// backwards. Returns false, having encoded nothing, when the group cannot run it.
-bool ggml_metal_allreduce_oneshot(ggml_metal_t * ctxs, struct ggml_tensor ** tensors,
-                                  size_t n, uint64_t seq, uint32_t zero_mask);
+// Dedicated per-group 2-slot shared-host publish ring for one-shot decode collectives.
+struct ggml_metal_os_ring;
+void ggml_metal_os_ring_free(struct ggml_metal_os_ring * ring);
+
+// One-shot all-reduce for decode batches: every card publishes once into its dedicated
+// 2-slot shared-host ring and all partners read from it without ev_x_done round-trips.
+// Returns false, having encoded nothing, when the group cannot run it.
+bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_metal_t * ctxs,
+                                  struct ggml_tensor ** tensors, size_t n, uint64_t seq, uint32_t zero_mask);
 
 // Zero a tensor with a blit fill on its own device. The allreduce uses it for the slices no
 // device computed, so the metal path can contribute zeros instead of falling back to the

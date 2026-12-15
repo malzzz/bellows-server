@@ -49,12 +49,14 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_ATTN_RES_MIX,      // [RMS_NORM +] CONCAT + [REPEAT +] MUL_MAT + SOFT_MAX + CONT + MUL_MAT
     GGML_METAL_FUSION_SITU,              // beta*tanh(g/beta)*sigmoid(g) * [lb*tanh(u/lb) | u]
     GGML_METAL_FUSION_UNARY_MUL,         // [CONT +] UNARY(sigmoid/silu) + MUL
-    GGML_METAL_FUSION_SIG_SCALE_HC_POST, // UNARY(sigmoid) + SCALE + DSV4_HC_POST(nocomb)
+    GGML_METAL_FUSION_SIG_SCALE_HC_POST, // [SCALE +] UNARY(sigmoid) + SCALE + DSV4_HC_POST(nocomb)
     GGML_METAL_FUSION_NORM_MUL_GATED,    // RMS_NORM + MUL(w) + UNARY(sigmoid/silu)(z) + MUL
     GGML_METAL_FUSION_L2_NORM_SCALE, // [MUL +] L2_NORM + SCALE
     GGML_METAL_FUSION_CONTROL,       // gated mix: (1 - tanh(w_f*g))*cur + tanh(w_g*g)*msg
     GGML_METAL_FUSION_CONT_MM_SHORT, // CONT(TRANSPOSE(s)) + MUL_MAT(cont, y) for short K
+    GGML_METAL_FUSION_REL_POS_MASK,  // CONT(PERMUTE(bias)) + GET_ROWS(idxs) + CPY(F16) + ADD(mask)
     GGML_METAL_FUSION_PAD_MM_SUB,    // PAD(0,1) + MUL_MAT(short) + SUB(sinks)
+    GGML_METAL_FUSION_CONCAT_RMS_MM, // CONCAT(dim=1) + RMS_NORM + [RESHAPE] + MUL_MAT
     GGML_METAL_FUSION_CONCAT_RMS,    // CONCAT(dim=1) + RMS_NORM
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
     GGML_METAL_FUSION_MUL_MAT_MULTI,// 2..4 adjacent decode MUL_MAT sharing src1

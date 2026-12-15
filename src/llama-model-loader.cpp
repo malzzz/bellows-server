@@ -1965,6 +1965,7 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
+    std::vector<uint8_t> fused_buf;
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -1984,21 +1985,35 @@ bool llama_model_loader::load_all_data(
                 }
 #endif
 
-                std::vector<uint8_t> buf(dst_stride);
+                constexpr size_t fused_batch_max = 32*1024*1024;
+                const int64_t batch_e = std::max<int64_t>(1, std::min<int64_t>(
+                        fu.n_expert, (int64_t) (fused_batch_max / std::max<size_t>(dst_stride, 1))));
+                const size_t need_bytes = (size_t) batch_e * dst_stride;
+                if (fused_buf.size() < need_bytes) {
+                    fused_buf.resize(need_bytes);
+                }
+
                 const auto & file = files.at(fu.idx);
                 const uint8_t * map_addr = mappings.empty() ? nullptr : (const uint8_t *) mappings.at(fu.idx)->addr();
 
-                for (int64_t e = 0; e < fu.n_expert; ++e) {
+                for (int64_t e0 = 0; e0 < fu.n_expert; e0 += batch_e) {
+                    const int64_t cnt = std::min<int64_t>(batch_e, fu.n_expert - e0);
                     if (map_addr) {
-                        memcpy(buf.data(),             map_addr + fu.offs_a + e*fu.stride, fu.stride);
-                        memcpy(buf.data() + fu.stride, map_addr + fu.offs_b + e*fu.stride, fu.stride);
+                        for (int64_t k = 0; k < cnt; ++k) {
+                            memcpy(fused_buf.data() + k*dst_stride,             map_addr + fu.offs_a + (e0 + k)*fu.stride, fu.stride);
+                            memcpy(fused_buf.data() + k*dst_stride + fu.stride, map_addr + fu.offs_b + (e0 + k)*fu.stride, fu.stride);
+                        }
                     } else {
-                        file->seek(fu.offs_a + e*fu.stride, SEEK_SET);
-                        file->read_raw(buf.data(), fu.stride);
-                        file->seek(fu.offs_b + e*fu.stride, SEEK_SET);
-                        file->read_raw(buf.data() + fu.stride, fu.stride);
+                        file->seek(fu.offs_a + e0*fu.stride, SEEK_SET);
+                        for (int64_t k = 0; k < cnt; ++k) {
+                            file->read_raw(fused_buf.data() + k*dst_stride, fu.stride);
+                        }
+                        file->seek(fu.offs_b + e0*fu.stride, SEEK_SET);
+                        for (int64_t k = 0; k < cnt; ++k) {
+                            file->read_raw(fused_buf.data() + k*dst_stride + fu.stride, fu.stride);
+                        }
                     }
-                    ggml_backend_tensor_set(cur, buf.data(), e*dst_stride, dst_stride);
+                    ggml_backend_tensor_set(cur, fused_buf.data(), (size_t) e0*dst_stride, (size_t) cnt*dst_stride);
                 }
 
                 size_done += ggml_nbytes(cur);

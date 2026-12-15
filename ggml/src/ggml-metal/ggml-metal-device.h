@@ -96,10 +96,18 @@ struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add4_dst(ggml_
 struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add5_dst(ggml_metal_device_t dev);
 // fan-out copy of one float4 tensor into 1, 2, or 3 peer staging buffers; collective publish
 struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_cpy_fanout(ggml_metal_device_t dev, int n_dst);
-// the same sum followed by an RMS norm and its weight, one threadgroup per row
+// single-destination float4 -> half4 publish for f16 one-shot transport
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_cpy_fanout_f16(ggml_metal_device_t dev);
+// in-place reduction of 1..3 peer partials (f32 or f16) into a float4 accumulator
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add_inplace(ggml_metal_device_t dev, int n_peers, bool peer_f16);
+// folded residual add of self + 1..3 peer partials (f32 or f16) + residual -> dst
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add_dst(ggml_metal_device_t dev, int n_peers, bool peer_f16);
+// the same sum followed by an RMS norm and its weight, one threadgroup per row (1..3 peers, f32 or f16)
 struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add3_rms_mul(ggml_metal_device_t dev);
+struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add_rms_mul(ggml_metal_device_t dev, int n_peers, bool peer_f16);
 // returns 1..3 peer buffers when t still lacks peer partials and the caller is its armed consumer
 int  ggml_metal_fb_residual_take_n(ggml_metal_device_t dev, const struct ggml_tensor * t, struct ggml_metal_buffer_id * peers, int max_peers);
+int  ggml_metal_fb_residual_take_n_ex(ggml_metal_device_t dev, const struct ggml_tensor * t, struct ggml_metal_buffer_id * peers, int max_peers, bool * out_peer_f16);
 // the consumer whose first source is t folds deferred peer partials, so no unsupported fusion may take it in
 bool ggml_metal_fb_residual_armed(ggml_metal_device_t dev, const struct ggml_tensor * t);
 

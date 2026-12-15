@@ -1875,6 +1875,7 @@ typedef struct {
     uint64_t nb_d0;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    float    pre_scale;
     float    post_scale;
     int32_t  has_peer;
 } ggml_metal_kargs_dsv4_hc_post_sig;
@@ -1900,6 +1901,37 @@ typedef struct {
     uint64_t nb_d3;
     float    eps;
 } ggml_metal_kargs_norm_mul_gated;
+
+typedef struct {
+    int32_t  d;
+    int32_t  n_rows;
+    int32_t  n_tok;
+    float    eps;
+    uint64_t nb_a2;
+    uint64_t nb_b2;
+    uint64_t nb_w1;
+    uint64_t nb_d1;
+} ggml_metal_kargs_concat_rms_mm;
+
+typedef struct {
+    int32_t  n_kv;
+    int32_t  n_tq;
+    int32_t  n_head;
+    int32_t  n_stream;
+    int32_t  m_ne0;
+    int32_t  m_ne1;
+    int32_t  m_ne2;
+    int32_t  m_ne3;
+    uint64_t nb_b1;
+    uint64_t nb_b2;
+    uint64_t nb_i1;
+    uint64_t nb_m1;
+    uint64_t nb_m2;
+    uint64_t nb_m3;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    uint64_t nb_d3;
+} ggml_metal_kargs_rel_pos_mask;
 
 #if !defined(__METAL_VERSION__)
 #include <stdlib.h>

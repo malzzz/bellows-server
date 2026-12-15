@@ -1067,14 +1067,17 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     }
 
     float xv = *(device const float *) (x + i0*args.nb_x0 + it*args.nb_x1);
-    if (args.has_peer > 0) {
+    const int n_peers = args.has_peer & 3;
+    if (n_peers > 0) {
         const uint64_t po = (uint64_t) it * (uint64_t) args.n_embd + (uint64_t) i0;
-        xv += ((device const float *) peer0)[po];
-        if (args.has_peer > 1) {
-            xv += ((device const float *) peer1)[po];
-        }
-        if (args.has_peer > 2) {
-            xv += ((device const float *) peer2)[po];
+        if (args.has_peer & 4) {
+            xv += float(((device const half *) peer0)[po]);
+            if (n_peers > 1) { xv += float(((device const half *) peer1)[po]); }
+            if (n_peers > 2) { xv += float(((device const half *) peer2)[po]); }
+        } else {
+            xv += ((device const float *) peer0)[po];
+            if (n_peers > 1) { xv += ((device const float *) peer1)[po]; }
+            if (n_peers > 2) { xv += ((device const float *) peer2)[po]; }
         }
     }
     device const char * rb = residual + i0*args.nb_r0 + it*args.nb_r2;
@@ -1160,14 +1163,17 @@ kernel void kernel_dsv4_hc_post_nocomb_f32_w64(
     }
 
     float xv = *(device const float *) (x + i0*args.nb_x0 + it*args.nb_x1);
-    if (args.has_peer > 0) {
+    const int n_peers = args.has_peer & 3;
+    if (n_peers > 0) {
         const uint64_t po = (uint64_t) it * (uint64_t) args.n_embd + (uint64_t) i0;
-        xv += ((device const float *) peer0)[po];
-        if (args.has_peer > 1) {
-            xv += ((device const float *) peer1)[po];
-        }
-        if (args.has_peer > 2) {
-            xv += ((device const float *) peer2)[po];
+        if (args.has_peer & 4) {
+            xv += float(((device const half *) peer0)[po]);
+            if (n_peers > 1) { xv += float(((device const half *) peer1)[po]); }
+            if (n_peers > 2) { xv += float(((device const half *) peer2)[po]); }
+        } else {
+            xv += ((device const float *) peer0)[po];
+            if (n_peers > 1) { xv += ((device const float *) peer1)[po]; }
+            if (n_peers > 2) { xv += ((device const float *) peer2)[po]; }
         }
     }
     device const char * rb = residual + i0*args.nb_r0 + it*args.nb_r2;
@@ -1199,19 +1205,22 @@ kernel void kernel_dsv4_hc_post_nocomb_sig_f32(
     }
 
     float xv = *(device const float *) (x + (uint64_t) i0 * args.nb_x0 + (uint64_t) it * args.nb_x1);
-    if (args.has_peer > 0) {
+    const int n_peers = args.has_peer & 3;
+    if (n_peers > 0) {
         const uint64_t po = (uint64_t) it * (uint64_t) args.n_embd + (uint64_t) i0;
-        xv += ((device const float *) peer0)[po];
-        if (args.has_peer > 1) {
-            xv += ((device const float *) peer1)[po];
-        }
-        if (args.has_peer > 2) {
-            xv += ((device const float *) peer2)[po];
+        if (args.has_peer & 4) {
+            xv += float(((device const half *) peer0)[po]);
+            if (n_peers > 1) { xv += float(((device const half *) peer1)[po]); }
+            if (n_peers > 2) { xv += float(((device const half *) peer2)[po]); }
+        } else {
+            xv += ((device const float *) peer0)[po];
+            if (n_peers > 1) { xv += ((device const float *) peer1)[po]; }
+            if (n_peers > 2) { xv += ((device const float *) peer2)[po]; }
         }
     }
     device const char * rb = residual + (uint64_t) i0 * args.nb_r0 + (uint64_t) it * args.nb_r2;
     FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
-        const float raw = *(device const float *) (post + (uint64_t) idst * args.nb_p0 + (uint64_t) it * args.nb_p1);
+        const float raw = (*(device const float *) (post + (uint64_t) idst * args.nb_p0 + (uint64_t) it * args.nb_p1)) * args.pre_scale;
         const float pv  = args.post_scale / (1.0f + exp(-raw));
         const float rv  = *(device const float *) (rb + (uint64_t) idst * args.nb_r1);
         *(device float *) (dst + (uint64_t) i0 * args.nb_d0 + (uint64_t) idst * args.nb_d1 + (uint64_t) it * args.nb_d2) = xv * pv + rv;
@@ -1462,3 +1471,36 @@ template [[host_name("kernel_control_gated_bf16")]] kernel kernel_control_gated_
 #endif
 typedef decltype(kernel_control_gated<bf16e>) kernel_control_gated_bf16e_t;
 template [[host_name("kernel_control_gated_bf16e")]] kernel kernel_control_gated_bf16e_t kernel_control_gated<bf16e>;
+
+// fused dense relative position bias mask: cont(permute(bias)) + get_rows(idxs) + cast(f16) + add(mask)
+kernel void kernel_rel_pos_mask_f32_f16(
+        constant ggml_metal_kargs_rel_pos_mask & args,
+        device const char * bias,
+        device const char * idxs,
+        device const char * mask,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int k = (int) tgpig.x * (int) ntg.x + (int) tpitg.x;
+    if (k >= args.n_kv) {
+        return;
+    }
+
+    const int h     = (int) tgpig.y;
+    const int t_tot = (int) tgpig.z;
+    const int s     = t_tot / args.n_tq;
+    const int t     = t_tot - s * args.n_tq;
+
+    const int32_t idx = ((device const int32_t *) (idxs + (uint64_t) t_tot * args.nb_i1))[k];
+    const float   bv  = ((device const float   *) (bias + (uint64_t) t_tot * args.nb_b2 + (uint64_t) h * args.nb_b1))[idx];
+
+    const int mk = args.m_ne0 == args.n_kv ? k : (k % args.m_ne0);
+    const int mt = args.m_ne1 == 1 ? 0 : (t % args.m_ne1);
+    const int mh = args.m_ne2 == 1 ? 0 : (h % args.m_ne2);
+    const int ms = args.m_ne3 == 1 ? 0 : (s % args.m_ne3);
+    const half mv = ((device const half *) (mask + (uint64_t) ms * args.nb_m3 + (uint64_t) mh * args.nb_m2 + (uint64_t) mt * args.nb_m1))[mk];
+
+    device half * out = (device half *) (dst + (uint64_t) s * args.nb_d3 + (uint64_t) h * args.nb_d2 + (uint64_t) t * args.nb_d1);
+    out[k] = half(bv) + mv;
+}
