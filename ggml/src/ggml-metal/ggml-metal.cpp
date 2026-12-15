@@ -825,6 +825,14 @@ static bool ggml_backend_metal_device_is_discrete(ggml_backend_dev_t dev) {
     return !props_dev->has_unified_memory;
 }
 
+static bool ggml_backend_metal_device_use_fa_amd(ggml_backend_dev_t dev) {
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return false;
+    }
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props((ggml_metal_device_t) dev->context);
+    return props_dev->use_fa_amd;
+}
+
 static const char * ggml_backend_metal_device_get_name(ggml_backend_dev_t dev) {
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
@@ -1130,6 +1138,7 @@ struct ggml_backend_metal_comm_context {
     std::vector<size_t>                 tmp_f16_size;
     size_t                              n_steps = 0;
     bool                                hierarchical = false;
+    bool                                bridged_group = false;
     uint64_t                            seq_round = 0;
     size_t                              leaders[2] = {};
     size_t                              followers[2] = {};
@@ -1221,9 +1230,18 @@ static void * ggml_backend_metal_comm_init(ggml_backend_t * backends, size_t n_b
     comm_ctx->tmp.assign(n_backends*comm_ctx->n_steps, nullptr);
     comm_ctx->tmp_size.assign(n_backends*comm_ctx->n_steps, 0);
 
+    const uint64_t pg0 = ggml_metal_peer_group_id((ggml_metal_t) backends[0]->context);
+    bool bridged = pg0 != 0;
+    for (size_t i = 1; i < n_backends && bridged; i++) {
+        if (ggml_metal_peer_group_id((ggml_metal_t) backends[i]->context) != pg0) {
+            bridged = false;
+        }
+    }
+    comm_ctx->bridged_group = bridged;
+
     const char * hierarchical = getenv("TOSH_MGPU_HIERARCHICAL");
     const char * peer = getenv("TOSH_MGPU_PEER");
-    const bool peer_enabled = peer != nullptr && peer[0] == '1';
+    const bool peer_enabled = peer == nullptr || peer[0] != '0';
     if (peer_enabled && (hierarchical == nullptr || hierarchical[0] != '0')) {
         comm_ctx->hierarchical = ggml_backend_metal_comm_hierarchical_init(comm_ctx);
         if (comm_ctx->hierarchical) {
@@ -1370,10 +1388,15 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
     // collective: every device must support both kernels or today's path runs unchanged.
     // bf16 was the first attempt: the scalar bf16e kernels (these cards have no bfloat type)
     // faulted the AMD driver within minutes - see .bench/bf16-stage/fault-hunt.md.
-    static int stage = -1;
-    if (stage < 0) {
+    static int stage = -2;
+    if (stage == -2) {
         const char * v = getenv("TOSH_MGPU_STAGE_F16");
-        stage = (v && v[0] == '1') ? 1 : 0;
+        stage = v ? (v[0] == '1' ? 1 : 0) : -1;
+    }
+    static int peer_on = -1;
+    if (peer_on < 0) {
+        const char * v = getenv("TOSH_MGPU_PEER");
+        peer_on = (v && v[0] == '0') ? 0 : 1;
     }
 
     // v < n_backends: inbox view, v >= n_backends: outbox view (see the registry below)
@@ -1382,7 +1405,8 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
     // extra kernel dispatches per push would cost more there than the bytes they save
     // Keep the topology-aware path in f32: its directed schedule already halves the slow-link
     // traffic, and combining two numerical/transport changes needs its own validation.
-    bool stage_f16 = stage == 1 && !prefer_events && !comm_ctx->hierarchical;
+    const bool stage_want = stage == 1 || (stage < 0 && peer_on == 1 && comm_ctx->bridged_group);
+    bool stage_f16 = stage_want && !prefer_events && !comm_ctx->hierarchical;
     if (stage_f16) {
         for (size_t i = 0; i < n_backends; i++) {
             ggml_metal_t ctx = (ggml_metal_t) comm_ctx->backends[i]->context;
@@ -1690,6 +1714,9 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_metal_device_is_discrete") == 0) {
         return (void *)ggml_backend_metal_device_is_discrete;
+    }
+    if (strcmp(name, "ggml_backend_metal_device_use_fa_amd") == 0) {
+        return (void *)ggml_backend_metal_device_use_fa_amd;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_metal_comm_init;

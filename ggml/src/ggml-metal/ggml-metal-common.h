@@ -55,14 +55,29 @@ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_t
 
 // inline: these run once per matmul node during encode, and a cross-TU call there is not free
 static inline bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
-    static const int ne11_mm_min = 8;
+    const int ne11_mm_min = op->src[0]->ne[1] >= 32768 ? 6 : 8;
     return !ggml_is_transposed(op->src[0]) &&
            !ggml_is_transposed(op->src[1]) &&
            has_simdgroup_mm && op->src[0]->ne[0] >= 64 && op->src[1]->ne[1] > ne11_mm_min;
 }
 
 static inline bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
-    return has_simdgroup_mm && op->src[0]->ne[0] >= 64 && op->src[2]->ne[1] >= 32;
+    if (!has_simdgroup_mm || op->src[0]->ne[0] < 64) {
+        return false;
+    }
+    // narrow DMoE publish uses -1 skips that map0 does not filter
+    if (op->src[2]->op == GGML_OP_TOSH_DMOE_PUBLISH && op->src[2]->op_params[1] == 0) {
+        return false;
+    }
+    const int64_t ne20 = op->src[2]->ne[0];
+    if (ne20 != 1 && ne20 != 2 && ne20 != 4 && ne20 != 5 && ne20 != 6 &&
+        ne20 != 8 && ne20 != 10 && ne20 != 16 && ne20 != 22) {
+        return false;
+    }
+    // on real MoE routing (30-120 distinct active experts), mul_mv_id beats mul_mm_id up to ne21 < 32
+    // for all quantized types; bf16 has no w64 mul_mv_id twin so mul_mm_id (af=0) wins from ne21 >= 8.
+    const int64_t min_tokens = op->src[0]->type == GGML_TYPE_BF16 ? 8 : 32;
+    return op->src[2]->ne[1] >= min_tokens;
 }
 
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);

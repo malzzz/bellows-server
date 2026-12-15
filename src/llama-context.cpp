@@ -381,6 +381,7 @@ llama_context::llama_context(
     }
 
     cparams.amd_prefill_decomposed = -1;
+    cparams.amd_fa                 = false;
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -569,6 +570,32 @@ llama_context::llama_context(
         }
 
         LLAMA_LOG_DEBUG("%s: backend_ptrs.size() = %zu\n", __func__, backend_ptrs.size());
+
+        auto dev_use_fa_amd = [](ggml_backend_dev_t dev) -> bool {
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            auto fn = reg ? (bool (*)(ggml_backend_dev_t))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_device_use_fa_amd") : nullptr;
+            return fn != nullptr && fn(dev);
+        };
+        bool amd_fa = false;
+        bool has_meta = false;
+        for (const auto & d : model.devices) {
+            if (d.is_meta) {
+                has_meta = true;
+            } else if (dev_use_fa_amd(d.dev)) {
+                amd_fa = true;
+                break;
+            }
+        }
+        if (!amd_fa && has_meta) {
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                if (dev_use_fa_amd(ggml_backend_dev_get(i))) {
+                    amd_fa = true;
+                    break;
+                }
+            }
+        }
+        cparams.amd_fa = amd_fa;
 
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
@@ -869,7 +896,7 @@ void llama_context::sched_reserve() {
     // them, flash attention runs the same prefill in far less memory. Decided on the first real load.
     if (cparams.amd_prefill_decomposed < 0 && !model.no_alloc()) {
         cparams.amd_prefill_decomposed = 1;
-        if (cparams.flash_attn && getenv("TOSH_FA_AMD") != nullptr) {
+        if (cparams.flash_attn && cparams.amd_fa) {
             std::vector<size_t> sizes(backend_ptrs.size(), 0);
             graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), true, sizes.data());
             for (size_t i = 0; i < backend_ptrs.size(); ++i) {

@@ -2163,6 +2163,15 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     dev->props.use_mm_manual = false;
                 }
 
+                const char * raw_name = dev->mtl_device.name.UTF8String;
+                const char * dev_name = raw_name != NULL ? raw_name : "";
+                const bool is_amd = strstr(dev_name, "AMD") != NULL || strstr(dev_name, "Radeon") != NULL;
+                const char * fa_amd_env = TOSH_ENV("TOSH_FA_AMD");
+                const bool fa_amd_hw_ok = !dev->props.has_simdgroup_mm &&
+                    (dev->props.simd_width == 32 ? dev->props.has_simdgroup_reduction : dev->props.wave64_decode);
+                dev->props.use_fa_amd = fa_amd_hw_ok &&
+                    ((fa_amd_env != NULL && fa_amd_env[0] != '\0') ? (fa_amd_env[0] != '0') : is_amd);
+
                 dev->props.has_unified_memory = dev->mtl_device.hasUnifiedMemory;
 
                 dev->props.has_bfloat  = [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
@@ -3310,7 +3319,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             const bool fa_amd_width_ok = dev->props.simd_width == 32
                 ? has_simdgroup_reduction
                 : wave64_decode;
-            if (TOSH_ENV("TOSH_FA_AMD") != NULL &&
+            if (dev->props.use_fa_amd &&
                 !has_simdgroup_mm && fa_amd_width_ok &&
                 (op->src[0]->ne[0] % 32 == 0 || op->src[0]->ne[0] == 72 ||
                  op->src[0]->ne[0] == 40 || op->src[0]->ne[0] == 80 || op->src[0]->ne[0] == 160)) {
@@ -3522,10 +3531,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                         ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
             }
             // wave64 prefill: the manual tiled mul_mm (batched). Mirror the dispatch check.
-            const bool prefill =
-                use_mm_manual &&
-                !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
-                op->src[0]->ne[0] >= 64 && op->src[1]->ne[1] > 8;
+            const bool prefill = ggml_metal_op_mul_mat_use_mm(op, use_mm_manual);
             // wave64 decode (experimental, opt-in): the width-parameterized mat-vec kernels.
             const bool short_f =
                 op->src[0]->ne[0] < 32 &&

@@ -1373,9 +1373,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     int ne0_floor = ne0_floor_env ? ne0_floor_env : (simd_width == 64 ? 4096 : 2048);
     if (!ne0_floor_env && simd_width == 64) {
         switch (tsrc0) {
-            // these two win with the shorter weights the 64-lane tile now handles; q4_K and
-            // q6_K measured worse there and keep the higher floor
-            case GGML_TYPE_Q8_0:
+            // q8_0 uses mm32 on wave64 and wins with the wide tile only from 6144 rows up
+            case GGML_TYPE_Q8_0: ne0_floor = 6144; break;
             case GGML_TYPE_Q4_0: ne0_floor = 2048; break;
             default: break;
         }
@@ -1393,7 +1392,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     if (wide) {
         // it needs 64 accumulators, so only where the dequant leaves the registers
         switch (tsrc0) {
-            case GGML_TYPE_F16:
             case GGML_TYPE_Q8_0:
             case GGML_TYPE_Q5_0:
             case GGML_TYPE_Q5_1:
@@ -1403,8 +1401,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
             case GGML_TYPE_Q5_K:
             case GGML_TYPE_PQ2_0:
             case GGML_TYPE_PTQ1_0: break;
-            // the wide bf16 tile was built and measured on 32 lanes only
+            // wide f16 and bf16 tiles lose on wave64; keep them on 32 lanes only
+            case GGML_TYPE_F16:
             case GGML_TYPE_BF16: wide = simd_width == 32; break;
+            case GGML_TYPE_NVFP4:
+            case GGML_TYPE_IQ4_XS:
+                wide = simd_width == 32 && op->ne[0] >= wide_ext_floor && TOSH_ENV("TOSH_MM_WIDE_EXT_DISABLE") == nullptr; break;
             // these leave the registers the 64 accumulators need; iq3_xxs, iq2_xs,
             // iq2_xxs and iq1_m do not, so they keep the narrow tile
 
@@ -1412,9 +1414,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_1:
             case GGML_TYPE_MXFP4:
-            case GGML_TYPE_NVFP4:
             case GGML_TYPE_IQ4_NL:
-            case GGML_TYPE_IQ4_XS:
             case GGML_TYPE_IQ3_S:
             case GGML_TYPE_IQ2_S:
             case GGML_TYPE_IQ1_S:
@@ -1453,6 +1453,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
                           (tsrc0 == GGML_TYPE_IQ4_NL ? 384 : 0);
 
     const bool w64 = simd_width == 64 && use_mm_manual && !has_tensor &&
+                     tsrc0 != GGML_TYPE_Q8_0 &&
                      op->ne[1] >= w64_floor &&
                      TOSH_ENV("TOSH_MM_W64_DISABLE") == nullptr;
 
@@ -1911,6 +1912,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q8_0:
             {
+                const bool use_w64 = simd_width == 64 && TOSH_ENV("TOSH_MV_W64_DISABLE") == nullptr;
                 // TOSH_MV_Q8_0_R8 asks for eight rows instead of the four this width takes,
                 // so the three values can be compared
                 if (TOSH_ENV("TOSH_MV_Q8_0_R8") != nullptr) {
@@ -1921,13 +1923,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     nsg = 1;
                     if (simd_width == 64 && ne01 <= 512) {
                         nr0    = 1;
-                        suffix = "_r1";
+                        suffix = (use_w64 && ne00 <= 128) ? "_L16r1" : ((use_w64 && ne00 <= 256) ? "_L8r1" : "_r1");
                     } else if (simd_width == 64 && ne01 <= 3072) {
                         nr0    = 2;
-                        suffix = "";
+                        suffix = (use_w64 && ne00 <= 128) ? "_L16r2" : ((use_w64 && ne00 <= 256) ? "_L8r2" : "");
                     } else {
                         nr0    = 4;
-                        suffix = "_r4";
+                        suffix = (use_w64 && ne00 <= 128) ? "_L16r4" : ((use_w64 && ne00 <= 256) ? "_L8r4" : "_r4");
                     }
                 } else {
                     nsg = N_SG_Q8_0;
@@ -1941,7 +1943,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 // the reduction buffer scales with the rows, so it follows the effective nr0
                 smem = 32*sizeof(float)*nr0;
                 // the 64-lane twin of this kernel lives in mul_mv_w64.metal
-                if (simd_width == 64 && TOSH_ENV("TOSH_MV_W64_DISABLE") == nullptr) {
+                if (use_w64) {
                     w64 = true;
                 }
             } break;
@@ -2431,8 +2433,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     // src1 prec [TAG_GGML_PREC]
     const bool amax = use_mm_manual && prec_f32;
 
-    // a rescaled src1 or unscaled nvfp4 weights still overflow the half partial sums, so those ops accumulate in float
-    const bool acc_f32 = use_mm_manual && (!ggml_is_contiguous(op->src[0]) || tsrc0 == GGML_TYPE_BF16 || tsrc0 == GGML_TYPE_NVFP4 || amax) &&
+    // a rescaled src1 or unscaled nvfp4 weights still overflow the half partial sums, so those ops accumulate in float.
+    // bf16 weights already reach the tile as half/bfloat and sum like dense mul_mm.
+    const bool acc_f32 = use_mm_manual &&
+                         (!ggml_is_contiguous(op->src[0]) ||
+                          tsrc0 == GGML_TYPE_NVFP4 ||
+                          amax ||
+                          (tsrc0 == GGML_TYPE_BF16 && TOSH_ENV("TOSH_MM_BF16_ACC_F32") != nullptr)) &&
                          TOSH_ENV("TOSH_MM_ACC_F32_DISABLE") == nullptr;
 
     // one grid per expert already keeps the GPU in threadgroups, so the 8x4 tile does not need
@@ -2444,10 +2451,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
         return s ? atoi(s) : 32;
     }();
 
-    // wave64 is off by the dense tile's result, not by one measured here: the expert path splits
-    // its work per expert, so the opt-in exists for a GCN card to settle it
+    // on wave64, wide wins on q6_K at tpe >= 32 while regressing iq4_nl, nvfp4, and q4_K under real skewed routing
     const int simd_width = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width;
-    const bool wide_width_ok = simd_width != 64 || TOSH_ENV("TOSH_MMID_WIDE_W64_ENABLE") != nullptr;
+    const bool wide_width_ok = simd_width != 64 ||
+                               tsrc0 == GGML_TYPE_Q6_K ||
+                               TOSH_ENV("TOSH_MMID_WIDE_W64_ENABLE") != nullptr;
 
     const int64_t tpe = op->src[0]->ne[2] > 0 ? op->src[2]->ne[0]*op->src[2]->ne[1] / op->src[0]->ne[2] : 0;
 
@@ -2482,9 +2490,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
         }
     }
 
-    // the 64-lane twin lives in mul_mm_w64.metal, beside the dense one; it has no src1 rescale
-    const int simd_width_id = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width;
-    const bool w64 = simd_width_id == 64 && use_mm_manual && !amax &&
+    // the 64-lane twin lives in mul_mm_w64.metal, beside the dense one; it has no src1 rescale.
+    // q8_0 and q4_K stay on mmid_32 where they beat w64 across batch sizes.
+    const bool w64 = simd_width == 64 && use_mm_manual && !amax &&
+                     tsrc0 != GGML_TYPE_Q8_0 && tsrc0 != GGML_TYPE_Q4_K &&
                      TOSH_ENV("TOSH_MMID_W64_DISABLE") == nullptr;
 
     // the narrow mxfp4 kernel is bfloat when the device has the type, and the manual path keeps
@@ -2770,6 +2779,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } else {
                 nr0    = 4;
                 suffix = "_L32";
+            }
+        }
+        if (tsrc0 == GGML_TYPE_Q8_0) {
+            if (ne00 <= 128) {
+                suffix = "_L16";
+            } else if (ne00 <= 256) {
+                suffix = "_L8";
             }
         }
     }
@@ -3517,7 +3533,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_l
     const bool is_c4 = (op->src[0]->ne[0] % 4 == 0) && (op->src[1]->ne[0] % 4 == 0) && op->src[0]->type != GGML_TYPE_F8_E4M3;
 
     const bool is_cb = op->src[0]->ne[0] != op->src[1]->ne[0];
-    const bool is_rb = ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && (ggml_nrows(op->src[1]) == 1) && ggml_nelements(op) < 65536;
+    const bool is_rb = ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op) &&
+                       (ggml_nrows(op->src[1]) == 1) &&
+                       (ggml_nelements(op) < 65536 || (op->ne[0] >= 4096 && ggml_nrows(op) <= 65535 && ggml_nelements(op) <= INT32_MAX));
 
     snprintf(base, 256, "kernel_bin_fuse_%s_%s_%s%s", t0_str, t1_str, t_str, is_c4 ? "_4" : "");
     snprintf(name, 256, "%s_op=%d_nf=%d_rb=%d_cb=%d", base, op_num, n_fuse, is_rb, is_cb);

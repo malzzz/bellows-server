@@ -2367,12 +2367,11 @@ bool ggml_metal_cpy_tensor_async_ex(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, 
             const char * v = TOSH_ENV("TOSH_MGPU_EVENTS");
             use_events = (v && v[0] == '1') ? 1 : 0;
         }
-        // Infinity Fabric peer copy is opt-in until validated on bridged hardware:
-        // a success that silently returns wrong data has no fallback.
+        // Infinity Fabric peer copy defaults on for bridged peerGroupID pairs; TOSH_MGPU_PEER=0 disables it.
         static int use_peer = -1;
         if (use_peer < 0) {
             const char * v = TOSH_ENV("TOSH_MGPU_PEER");
-            use_peer = (v && v[0] == '1') ? 1 : 0;
+            use_peer = (v && v[0] == '0') ? 0 : 1;
         }
         ggml_backend_buffer_t ebsrc = src->view_src ? src->view_src->buffer : src->buffer;
         ggml_backend_buffer_t ebdst = dst->view_src ? dst->view_src->buffer : dst->buffer;
@@ -3117,9 +3116,11 @@ static bool ggml_metal_tp2_peer_eligible(ggml_metal_t ctx_self, ggml_metal_t ctx
     }
 
     static int use_peer = -1;
+    static int explicit_peer = 0;
     if (use_peer < 0) {
         const char * v = TOSH_ENV("TOSH_MGPU_PEER");
-        use_peer = (v && v[0] == '1') ? 1 : 0;
+        explicit_peer = (v && v[0] == '1') ? 1 : 0;
+        use_peer = (v && v[0] == '0') ? 0 : 1;
     }
 
     link->peer_x_ok = 0;
@@ -3134,7 +3135,7 @@ static bool ggml_metal_tp2_peer_eligible(ggml_metal_t ctx_self, ggml_metal_t ctx
             link->peer_x_ok = 1;
         }
 
-        if (!link->peer_x_logged) {
+        if (!link->peer_x_logged && (link->peer_x_ok || explicit_peer)) {
             link->peer_x_logged = true;
             fprintf(stderr, link->peer_x_ok
                         ? "ggml_metal: TP2 peer-direct allreduce enabled for %s <-> %s (peer group %llu)\n"
@@ -4519,10 +4520,15 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         const uint64_t cbp_tc = cbp != NULL ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
 
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
-        // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
-        // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
+        // is encoded, so the GPU runs a chunk while the next one is encoded. start at 256 nodes for fast GPU kickoff,
+        // then ramp up to chunk_max so large graphs do not pay per-CB submission overhead.
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-            const int n_nodes_chunk = 256;
+            static int chunk_max = -1;
+            if (chunk_max < 0) {
+                const char * v = TOSH_ENV("TOSH_CB_CHUNK_MAX");
+                chunk_max = v ? MAX(256, atoi(v)) : 2048;
+            }
+            int n_nodes_chunk = 256;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
@@ -4586,6 +4592,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ctx->cmd_buf_last = cmd_buf;
 
                 i0 = i1;
+                n_nodes_chunk = n_nodes_chunk < chunk_max / 2 ? n_nodes_chunk * 2 : chunk_max;
             }
 
             if (cbp != NULL) {
@@ -4770,24 +4777,23 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 }
 
 // the reorder gains on dense decode but disturbs the expert chain on MoE, so this stays
-// narrow on purpose
+// narrow on purpose. inspect MUL_MAT_ID nodes only: non-expert MUL_MAT (like per-head bias)
+// can carry head count in ne[1] even on n=1 decode.
 static bool ggml_metal_graph_is_moe_decode(const struct ggml_cgraph * gf, int max_tokens) {
     bool has_experts = false;
 
     for (int i = 0; i < gf->n_nodes; i++) {
         const struct ggml_tensor * node = gf->nodes[i];
-
-        // mul_mat_id carries the experts in ne[1] and the tokens in ne[2]
-        const int dim = node->op == GGML_OP_MUL_MAT ? 1 : (node->op == GGML_OP_MUL_MAT_ID ? 2 : -1);
-        if (dim < 0) {
+        if (node->op != GGML_OP_MUL_MAT_ID) {
             continue;
         }
 
-        if (node->src[1] && node->src[1]->ne[dim] > max_tokens) {
+        const int64_t n_tok = node->src[2] ? node->src[2]->ne[1] : (node->src[1] ? node->src[1]->ne[2] : 0);
+        if (n_tok > max_tokens) {
             return false;
         }
 
-        has_experts |= node->op == GGML_OP_MUL_MAT_ID;
+        has_experts = true;
     }
 
     return has_experts;

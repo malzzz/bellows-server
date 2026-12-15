@@ -82,8 +82,8 @@ kernel void kernel_gated_delta_net_impl(
     device const float * k_ptr = (device const float *) (k + i23*args.nb13 + i11*args.nb11);
     device const float * v_ptr = (device const float *) (v + i23*args.nb23 + i21*args.nb21);
 
-    device const float * b_ptr = (device const float *) (b) + (i23*args.ne22*args.ne21 + i21);
-    device const float * g_ptr = (device const float *) (g) + (i23*args.ne22*args.ne21 + i21)*G;
+    device const char * b_ptr_c = b + i23*args.nb43 + i21*args.nb41;
+    device const char * g_ptr_c = g + i23*args.nb33 + i21*args.nb31;
 
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K, only slots 0..n_tokens-1 are written; older slots are caller-owned.
@@ -160,6 +160,9 @@ kernel void kernel_gated_delta_net_impl(
     }
 
     for (short t = 0; t < args.ne22; t++) {
+        device const float * b_ptr = (device const float *) b_ptr_c;
+        device const float * g_ptr = (device const float *) g_ptr_c;
+
         float s_k = 0.0f;
 
         // l2 norms of this token's q and k rows, reduced over the lanes that hold them
@@ -231,8 +234,8 @@ kernel void kernel_gated_delta_net_impl(
         k_ptr += args.ns12;
         v_ptr += args.ns22;
 
-        b_ptr += args.ne21;
-        g_ptr += args.ne21*G;
+        b_ptr_c += args.nb42;
+        g_ptr_c += args.nb32;
 
         if (K > 1) {
             const int target_slot = (int)args.ne22 - 1 - (int)t;
@@ -322,8 +325,8 @@ kernel void kernel_gated_delta_net_lpr(
     device const float * k_ptr = (device const float *) (k + i23*args.nb13 + i11*args.nb11);
     device const float * v_ptr = (device const float *) (v + i23*args.nb23 + i21*args.nb21);
 
-    device const float * b_ptr = (device const float *) (b) + (i23*args.ne22*args.ne21 + i21);
-    device const float * g_ptr = (device const float *) (g) + (i23*args.ne22*args.ne21 + i21)*G;
+    device const char * b_ptr_c = b + i23*args.nb43 + i21*args.nb41;
+    device const char * g_ptr_c = g + i23*args.nb33 + i21*args.nb31;
 
     const uint attn_size = args.ne22 * args.ne21 * S_v * args.ne23;
     const uint state_size_per_snap = S_v * S_v * args.ne21 * args.ne23;
@@ -387,6 +390,9 @@ kernel void kernel_gated_delta_net_lpr(
     }
 
     for (short t = 0; t < args.ne22; t++) {
+        device const float * b_ptr = (device const float *) b_ptr_c;
+        device const float * g_ptr = (device const float *) g_ptr_c;
+
         device const float4 * k4 = (device const float4 *) k_ptr + sub*(EPL/4);
         device const float4 * q4 = (device const float4 *) q_ptr + sub*(EPL/4);
 
@@ -455,8 +461,8 @@ kernel void kernel_gated_delta_net_lpr(
         k_ptr += args.ns12;
         v_ptr += args.ns22;
 
-        b_ptr += args.ne21;
-        g_ptr += args.ne21*G;
+        b_ptr_c += args.nb42;
+        g_ptr_c += args.nb32;
 
         if (K > 1) {
             const int target_slot = (int)args.ne22 - 1 - (int)t;

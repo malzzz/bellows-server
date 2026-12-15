@@ -3519,7 +3519,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // the decomposed route reads the whole cache, so per-sequence rows keep flash attention
     const bool amd_prefill_decomposed =
         cparams.amd_prefill_decomposed != 0 &&
-        getenv("TOSH_FA_AMD") != nullptr &&
+        cparams.amd_fa &&
         kv_rows == nullptr &&
         decomposed_v_on_device &&
         getenv("TOSH_FA_AMD_PREFILL_DECOMPOSED_DISABLE") == nullptr &&
@@ -4767,7 +4767,7 @@ void llm_graph_context::build_conv_state_store(
     const size_t row_size  = s->nb[1];
     const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
 
-    if (cparams.n_rs_seq == 0) {
+    if (cparams.n_rs_seq == 0 || n == 1) {
         ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
                 n_cols, channels, n_seqs,
                 conv_x->nb[1], conv_x->nb[2],

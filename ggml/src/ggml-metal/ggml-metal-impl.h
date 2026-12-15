@@ -1218,6 +1218,12 @@ typedef struct {
     uint64_t nb81;   // pend_gb
     uint64_t nb82;
     uint64_t nb83;
+    uint64_t nb31;   // g
+    uint64_t nb32;
+    uint64_t nb33;
+    uint64_t nb41;   // beta
+    uint64_t nb42;
+    uint64_t nb43;
 } ggml_metal_kargs_gated_delta_net;
 
 typedef struct {

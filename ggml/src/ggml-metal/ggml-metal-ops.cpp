@@ -1185,7 +1185,7 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
 
     // a short state ahead of a transposed f32 view (the conv input of the recurrent models)
     const ggml_metal_device_props * props_cat = ggml_metal_device_get_props(ctx->dev);
-    if (props_cat->simd_width == 32 && !props_cat->has_unified_memory && dim == 0 &&
+    if ((props_cat->simd_width == 32 || props_cat->simd_width == 64) && !props_cat->has_unified_memory && dim == 0 &&
         op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
         nb0 == sizeof(float) && nb11 == sizeof(float) && nb10 > nb11 && ne00 <= 64 && ne10 >= 32 && ne1 >= 32 &&
         TOSH_ENV("TOSH_CONCAT_TRANSPOSE_DISABLE") == nullptr) {
@@ -2819,7 +2819,7 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
 
     // prefill by tiles of 64 channels x 32 tokens, both sides coalesced
     const ggml_metal_device_props * props_ssm = ggml_metal_device_get_props(ctx->dev);
-    if (props_ssm->simd_width == 32 && !props_ssm->has_unified_memory && ne1 > 1 && ne10 <= 8 && nb00 == sizeof(float) && nb0 == sizeof(float) && TOSH_ENV("TOSH_SSM_CONV_TILED_DISABLE") == nullptr) {
+    if ((props_ssm->simd_width == 32 || props_ssm->simd_width == 64) && !props_ssm->has_unified_memory && ne1 > 1 && ne10 <= 8 && nb00 == sizeof(float) && nb0 == sizeof(float) && TOSH_ENV("TOSH_SSM_CONV_TILED_DISABLE") == nullptr) {
         char name[128];
         snprintf(name, sizeof(name), "kernel_ssm_conv_f32_f32_tiled_nc=%d_silu=%d", (int) ne10, use_silu ? 1 : 0);
         ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline(lib, name);
@@ -3474,6 +3474,12 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb81   =*/ pgb ? pgb->nb[1] : 0,
         /*.nb82   =*/ pgb ? pgb->nb[2] : 0,
         /*.nb83   =*/ pgb ? pgb->nb[3] : 0,
+        /*.nb31   =*/ op->src[3]->nb[1],
+        /*.nb32   =*/ op->src[3]->nb[2],
+        /*.nb33   =*/ op->src[3]->nb[3],
+        /*.nb41   =*/ op->src[4]->nb[1],
+        /*.nb42   =*/ op->src[4]->nb[2],
+        /*.nb43   =*/ op->src[4]->nb[3],
     };
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -3830,7 +3836,7 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
 
     // a transposed f32 view: tiles through threadgroup memory so both sides coalesce
     const ggml_metal_device_props * props_cpy = ggml_metal_device_get_props(ctx->dev);
-    if (props_cpy->simd_width == 32 && !props_cpy->has_unified_memory &&
+    if ((props_cpy->simd_width == 32 || props_cpy->simd_width == 64) && !props_cpy->has_unified_memory &&
         op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
         nb01 == sizeof(float) && nb00 > nb01 && ne00 >= 32 && ne01 >= 32 &&
         TOSH_ENV("TOSH_CPY_TRANSPOSE_DISABLE") == nullptr) {
@@ -3855,7 +3861,7 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     }
 
     const auto f32_f16 = [](ggml_type t) { return t == GGML_TYPE_F32 || t == GGML_TYPE_F16; };
-    const bool flat = props_cpy->simd_width == 32 && !props_cpy->has_unified_memory &&
+    const bool flat = (props_cpy->simd_width == 32 || props_cpy->simd_width == 64) && !props_cpy->has_unified_memory &&
                       f32_f16(op->src[0]->type) && f32_f16(op->type) && ggml_is_contiguous(op) &&
                       (ne00 != ne0 || ne01 != ne1 || ne02 != ne2) && TOSH_ENV("TOSH_CPY_FLAT_DISABLE") == nullptr;
 
@@ -4718,9 +4724,9 @@ static bool ext_wide_group(ggml_type tsrc0) {
     return tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q2_K || tsrc0 == GGML_TYPE_Q3_K;
 }
 
-// above eight columns the matmul tile takes over, but on 64 lanes it costs the same from nine
-// columns to thirty-two, so three column groups of the batched kernel are still cheaper
-static int ext_ceil(int simd_width, ggml_type tsrc0) {
+// above eight columns the matmul tile takes over, but on 64 lanes the batched kernel stays
+// faster up to ne01 * ne11 <= 80000 (clamped between the mm floor and 32)
+static int ext_ceil(int simd_width, ggml_type tsrc0, int64_t ne01) {
     static const int v = []() {
         const char * s = TOSH_ENV("TOSH_EXT_MAX");
         return s ? atoi(s) : 0;
@@ -4731,7 +4737,9 @@ static int ext_ceil(int simd_width, ggml_type tsrc0) {
     }
 
     if (simd_width == 64) {
-        return 12;
+        const int mm_min = ne01 >= 32768 ? 6 : 8;
+        const int shape_ceil = ne01 > 0 ? (int) std::min<int64_t>(32, 80000 / ne01) : 12;
+        return std::max(mm_min, shape_ceil);
     }
 
     return ext_wide_group(tsrc0) ? 10 : 8;
@@ -5068,8 +5076,9 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         }
     }
 
-    // few rows over a long k: the GEMM tile would leave most rows empty and too few threadgroups busy
-    if (props_dev->simd_width == 32 && !props_dev->has_unified_memory &&
+    // few rows over a long k: the GEMM tile would leave most rows empty and too few threadgroups busy.
+    // on wave64, keep decode (ne11 <= 8) on mul_mv / mul_mv_ext to avoid 16xNC simd_sum overhead on small M.
+    if ((props_dev->simd_width == 32 || (props_dev->simd_width == 64 && props_dev->wave64_decode && op->src[1]->ne[1] > 8)) && !props_dev->has_unified_memory &&
         op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
         op->src[0]->ne[1] <= 16 && op->src[0]->ne[0] >= 256 &&
         op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
@@ -5111,7 +5120,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     }
 
     // a short k with many columns: a low-rank factor, which neither the GEMM (k >= 64) nor the vector kernels serve
-    if (props_dev->simd_width == 32 && !props_dev->has_unified_memory &&
+    if ((props_dev->simd_width == 32 || props_dev->simd_width == 64) && !props_dev->has_unified_memory &&
         op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
         op->src[0]->ne[0] <= 32 && op->src[1]->ne[1] > 8 && op->src[0]->ne[1] >= 64 &&
         op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
@@ -5193,7 +5202,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
            op->src[0]->type == GGML_TYPE_MXFP4 ||
            op->src[0]->type == GGML_TYPE_NVFP4 ||
            op->src[0]->type == GGML_TYPE_IQ4_NL ||
-           false) && (ne11 >= 2 && ne11 <= ext_ceil(props_dev->simd_width, op->src[0]->type))
+           false) && (ne11 >= 2 && ne11 <= ext_ceil(props_dev->simd_width, op->src[0]->type, ne01))
          ) ||
          (
           (
@@ -5202,7 +5211,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
            op->src[0]->type == GGML_TYPE_Q6_K ||
            op->src[0]->type == GGML_TYPE_Q2_K ||
            op->src[0]->type == GGML_TYPE_Q3_K ||
-           false) && (ne11 >= kquant_ext_floor() && ne11 <= ext_ceil(props_dev->simd_width, op->src[0]->type))
+           false) && (ne11 >= kquant_ext_floor() && ne11 <= ext_ceil(props_dev->simd_width, op->src[0]->type, ne01))
          )
         )
        ) {
@@ -6271,13 +6280,14 @@ static int64_t ggml_metal_fa_wg_dk128_min_kv_w64(int64_t n_head, int64_t n_head_
         { 16, 2, 3584 },
         { 16, 1, 4096 },
         { 20, 4, 4608 },
+        { 24, 8, 4096 },
     };
     for (const auto & m : measured) {
         if (m.n_head == n_head && m.n_head_kv == n_head_kv) {
             return m.min_kv;
         }
     }
-    return 16384;
+    return n_head <= 32 ? std::max<int64_t>(2048, n_head * 256) : 16384;
 }
 
 // The same for dk64, where the split only pays with few local query heads; 0 keeps it closed.
@@ -6872,7 +6882,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     const bool amd_sparse  = amd_n_kv_max > 0 && ne01 == 1;
     const int amd_n_kv_pad = amd_sparse ? GGML_PAD(amd_n_kv_max, OP_FLASH_ATTN_EXT_VEC_NCPSG) : 0;
 
-    if (TOSH_ENV("TOSH_FA_AMD") != NULL && fa_amd_pipeline[0] != '\0' &&
+    if (props_dev->use_fa_amd && fa_amd_pipeline[0] != '\0' &&
         !props_dev->has_simdgroup_mm && fa_amd_width_ok &&
         !has_bias) {
 

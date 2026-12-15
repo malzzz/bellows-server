@@ -361,6 +361,7 @@ struct ggml_metal_device_props {
     bool has_simdgroup_reduction;
     bool has_simdgroup_mm;
     bool use_mm_manual;
+    bool use_fa_amd;
     bool has_unified_memory;
     // wave64 decode (experimental, opt-in): run the parameterized f16/q8_0 mat-vec
     // kernels on the GPU for GCN/Vega instead of falling back to the CPU.

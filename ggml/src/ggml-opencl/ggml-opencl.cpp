@@ -1398,7 +1398,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                     return false;
                 }
                 const int64_t S_v = op->src[2]->ne[0];
-                return S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128;
+                return (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128) &&
+                       ggml_is_contiguous(op->src[3]) && ggml_is_contiguous(op->src[4]) &&
+                       ggml_get_op_params_i32(op, 3) == 0;
             }
         case GGML_OP_CONCAT:
             {

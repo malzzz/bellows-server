@@ -18285,7 +18285,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                         return false;
                     }
                 }
-                return op->type == GGML_TYPE_F32;
+                return op->type == GGML_TYPE_F32 &&
+                       ggml_is_contiguous(op->src[3]) && ggml_is_contiguous(op->src[4]) &&
+                       ggml_get_op_params_i32(op, 3) == 0;
             }
         case GGML_OP_SSM_SCAN:
             {

@@ -4672,7 +4672,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
             return true;
         case GGML_OP_GATED_DELTA_NET:
-            return ggml_are_same_stride(op->src[0], op->src[1]);
+            return ggml_are_same_stride(op->src[0], op->src[1]) &&
+                ggml_is_contiguous(op->src[3]) && ggml_is_contiguous(op->src[4]) &&
+                ggml_get_op_params_i32(op, 3) == 0;
         case GGML_OP_DSV4_HC_COMB:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;

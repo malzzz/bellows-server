@@ -1520,7 +1520,8 @@ kernel void kernel_mul_mm_skinny_f32(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
-        ushort tiisg[[thread_index_in_simdgroup]]) {
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort nsg[[simdgroups_per_threadgroup]]) {
     const int K  = args.ne00;
     const int M  = args.ne0;
     const int t0 = tgpig.x*NC;
@@ -1566,7 +1567,7 @@ kernel void kernel_mul_mm_skinny_f32(
         const short m = tiitg/NC;
         const short c = tiitg%NC;
         float s = 0.0f;
-        FOR_UNROLL (short g = 0; g < 8; ++g) {
+        for (short g = 0; g < (short) nsg; ++g) {
             s += sred[g*(MMAX*NC) + tiitg];
         }
         if (m < M && t0 + c < args.ne1) {
