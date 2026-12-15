@@ -543,7 +543,8 @@ kernel void kernel_mul_mm(
                 const int row = base_row + 8*rr + lr;
                 const int col = base_col + lc + 4*cc;
                 if (row < args.ne0 && col < args.ne1) {
-                    Dbase[row + (int64_t)col*args.ne0] = FC_mul_mm_cs ? acc[rr][cc]/cscale[col] : acc[rr][cc];
+                    const float val = (!FC_mul_mm_ta && is_same<block_q, block_nvfp4>::value) ? acc[rr][cc]*64.0f : acc[rr][cc];
+                    Dbase[row + (int64_t)col*args.ne0] = FC_mul_mm_cs ? val/cscale[col] : val;
                 }
             }
         }
@@ -1149,7 +1150,7 @@ kernel void kernel_mul_mm_id(
             if (sg_live && (NLR != 8 || (vsg >> 1) == p)) {
                 for (short rr = 0; rr < NLR; rr++) {
                     for (short cc = 0; cc < 4; cc++) {
-                        temp_str[(8*rr + lr) + (lc + 4*cc)*NR0] = acc[rr][cc];
+                        temp_str[(8*rr + lr) + (lc + 4*cc)*NR0] = is_same<block_q, block_nvfp4>::value ? acc[rr][cc]*64.0f : acc[rr][cc];
                     }
                 }
             }

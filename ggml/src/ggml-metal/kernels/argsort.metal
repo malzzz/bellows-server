@@ -241,6 +241,13 @@ template [[host_name("kernel_argsort_merge_f32_i32_desc")]] kernel argsort_merge
 
 static inline uint ggml_top_k_f2ui(float x) {
     uint y = as_type<uint>(x);
+    const uint ax = y & 0x7FFFFFFFu;
+    if (ax > 0x7F800000u) {
+        return 0u; // NaN sorts below -INFINITY
+    }
+    if (ax == 0u) {
+        return 0x80000000u; // canonicalize -0.0f to +0.0f
+    }
     if ((y & 0x80000000u) != 0u) {
         y ^= 0xFFFFFFFFu; // negative floats: flip all bits
     } else {
@@ -258,7 +265,11 @@ kernel void kernel_top_k_f32_i32(
         threadgroup        uint * sh_above  [[threadgroup(2)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
-        ushort3   ntg[[threads_per_threadgroup]]) {
+        ushort3   ntg[[threads_per_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  sgptg[[threads_per_simdgroup]],
+        ushort nsgitg[[simdgroups_per_threadgroup]]) {
 
     const uint ncols = args.ne00;
     const uint top_k = args.top_k;
@@ -270,8 +281,12 @@ kernel void kernel_top_k_f32_i32(
 
     device int32_t * dst_row = dst + top_k*(i01 + args.ne01*i02 + args.ne01*args.ne02*i03);
 
-    const uint tid = tpitg.x;
+    const uint tid   = tpitg.x;
     const uint ntg_x = ntg.x;
+    const uint lane  = tiisg;
+    const uint wg    = sgitg;
+    const uint sw    = sgptg;
+    const uint nw    = nsgitg;
 
     uint prefix  = 0;     // fixed high bits of the threshold key
     uint desired = top_k; // count still needed from the candidate range
@@ -294,27 +309,26 @@ kernel void kernel_top_k_f32_i32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // top-down scan for the bucket holding the k-th value: each lane of the first
-        // simdgroup sums 8 bins, the lane whose range reaches desired scans its own bins
-        if (tid < 32) {
-            const uint top = 255 - 8*tid;
+        // simdgroup sums 256/sw bins, and the unique lane whose range crosses desired scans its bins
+        if (wg == 0u) {
+            const uint bpl = 256u / sw;
+            const uint top = 255u - bpl*lane;
 
-            uint c[8];
-            uint sum = 0;
-            for (uint j = 0; j < 8; ++j) {
-                c[j] = atomic_load_explicit(&histo[top - j], memory_order_relaxed);
-                sum += c[j];
+            uint sum = 0u;
+            for (uint j = 0u; j < bpl; ++j) {
+                sum += atomic_load_explicit(&histo[top - j], memory_order_relaxed);
             }
             uint acc = simd_prefix_exclusive_sum(sum);
 
-            const simd_vote::vote_t hit = simd_vote::vote_t(simd_ballot(acc + sum >= desired));
-            if (tid == (uint) ctz(hit)) {
+            if (acc < desired && acc + sum >= desired) {
                 uint b = top;
-                for (uint j = 0; j < 8; ++j) {
-                    if (acc + c[j] >= desired) {
+                for (uint j = 0u; j < bpl; ++j) {
+                    const uint c = atomic_load_explicit(&histo[top - j], memory_order_relaxed);
+                    if (acc + c >= desired) {
                         b = top - j;
                         break;
                     }
-                    acc += c[j];
+                    acc += c;
                 }
                 *sh_bucket = b;
                 *sh_above  = acc;
@@ -333,47 +347,44 @@ kernel void kernel_top_k_f32_i32(
     // result does not depend on the thread scheduling
     const uint threshold = prefix;
 
-    // each warp scans a contiguous chunk of the row, and the lanes of the warp
-    // interleave within the chunk with stride 32 to keep the accesses coalesced
-    const uint lane  = tid & 31u;
-    const uint wg    = tid >> 5u;
-    const uint nw    = ntg_x >> 5u;
-    const uint wlo   = wg*((ncols + nw - 1) / nw);
-    const uint whi   = MIN(wlo + (ncols + nw - 1) / nw, ncols);
-    const uint wlen  = wlo < whi ? whi - wlo : 0;
-    const uint nstep = (wlen + 31) >> 5;
+    // each simdgroup scans a contiguous chunk of the row, and lanes interleave with stride sw
+    const uint chunk = (ncols + nw - 1u) / nw;
+    const uint wlo   = wg * chunk;
+    const uint whi   = MIN(wlo + chunk, ncols);
+    const uint wlen  = wlo < whi ? whi - wlo : 0u;
+    const uint nstep = (wlen + sw - 1u) / sw;
 
-    uint ca = 0; // elements above the threshold in this lane's substream
-    uint ct = 0; // elements tied with the threshold in this lane's substream
-    for (uint i = wlo + lane; i < whi; i += 32u) {
+    uint ca = 0u; // elements above the threshold in this lane's substream
+    uint ct = 0u; // elements tied with the threshold in this lane's substream
+    for (uint i = wlo + lane; i < whi; i += sw) {
         const uint key = ggml_top_k_f2ui(src0_row[i]);
         ca += (key >  threshold) ? 1u : 0u;
         ct += (key == threshold) ? 1u : 0u;
     }
 
-    // per-warp totals into the now unused histogram, so that the first warp can
-    // compute the exclusive base of each warp with a scan across its lanes
+    // per-simdgroup totals into the now unused histogram, so the first simdgroup can
+    // compute the exclusive base of each simdgroup with a scan across its lanes
     const uint wca = simd_sum(ca);
     const uint wct = simd_sum(ct);
-    if (lane == 0) {
-        atomic_store_explicit(&histo[wg],      wca, memory_order_relaxed);
-        atomic_store_explicit(&histo[32 + wg], wct, memory_order_relaxed);
+    if (lane == 0u) {
+        atomic_store_explicit(&histo[wg],       wca, memory_order_relaxed);
+        atomic_store_explicit(&histo[64u + wg], wct, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid < 32) {
-        const bool valid = tid < nw;
-        const uint sa = valid ? atomic_load_explicit(&histo[tid],      memory_order_relaxed) : 0u;
-        const uint st = valid ? atomic_load_explicit(&histo[32 + tid], memory_order_relaxed) : 0u;
+    if (wg == 0u) {
+        const bool valid = lane < nw;
+        const uint sa = valid ? atomic_load_explicit(&histo[lane],       memory_order_relaxed) : 0u;
+        const uint st = valid ? atomic_load_explicit(&histo[64u + lane], memory_order_relaxed) : 0u;
         const uint ea = simd_prefix_exclusive_sum(sa);
         const uint et = simd_prefix_exclusive_sum(st);
         if (valid) {
-            atomic_store_explicit(&histo[tid],      ea, memory_order_relaxed);
-            atomic_store_explicit(&histo[32 + tid], et, memory_order_relaxed);
+            atomic_store_explicit(&histo[lane],       ea, memory_order_relaxed);
+            atomic_store_explicit(&histo[64u + lane], et, memory_order_relaxed);
         }
         const uint ta = simd_sum(sa);
         const uint tt = simd_sum(st);
-        if (tid == 0) {
+        if (lane == 0u) {
             *sh_bucket = ta; // total above the threshold
             *sh_above  = tt; // total tied with the threshold
         }
@@ -382,8 +393,8 @@ kernel void kernel_top_k_f32_i32(
 
     const uint above_total = *sh_bucket;
     const uint tie_total   = *sh_above;
-    const uint base_wa = atomic_load_explicit(&histo[wg],      memory_order_relaxed);
-    const uint base_wt = above_total + atomic_load_explicit(&histo[32 + wg], memory_order_relaxed);
+    const uint base_wa = atomic_load_explicit(&histo[wg],       memory_order_relaxed);
+    const uint base_wt = above_total + atomic_load_explicit(&histo[64u + wg], memory_order_relaxed);
 
     // the lanes write their kept elements at lane-major ranks, which does not
     // depend on the thread scheduling. with more tied candidates than remaining
@@ -393,9 +404,9 @@ kernel void kernel_top_k_f32_i32(
     const uint excl_t = simd_prefix_exclusive_sum(ct);
 
     if (tie_total <= top_k - above_total) {
-        uint na = 0;
-        uint nt = 0;
-        for (uint i = wlo + lane; i < whi; i += 32u) {
+        uint na = 0u;
+        uint nt = 0u;
+        for (uint i = wlo + lane; i < whi; i += sw) {
             const uint key = ggml_top_k_f2ui(src0_row[i]);
             if (key > threshold) {
                 dst_row[base_wa + excl_a + na] = (int32_t) i;
@@ -406,17 +417,17 @@ kernel void kernel_top_k_f32_i32(
             }
         }
     } else {
-        uint na = 0;
-        for (uint i = wlo + lane; i < whi; i += 32u) {
+        uint na = 0u;
+        for (uint i = wlo + lane; i < whi; i += sw) {
             if (ggml_top_k_f2ui(src0_row[i]) > threshold) {
                 dst_row[base_wa + excl_a + na] = (int32_t) i;
                 ++na;
             }
         }
 
-        uint tt = 0; // tied elements in the earlier steps of this warp
-        for (uint s = 0; s < nstep; ++s) {
-            const uint i   = wlo + 32u*s + lane;
+        uint tt = 0u; // tied elements in the earlier steps of this simdgroup
+        for (uint s = 0u; s < nstep; ++s) {
+            const uint i   = wlo + sw*s + lane;
             const bool ok  = i < whi;
             const bool t   = ok && ggml_top_k_f2ui(src0_row[i]) == threshold;
             const uint pos = base_wt + tt + simd_prefix_exclusive_sum((uint) t);
@@ -428,16 +439,17 @@ kernel void kernel_top_k_f32_i32(
     }
 }
 
-// fused SOFT_MAX or sqrt(softplus) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
+// fused SOFT_MAX, SIGMOID, or sqrt(softplus) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
 // One SIMDgroup handles one token row; n_expert is limited to 1024 by the host.
-kernel void kernel_topk_moe_f32(
+template<int NW, int MAX_PER_LANE>
+void kernel_topk_moe_f32_impl(
         constant   ggml_metal_kargs_topk_moe & args,
         device const char * src0,
         device       float * weights,
         device      int32_t * ids,
         device const float * probs_bias,
-        uint3   tgpig[[threadgroup_position_in_grid]],
-        ushort  tiisg[[thread_index_in_simdgroup]]) {
+        uint3   tgpig,
+        ushort  tiisg) {
     const int row = (int) tgpig.x;
     if (row >= args.ne01) {
         return;
@@ -446,22 +458,22 @@ kernel void kernel_topk_moe_f32(
     const int n_expert   = FC_topk_moe_n_expert;
     const int top_k      = FC_topk_moe_top_k;
     const int lane       = (int) tiisg;
-    const int n_per_lane = (n_expert + 31) / 32;
+    const int n_per_lane = (n_expert + NW - 1) / NW;
 
-    device const float * logits_row = (device const float *) (src0 + row * args.nb01);
+    device const float * logits_row  = (device const float *) (src0 + row * args.nb01);
     device       float * weights_row = weights + row * top_k;
-    device      int32_t * ids_row   = ids + row * (args.nb1_ids / sizeof(int32_t));
+    device      int32_t * ids_row    = ids + row * (args.nb1_ids / sizeof(int32_t));
 
-    float wt[32];
-    float output_weights[32];
-    FOR_UNROLL (int i = 0; i < 32; ++i) {
-        wt[i]            = -INFINITY;
-        output_weights[i] = 0.0f;
-    }
-
-    for (int i = lane; i < n_expert; i += 32) {
-        const float v = logits_row[i];
-        wt[i / 32] = isnan(v) ? -FLT_MAX : v;
+    float wt[MAX_PER_LANE];
+    FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+        const int expert = lane + i * NW;
+        if (expert < n_expert) {
+            const float v = logits_row[expert];
+            const bool is_nan = (as_type<uint>(v) & 0x7FFFFFFFu) > 0x7F800000u;
+            wt[i] = is_nan ? -FLT_MAX : v;
+        } else {
+            wt[i] = -INFINITY;
+        }
     }
 
     if (FC_topk_moe_gating == 1) {
@@ -495,76 +507,169 @@ kernel void kernel_topk_moe_f32(
     }
 
     // the ranking keys add the selection bias, the output weights stay unbiased
-    float sel[32];
+    float sel[MAX_PER_LANE];
     if (FC_topk_moe_pbias) {
         FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
-            const int expert = lane + i * 32;
-            sel[i] = expert < n_expert ? wt[i] + probs_bias[expert] : -INFINITY;
+            const int expert = lane + i * NW;
+            if (expert < n_expert) {
+                const float s = wt[i] + probs_bias[expert];
+                const bool is_nan = (as_type<uint>(s) & 0x7FFFFFFFu) > 0x7F800000u;
+                sel[i] = is_nan ? -INFINITY : s;
+            } else {
+                sel[i] = -INFINITY;
+            }
         }
     }
 
     float wt_sum = 0.0f;
+    uint used_mask = 0u;
 
-    for (int k = 0; k < top_k; ++k) {
-        float best_val  = -INFINITY;
-        float best_key  = -INFINITY;
-        int   best_expert = -1;
+    if (top_k <= NW) {
+        float out_w = 0.0f;
 
-        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
-            const int   expert = lane + i * 32;
-            const float key    = FC_topk_moe_pbias ? sel[i] : wt[i];
-            if (expert < n_expert && (key > best_key || (key == best_key && expert < best_expert))) {
-                best_val    = wt[i];
-                best_key    = key;
-                best_expert = expert;
+        for (int k = 0; k < top_k; ++k) {
+            float best_val    = 0.0f;
+            float best_key    = -INFINITY;
+            int   best_expert = n_expert;
+
+            FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+                const int expert = lane + i * NW;
+                if (expert < n_expert && ((used_mask >> i) & 1u) == 0u) {
+                    const float key = FC_topk_moe_pbias ? sel[i] : wt[i];
+                    if (best_expert == n_expert || key > best_key || (key == best_key && expert < best_expert)) {
+                        best_val    = wt[i];
+                        best_key    = key;
+                        best_expert = expert;
+                    }
+                }
             }
-        }
 
-        FOR_UNROLL (int mask = 16; mask > 0; mask >>= 1) {
-            const float val    = simd_shuffle_xor(best_val, mask);
-            const float key    = simd_shuffle_xor(best_key, mask);
-            const int   expert = simd_shuffle_xor(best_expert, mask);
-            if (key > best_key || (key == best_key && expert < best_expert)) {
-                best_val    = val;
-                best_key    = key;
-                best_expert = expert;
+            FOR_UNROLL (int mask = NW >> 1; mask > 0; mask >>= 1) {
+                const float val    = simd_shuffle_xor(best_val, mask);
+                const float key    = simd_shuffle_xor(best_key, mask);
+                const int   expert = simd_shuffle_xor(best_expert, mask);
+                if (expert < n_expert && (best_expert == n_expert || key > best_key || (key == best_key && expert < best_expert))) {
+                    best_val    = val;
+                    best_key    = key;
+                    best_expert = expert;
+                }
             }
-        }
 
-        if ((best_expert & 31) == lane) {
-            wt[best_expert / 32] = -INFINITY;
-            if (FC_topk_moe_pbias) {
-                sel[best_expert / 32] = -INFINITY;
+            if ((best_expert & (NW - 1)) == lane) {
+                used_mask |= (1u << (best_expert / NW));
             }
-        }
 
-        if ((k & 31) == lane) {
-            output_weights[k / 32] = best_val;
-        }
-
-        if ((best_expert & 31) == lane) {
-            ids_row[k] = best_expert;
+            if (k == lane) {
+                out_w = best_val;
+            }
+            if (lane == 0) {
+                ids_row[k] = best_expert;
+            }
             if (FC_topk_moe_with_norm) {
                 wt_sum += best_val;
             }
         }
-    }
 
-    if (FC_topk_moe_with_norm) {
-        wt_sum = simd_sum(wt_sum);
-        wt_sum = max(wt_sum, args.clamp) + args.bias;
-        const float inv = 1.0f / wt_sum;
-        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
-            output_weights[i] *= inv;
+        if (FC_topk_moe_with_norm) {
+            wt_sum = max(wt_sum, args.clamp) + args.bias;
+            out_w *= 1.0f / wt_sum;
+        }
+        if (lane < top_k) {
+            weights_row[lane] = out_w * args.scale;
+        }
+    } else {
+        const int n_out = (top_k + NW - 1) / NW;
+        float output_weights[MAX_PER_LANE];
+        FOR_UNROLL (int i = 0; i < n_out; ++i) {
+            output_weights[i] = 0.0f;
+        }
+
+        for (int k = 0; k < top_k; ++k) {
+            float best_val    = 0.0f;
+            float best_key    = -INFINITY;
+            int   best_expert = n_expert;
+
+            FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+                const int expert = lane + i * NW;
+                if (expert < n_expert && ((used_mask >> i) & 1u) == 0u) {
+                    const float key = FC_topk_moe_pbias ? sel[i] : wt[i];
+                    if (best_expert == n_expert || key > best_key || (key == best_key && expert < best_expert)) {
+                        best_val    = wt[i];
+                        best_key    = key;
+                        best_expert = expert;
+                    }
+                }
+            }
+
+            FOR_UNROLL (int mask = NW >> 1; mask > 0; mask >>= 1) {
+                const float val    = simd_shuffle_xor(best_val, mask);
+                const float key    = simd_shuffle_xor(best_key, mask);
+                const int   expert = simd_shuffle_xor(best_expert, mask);
+                if (expert < n_expert && (best_expert == n_expert || key > best_key || (key == best_key && expert < best_expert))) {
+                    best_val    = val;
+                    best_key    = key;
+                    best_expert = expert;
+                }
+            }
+
+            if ((best_expert & (NW - 1)) == lane) {
+                used_mask |= (1u << (best_expert / NW));
+            }
+
+            if ((k & (NW - 1)) == lane) {
+                const int oslot = k / NW;
+                FOR_UNROLL (int i = 0; i < n_out; ++i) {
+                    if (i == oslot) {
+                        output_weights[i] = best_val;
+                    }
+                }
+            }
+
+            if (lane == 0) {
+                ids_row[k] = best_expert;
+            }
+            if (FC_topk_moe_with_norm) {
+                wt_sum += best_val;
+            }
+        }
+
+        if (FC_topk_moe_with_norm) {
+            wt_sum = max(wt_sum, args.clamp) + args.bias;
+            const float inv = 1.0f / wt_sum;
+            FOR_UNROLL (int i = 0; i < n_out; ++i) {
+                output_weights[i] *= inv;
+            }
+        }
+
+        FOR_UNROLL (int i = 0; i < n_out; ++i) {
+            const int idx = i * NW + lane;
+            if (idx < top_k) {
+                weights_row[idx] = output_weights[i] * args.scale;
+            }
         }
     }
+}
 
-    FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
-        const int idx = i * 32 + lane;
-        if (idx < top_k) {
-            weights_row[idx] = output_weights[i] * args.scale;
-        }
-    }
+kernel void kernel_topk_moe_f32(
+        constant   ggml_metal_kargs_topk_moe & args,
+        device const char * src0,
+        device       float * weights,
+        device      int32_t * ids,
+        device const float * probs_bias,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    kernel_topk_moe_f32_impl<32, 32>(args, src0, weights, ids, probs_bias, tgpig, tiisg);
+}
+
+kernel void kernel_topk_moe_f32_w64(
+        constant   ggml_metal_kargs_topk_moe & args,
+        device const char * src0,
+        device       float * weights,
+        device      int32_t * ids,
+        device const float * probs_bias,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    kernel_topk_moe_f32_impl<64, 16>(args, src0, weights, ids, probs_bias, tgpig, tiisg);
 }
 
 // fused MoE expert weighting + reduction: weighted = sum(experts[e] * weights[e]).

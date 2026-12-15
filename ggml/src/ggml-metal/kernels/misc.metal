@@ -1460,3 +1460,5 @@ template [[host_name("kernel_control_gated_f16")]] kernel kernel_control_gated_f
 typedef decltype(kernel_control_gated<bfloat>) kernel_control_gated_bf16_t;
 template [[host_name("kernel_control_gated_bf16")]] kernel kernel_control_gated_bf16_t kernel_control_gated<bfloat>;
 #endif
+typedef decltype(kernel_control_gated<bf16e>) kernel_control_gated_bf16e_t;
+template [[host_name("kernel_control_gated_bf16e")]] kernel kernel_control_gated_bf16e_t kernel_control_gated<bf16e>;

@@ -96,6 +96,10 @@ static bool ggml_metal_bf16_manual(ggml_metal_library_t lib) {
     return !props->has_bfloat || (!props->has_simdgroup_mm && !off);
 }
 
+bool ggml_metal_library_bf16_manual(ggml_metal_library_t lib) {
+    return ggml_metal_bf16_manual(lib);
+}
+
 static const char * ggml_metal_tname(ggml_metal_library_t lib, ggml_type t) {
     if (t == GGML_TYPE_BF16 && ggml_metal_bf16_manual(lib)) {
         return "bf16e";
@@ -1432,11 +1436,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     }
 
     // attention matmuls read a permuted KV cache view and can exceed half range in the packed
-    // accumulator. nvfp4 weights carry unscaled UE4M3 values up to 5376 before the outer scale.
+    // accumulator. nvfp4 weights are prescaled by 2^-6 in the manual GEMM so they stay in half range.
     // bf16 weights already reach the tile as half, so they sum like f16.
     const bool acc_f32 = use_mm_manual &&
                          (!ggml_is_contiguous(op->src[0]) ||
-                          tsrc0 == GGML_TYPE_NVFP4 ||
+                          (tsrc0 == GGML_TYPE_NVFP4 && TOSH_ENV("TOSH_MM_NVFP4_ACC_F32") != nullptr) ||
                           ggml_get_op_params_i32(op, 1) == GGML_HINT_GRADIENT ||
                           (tsrc0 == GGML_TYPE_BF16 && TOSH_ENV("TOSH_MM_BF16_ACC_F32") != nullptr)) &&
                          TOSH_ENV("TOSH_MM_ACC_F32_DISABLE") == nullptr;
@@ -2248,7 +2252,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             nw = (int16_t) props->simd_width;
         }
         if (lut) {
-            smem = (size_t) nw*sizeof(float);
+            smem = (tsrc0 == GGML_TYPE_NVFP4 && w64) ? 0 : (size_t) nw*sizeof(float);
         }
     }
 
@@ -2433,11 +2437,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     // src1 prec [TAG_GGML_PREC]
     const bool amax = use_mm_manual && prec_f32;
 
-    // a rescaled src1 or unscaled nvfp4 weights still overflow the half partial sums, so those ops accumulate in float.
-    // bf16 weights already reach the tile as half/bfloat and sum like dense mul_mm.
+    // a rescaled src1 can overflow the half partial sums, so those ops accumulate in float.
+    // nvfp4 weights are prescaled by 2^-6 in the manual GEMM, and bf16 weights reach the tile as half.
     const bool acc_f32 = use_mm_manual &&
                          (!ggml_is_contiguous(op->src[0]) ||
-                          tsrc0 == GGML_TYPE_NVFP4 ||
+                          (tsrc0 == GGML_TYPE_NVFP4 && TOSH_ENV("TOSH_MM_NVFP4_ACC_F32") != nullptr) ||
                           amax ||
                           (tsrc0 == GGML_TYPE_BF16 && TOSH_ENV("TOSH_MM_BF16_ACC_F32") != nullptr)) &&
                          TOSH_ENV("TOSH_MM_ACC_F32_DISABLE") == nullptr;
@@ -2739,6 +2743,25 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     bool id_w64 = simd_width == 64 && TOSH_ENV("TOSH_MVID_W64_DISABLE") == nullptr;
     if (id_w64) {
         switch (tsrc0) {
+            case GGML_TYPE_BF16: {
+                const size_t align0 = 4 * ggml_type_size(tsrc0);
+                const bool aligned =
+                    ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->wave64_decode &&
+                    tsrc1 == GGML_TYPE_F32 &&
+                    ne00 >= 32 && ne00 % 4 == 0 &&
+                    op->src[0]->nb[0] == ggml_type_size(tsrc0) && op->src[1]->nb[0] == sizeof(float) &&
+                    op->src[0]->nb[1] % align0 == 0 &&
+                    (op->src[0]->ne[2] == 1 || op->src[0]->nb[2] % align0 == 0) &&
+                    op->src[1]->nb[1] % 16 == 0 &&
+                    (op->src[1]->ne[2] == 1 || op->src[1]->nb[2] % 16 == 0) &&
+                    ((uintptr_t) op->src[0]->data % align0 == 0) &&
+                    ((uintptr_t) op->src[1]->data % 16 == 0);
+                if (aligned) {
+                    nr0 = 2;
+                } else {
+                    id_w64 = false;
+                }
+            } break;
             case GGML_TYPE_Q4_0: nr0 = 4; break;
             case GGML_TYPE_Q4_1: nr0 = 4; break;
             case GGML_TYPE_Q8_0: nr0 = 4; break;
@@ -2812,7 +2835,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         else if (sr) { nw = (int16_t) props_id->simd_width; }
         else if (lut) {
             nw = (int16_t) props_id->simd_width;
-            smem = (size_t) nw*sizeof(float);
+            smem = (tsrc0 == GGML_TYPE_NVFP4 && id_w64) ? 0 : (size_t) nw*sizeof(float);
         }
     }
 
@@ -3105,11 +3128,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge(ggml
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe(
-        ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm, int32_t gating, bool pbias) {
+        ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm, int32_t gating, bool pbias, bool w64) {
     char base[256];
     char name[256];
 
-    snprintf(base, 256, "kernel_topk_moe_f32");
+    snprintf(base, 256, "kernel_topk_moe_f32%s", w64 ? "_w64" : "");
     snprintf(name, 256, "%s_n_expert=%d_top_k=%d_with_norm=%d_gating=%d_pbias=%d",
             base, n_expert, top_k, with_norm ? 1 : 0, gating, pbias ? 1 : 0);
 

@@ -4956,14 +4956,15 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                 (props_dev->has_simdgroup_reduction || props_dev->wave64_decode) &&
                 (w_f->type == GGML_TYPE_F32 ||
                  w_f->type == GGML_TYPE_F16 ||
-                 (w_f->type == GGML_TYPE_BF16 && props_dev->has_bfloat));
+                 w_f->type == GGML_TYPE_BF16);
             if (ok_type) {
                 ctx->count_fusions(fusion);
 
                 const char * kname =
                     w_f->type == GGML_TYPE_F32 ? "kernel_control_gated_f32" :
                     w_f->type == GGML_TYPE_F16 ? "kernel_control_gated_f16" :
-                                                 "kernel_control_gated_bf16";
+                    ggml_metal_library_bf16_manual(lib) ? "kernel_control_gated_bf16e" :
+                                                          "kernel_control_gated_bf16";
                 auto pipeline = ggml_metal_library_get_pipeline(lib, kname);
                 if (!pipeline.pipeline) {
                     pipeline = ggml_metal_library_compile_pipeline(lib, kname, kname, nullptr);
@@ -5004,7 +5005,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                 wt == GGML_TYPE_Q8_0 ? "q8_0" :
                 wt == GGML_TYPE_F32  ? "f32"  :
                 wt == GGML_TYPE_F16  ? "f16"  :
-                (props_dev->has_bfloat ? "bf16" : "bf16e");
+                (ggml_metal_library_bf16_manual(lib) ? "bf16e" : "bf16");
             const bool align = props_dev->needs_aligned_loads;
 
             char base[96], name[128];
@@ -6208,7 +6209,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 4);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale),      5);
         ggml_metal_encoder_set_bytes   (enc, (void *) &per_expert, sizeof(per_expert), 6);
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, 64 * sizeof(float), 0);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 0, 0);
         ggml_metal_encoder_dispatch_threadgroups(enc, (op->src[0]->ne[1] + nr0 - 1)/nr0, 1,
                 op->src[2]->ne[0]*op->src[2]->ne[1], 64, 1, 1);
 
@@ -6878,8 +6879,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         : props_dev->wave64_decode;
     // sparse attention (QSA / DeepSeek-V4): the mask already carries the selection, the
     // index kernel compacts it and the vec kernel walks the list instead of the whole cache
+    static const int amd_sparse_max_nq = []() {
+        const char * s = TOSH_ENV("TOSH_FA_AMD_SPARSE_MAX_NQ");
+        return s ? atoi(s) : 15;
+    }();
     const int amd_n_kv_max = ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op);
-    const bool amd_sparse  = amd_n_kv_max > 0 && ne01 == 1;
+    const bool amd_sparse  = amd_n_kv_max > 0 && ne01 <= amd_sparse_max_nq;
     const int amd_n_kv_pad = amd_sparse ? GGML_PAD(amd_n_kv_max, OP_FLASH_ATTN_EXT_VEC_NCPSG) : 0;
 
     if (props_dev->use_fa_amd && fa_amd_pipeline[0] != '\0' &&
@@ -7056,9 +7061,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             }
         }
 
-        // prefill goes to the tile kernel (K/V shared across 16 queries);
-        // decode keeps the per-query vec kernel
-        if (ne01 >= 16 && TOSH_ENV("TOSH_FA_TILE_DISABLE") == NULL) {
+        // prefill goes to the tile kernel (K/V shared across 16 queries on wave32, 8 on wave64);
+        // sparse queries stay on the compacted vec path since tile_amd walks the full cache
+        if (!amd_sparse && ne01 >= 16 && TOSH_ENV("TOSH_FA_TILE_DISABLE") == NULL) {
             char fa_tile_pipeline[80];
             if (ne20 != ne00) {
                 // MLA heads carry the value width in the name: 576/512 and 320/256
@@ -7152,14 +7157,15 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         }();
         const int64_t wg_dk64_min_kv = wg_dk64_env >= 0 ? wg_dk64_env
                                      : (props_dev->simd_width == 64 ? ggml_metal_fa_wg_dk64_min_kv_w64(ne02, ne12) : 0);
+        const int64_t wg_kv_eff = amd_sparse ? amd_n_kv_pad : ne11;
         const bool wg_dk64 = ne00 == 64 && ne20 == 64 && wg_dk128_width_ok &&
-                             wg_dk64_min_kv > 0 && ne11 >= wg_dk64_min_kv;
+                             wg_dk64_min_kv > 0 && wg_kv_eff >= wg_dk64_min_kv;
         const bool wg_dk128 = (ne00 == 128 && ne20 == 128 && wg_dk128_width_ok &&
-                               wg_dk128_min_kv > 0 && ne11 >= wg_dk128_min_kv) || wg_dk64;
+                               wg_dk128_min_kv > 0 && wg_kv_eff >= wg_dk128_min_kv) || wg_dk64;
         const int fa_amd_nwg =
             (wg_wide_head || wg_dk128) && ne01 == 1 &&
             (props_dev->simd_width == 32 || props_dev->simd_width == 64) &&
-            (wg_dk128 || ne11 >= 1024) &&
+            (wg_dk128 || wg_kv_eff >= 1024) &&
             TOSH_ENV("TOSH_FA_WG_DISABLE") == NULL ? 32 : 1;
 
         char fa_amd_wg_pipeline[96];
@@ -7202,18 +7208,6 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         }
 
         auto pipeline = ggml_metal_fa_amd_pipeline(lib, fa_amd_nwg > 1 ? fa_amd_wg_pipeline : fa_amd_pipeline);
-        // 32 KB of threadgroup memory (GCN 1.0) does not hold the 64-lane kernel; its twin
-        // with half the simdgroups does. TOSH_FA_AMD_LDS32=1 takes the twin on any wave64 card.
-        static const bool lds32_force = TOSH_ENV("TOSH_FA_AMD_LDS32") != NULL;
-        if ((!pipeline.pipeline || lds32_force) && props_dev->simd_width == 64) {
-            char lds_pipeline[112];
-            snprintf(lds_pipeline, sizeof(lds_pipeline), "%s_lds32", fa_amd_nwg > 1 ? fa_amd_wg_pipeline : fa_amd_pipeline);
-            auto lds = ggml_metal_fa_amd_pipeline(lib, lds_pipeline);
-            if (lds.pipeline) {
-                pipeline = lds;
-                fa_amd_nsg /= 2;
-            }
-        }
 
         // dispatching more threads than the pipeline admits hangs the GPU, and how many
         // it admits depends on the K type's dequant; fall through rather than risk it
@@ -9975,9 +9969,20 @@ static bool ggml_metal_tosh_topk_moe_delayed_fusion(ggml_metal_op_t ctx, int idx
 }
 
 int ggml_metal_op_tosh_topk_moe(ggml_metal_op_t ctx, int idx) {
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
     // unified memory keeps upstream's own router fusion
-    if (ggml_metal_device_get_props(ctx->dev)->has_unified_memory) {
+    if (props_dev->has_unified_memory) {
         return 0;
+    }
+
+    // on wave64, prefer the zero-barrier kernel_topk_moe_f32_w64 when TOPK_MOE matches
+    if (props_dev->simd_width == 64 && ctx->node(idx)->op == GGML_OP_SOFT_MAX &&
+        ctx->use_fusion() && TOSH_ENV("TOSH_TOPK_MOE_W64_DISABLE") == nullptr) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_MOE) {
+            return 0;
+        }
     }
 
     ggml_metal_tosh_topk_moe_plan plan;
@@ -10279,7 +10284,9 @@ static void ggml_metal_op_top_k_radix(ggml_metal_op_t ctx, int idx) {
     auto pipeline = ggml_metal_library_get_pipeline_top_k_radix(lib, op);
 
     // one workgroup per row; radix-select the k-th largest value
-    const int nth = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    const int sw = ggml_metal_device_get_props(ctx->dev)->simd_width;
+    int nth = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    nth = std::max(sw, (nth / sw) * sw);
 
     ggml_metal_kargs_top_k args = {
         /*.ne00  =*/ ne00,
@@ -10372,8 +10379,11 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
         /*.scale =*/ scale,
     };
 
+    const bool w64 = ggml_metal_device_get_props(ctx->dev)->simd_width == 64 &&
+                     TOSH_ENV("TOSH_TOPK_MOE_W64_DISABLE") == nullptr;
+
     auto pipeline = ggml_metal_library_get_pipeline_topk_moe(lib, (int32_t) n_expert, (int32_t) n_expert_used,
-            with_norm, gating, prob_bias != nullptr);
+            with_norm, gating, prob_bias != nullptr, w64);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -10382,7 +10392,7 @@ int ggml_metal_op_topk_moe(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids),     3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(prob_bias ? prob_bias : logits), 4);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) n_tokens, 1, 1, 32, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) n_tokens, 1, 1, w64 ? 64 : 32, 1, 1);
 
     ctx->count_fusions(fusion);
 
@@ -10443,10 +10453,33 @@ static int ggml_metal_op_top_k_bitonic_ncols_thold(void) {
 bool ggml_metal_op_top_k_use_radix(const ggml_tensor * op, int simd_width) {
     GGML_ASSERT(op->op == GGML_OP_TOP_K);
 
-    const int ncols = op->src[0]->ne[0];
+    const int64_t ncols = op->src[0]->ne[0];
+    const int64_t nrows = ggml_nrows(op->src[0]);
+    const int64_t top_k = op->ne[0];
 
-    // the radix kernel counts in 32-lane warps, which a 64-lane simdgroup merges
-    return simd_width == 32 && ncols > ggml_metal_op_top_k_bitonic_ncols_thold();
+    if (ncols <= ggml_metal_op_top_k_bitonic_ncols_thold()) {
+        return false;
+    }
+
+    if (simd_width == 32) {
+        return true;
+    }
+
+    if (simd_width == 64) {
+        if (TOSH_ENV("TOSH_TOP_K_RADIX_W64_DISABLE") != nullptr) {
+            return false;
+        }
+        if (TOSH_ENV("TOSH_TOP_K_RADIX_W64_FORCE") != nullptr) {
+            return true;
+        }
+        // single-TG radix uses 1/64 CUs on Vega, so bitonic wins for 1-2 long rows with small k
+        if (nrows <= 2 && top_k <= 128 && ncols >= 32768) {
+            return false;
+        }
+        return true;
+    }
+
+    return false;
 }
 
 size_t ggml_metal_op_top_k_extra(const ggml_tensor * op, int simd_width) {

@@ -3892,8 +3892,24 @@ kernel void kernel_mul_mv_mxfp4_f32_w64(
     kernel_mul_mv_mxfp4_f32_w64_impl<N_R0_MXFP4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// UE4M3 scale folded with 2^14 to undo the 2^-14 scale of packed fp16 E2M1 decode
+static inline float ue4m3_to_fp32_s14(uint8_t x) {
+    if (x == 0x7F) {
+        return 0.0f;
+    }
+    const int e = (x >> 3) & 0xF;
+    const int m = x & 0x7;
+    return e == 0 ? m * 32.0f : as_type<float>((uint32_t) (((e + 134) << 23) | (m << 20)));
+}
+
+// decode low nibbles of bytes 0 and 2 of w into fp16 (scaled by 2^-14) without LDS
+static inline float2 e2m1_pk2(uint32_t w) {
+    const uint32_t h = ((w & 0x00080008u) << 12) | ((w & 0x00070007u) << 9);
+    return float2(as_type<half2>(h));
+}
+
 // NVFP4: 64-weight block with 4 UE4M3 scales (16 weights each) and 32 packed bytes (36 bytes total, 4-byte aligned).
-// 8 lanes cover one block (1 aligned word = 8 weights per lane), using LDS LUT broadcast.
+// 8 lanes cover one block (1 aligned word = 8 weights per lane), decoded via VALU without LDS.
 template<int NR0, typename args_t>
 void kernel_mul_mv_nvfp4_f32_w64_impl(
         args_t args,
@@ -3905,11 +3921,7 @@ void kernel_mul_mv_nvfp4_f32_w64_impl(
         ushort tiisg,
         ushort sgitg) {
     const short NSG = FC_mul_mv_nsg;
-
-    threadgroup float * shmem_f32 = (threadgroup float *) shmem;
-
-    shmem_f32[tiisg] = kvalues_mxfp4_f[tiisg & 15];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    (void) shmem;
 
     const int r0 = tgpig.x;
     const int r1 = tgpig.y;
@@ -3957,14 +3969,11 @@ void kernel_mul_mv_nvfp4_f32_w64_impl(
         FOR_UNROLL (short row = 0; row < NR0; row++) {
             device const block_nvfp4 & xb = x[row_off[row] + ib];
             const uint32_t w = *(device const uint32_t *) (xb.qs + 4*(int)hl);
-            const uchar4 lo = as_type<uchar4>( w       & 0x0f0f0f0fu);
-            const uchar4 hi = as_type<uchar4>((w >> 4) & 0x0f0f0f0fu);
-
-            const float4 qf1 = float4(shmem_f32[lo.x], shmem_f32[lo.y], shmem_f32[lo.z], shmem_f32[lo.w]);
-            const float4 qf2 = float4(shmem_f32[hi.x], shmem_f32[hi.y], shmem_f32[hi.z], shmem_f32[hi.w]);
-
-            const float4 acc = yl[0] * qf1 + yl[1] * qf2;
-            sumf[row] += ue4m3_to_fp32(xb.d[(int) sb]) * ((acc[0] + acc[1]) + (acc[2] + acc[3]));
+            const float2 acc2 = float2(yl[0].x, yl[0].z) * e2m1_pk2(w)
+                              + float2(yl[0].y, yl[0].w) * e2m1_pk2(w >> 8)
+                              + float2(yl[1].x, yl[1].z) * e2m1_pk2(w >> 4)
+                              + float2(yl[1].y, yl[1].w) * e2m1_pk2(w >> 12);
+            sumf[row] += ue4m3_to_fp32_s14(xb.d[(int) sb]) * (acc2.x + acc2.y);
         }
 
         yb += NG * QK_NVFP4;
@@ -4017,9 +4026,7 @@ kernel void kernel_mul_mv_id_nvfp4_f32_w64_s(
         return;
     }
 
-    threadgroup float * shmem_f32 = (threadgroup float *) shmem;
-    shmem_f32[tiisg] = kvalues_mxfp4_f[tiisg & 15];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    (void) shmem;
 
     if (first_row >= args.ne01) {
         return;
@@ -4056,14 +4063,11 @@ kernel void kernel_mul_mv_id_nvfp4_f32_w64_s(
         FOR_UNROLL (short row = 0; row < NR0; row++) {
             device const block_nvfp4 & xb = x[row_off[row] + ib];
             const uint32_t w = *(device const uint32_t *) (xb.qs + 4 * (int) hl);
-            const uchar4 lo = as_type<uchar4>( w       & 0x0f0f0f0fu);
-            const uchar4 hi = as_type<uchar4>((w >> 4) & 0x0f0f0f0fu);
-
-            const float4 qf1 = float4(shmem_f32[lo.x], shmem_f32[lo.y], shmem_f32[lo.z], shmem_f32[lo.w]);
-            const float4 qf2 = float4(shmem_f32[hi.x], shmem_f32[hi.y], shmem_f32[hi.z], shmem_f32[hi.w]);
-
-            const float4 acc = yl[0] * qf1 + yl[1] * qf2;
-            sumf[row] += ue4m3_to_fp32(xb.d[(int) sb]) * ((acc[0] + acc[1]) + (acc[2] + acc[3]));
+            const float2 acc2 = float2(yl[0].x, yl[0].z) * e2m1_pk2(w)
+                              + float2(yl[0].y, yl[0].w) * e2m1_pk2(w >> 8)
+                              + float2(yl[1].x, yl[1].z) * e2m1_pk2(w >> 4)
+                              + float2(yl[1].y, yl[1].w) * e2m1_pk2(w >> 12);
+            sumf[row] += ue4m3_to_fp32_s14(xb.d[(int) sb]) * (acc2.x + acc2.y);
         }
 
         yb += NG * QK_NVFP4;
@@ -8558,7 +8562,7 @@ template [[host_name("kernel_mul_mv_id_q1_0_f32_w64")]] kernel kernel_mul_mv_id_
 template [[host_name("kernel_mul_mv_id_q2_0_f32_w64")]] kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_q2_0_f32_w64_impl<N_R0_Q2_0>>>;
 
 // Coalesced wave64 mat-vec for F32/F16/BF16 (ne00 % 4 == 0, 1 vec4 per lane = 256 elements per wave iter)
-template<typename T0, short NR0, typename args_t>
+template<typename T0, short NR0, typename args_t = ggml_metal_kargs_mul_mv>
 void kernel_mul_mv_t_f32_w64_impl(
         args_t args,
         device const char * src0,
@@ -8695,6 +8699,11 @@ DECL_MV_T_F32_W64(f16, half)
 DECL_MV_T_F32_W64(bf16, bfloat)
 #endif
 DECL_MV_T_F32_W64(bf16e, bf16e)
+
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_mul_mv_id_bf16_f32_w64")]]     kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_t_f32_w64_impl<bfloat, 2>>>;
+#endif
+template [[host_name("kernel_mul_mv_id_bf16e_f32_w64")]]    kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_t_f32_w64_impl<bf16e, 2>>>;
 
 // Multi-projection wave64 mat-vec: 2..4 projections sharing src1 in one grid
 [[host_name("kernel_mul_mv_multi_q8_0_f32_w64")]]

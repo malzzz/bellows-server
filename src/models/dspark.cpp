@@ -317,7 +317,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
         ggml_tensor * ids_f  = ggml_cast(ctx0, ids, GGML_TYPE_F32);
         ggml_tensor * drawn  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids_f, 1, n_cand, n_blocks), idx), 1, n_blocks);
-        ggml_tensor * argmax = ggml_reshape_2d(ctx0, ggml_cast(ctx0, ggml_argmax(ctx0, col), GGML_TYPE_F32), 1, n_blocks);
+        // ids is already sorted descending by logit, so index 0 is the argmax
+        ggml_tensor * argmax = ggml_view_2d(ctx0, ids_f, 1, n_blocks, ids_f->nb[1], 0);
+        if (!ggml_is_contiguous(argmax)) {
+            argmax = ggml_cont(ctx0, argmax);
+        }
 
         // greedy keeps the exact argmax
         ggml_tensor * tok = ggml_add(ctx0, drawn, ggml_mul(ctx0, is_greedy, ggml_sub(ctx0, argmax, drawn)));

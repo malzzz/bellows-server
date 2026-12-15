@@ -36,19 +36,17 @@ kernel void kernel_flash_attn_ext_vec_amd(
     constexpr short NCV  = (DV4 + SUBW - 1)/SUBW;
     constexpr short NCK  = (DK4 + SUBW - 1)/SUBW;
     constexpr short NG   = NSG*RPS;
-    constexpr short GPL  = (NG + NW - 1)/NW;
+    constexpr short GPL  = (NSG + NW - 1)/NW;
     // NSG (simdgroups per threadgroup) is a template parameter, kept in sync with
-    // the host dispatch. More simdgroups split the KV stream into shorter serial
-    // loops, which is a large decode win at depth; it is chosen per head dim so
-    // the sh_acc threadgroup buffer (NSG*DV4 float4) stays at 16 KiB: 32 for
-    // DK=128, 16 for DK=256.
+    // the host dispatch. In-wave RPS merge shrinks sh_acc to NSG*DV4 float4 (<= 20 KiB),
+    // raising CU occupancy to 2-4 threadgroups/CU and fitting in 32 KiB LDS without _lds32.
 
     // padded so the merge below, which reads down a column with the lane as the
     // simdgroup index, does not land every lane on the same bank
     constexpr short SAS = DV4 + 1;
-    threadgroup float4 sh_acc[NG*SAS];
-    threadgroup float  sh_m[NG];
-    threadgroup float  sh_s[NG];
+    threadgroup float4 sh_acc[NSG*SAS];
+    threadgroup float  sh_m[NSG];
+    threadgroup float  sh_s[NSG];
 
     const int iq1 = tgpig[0];              // query token
     const int iq2 = tgpig[1];              // query head
@@ -83,7 +81,6 @@ kernel void kernel_flash_attn_ext_vec_amd(
 
     const short sub  = tiisg/SUBW;
     const short lch  = tiisg%SUBW;
-    const short gidx = sgitg*RPS + sub;
 
     float4 myq[NCK];  // this lane's slice(s) of the query
     for (short c = 0; c < NCK; ++c) {
@@ -106,9 +103,9 @@ kernel void kernel_flash_attn_ext_vec_amd(
 
         // no early-out: the sub-groups of a simdgroup sit on different rows, so the
         // skip is not uniform and the shuffle reduction below would diverge
-        const float mv = (has_sparse && i11 < 0) ? -MAXHALF
-                       : (args.has_mask ? (float) pm[i11] : 0.0f);
-        const bool  msk = mv <= -1e30f;
+        const float mv  = (has_sparse && i11 < 0) ? -INFINITY
+                        : (args.has_mask ? (float) pm[i11] : 0.0f);
+        const bool  msk = (has_sparse && i11 < 0) || mv <= -1e30f;
         if (RPS == 1 && msk) {
             continue;
         }
@@ -156,25 +153,44 @@ kernel void kernel_flash_attn_ext_vec_amd(
         m = nm;
     }
 
-    // publish this simdgroup's partials (acc, m, s) and merge in simdgroup 0
-    for (short c = 0; c < NCV; ++c) {
-        const short ch = lch + c*SUBW;
-        if (ch < DV4) {
-            sh_acc[gidx*SAS + ch] = acc[c];
+    // merge RPS sub-groups inside each simdgroup so LDS holds only NSG partials
+    if (RPS > 1) {
+        for (ushort o = SUBW; o < NW; o <<= 1) {
+            const float mo = simd_shuffle_xor(m, o);
+            const float so = simd_shuffle_xor(s, o);
+            const float nm = max(m, mo);
+            const float ca = exp(m  - nm);
+            const float cb = exp(mo - nm);
+            for (short c = 0; c < NCV; ++c) {
+                const float4 ao = simd_shuffle_xor(acc[c], o);
+                acc[c] = acc[c]*ca + ao*cb;
+            }
+            s = s*ca + so*cb;
+            m = nm;
         }
     }
-    if (lch == 0) {
-        sh_m[gidx] = m;
-        sh_s[gidx] = s;
+
+    // publish this simdgroup's merged partial (acc, m, s)
+    if (sub == 0) {
+        for (short c = 0; c < NCV; ++c) {
+            const short ch = lch + c*SUBW;
+            if (ch < DV4) {
+                sh_acc[sgitg*SAS + ch] = acc[c];
+            }
+        }
+        if (lch == 0) {
+            sh_m[sgitg] = m;
+            sh_s[sgitg] = s;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // lane g carries group g's (m, s), so the merge is two simd reductions and every
+    // lane g carries simdgroup g's (m, s), so the merge is two simd reductions and every
     // simdgroup takes a slice, instead of simdgroup 0 walking NSG entries alone
     float lm = -FLT_MAX/2;
     for (short r = 0; r < GPL; ++r) {
         const short g = tiisg*GPL + r;
-        if (g < NG) {
+        if (g < NSG) {
             lm = max(lm, sh_m[g]);
         }
     }
@@ -184,8 +200,8 @@ kernel void kernel_flash_attn_ext_vec_amd(
     float den = 0.0f;
     for (short r = 0; r < GPL; ++r) {
         const short g = tiisg*GPL + r;
-        fr[r] = g < NG ? exp(sh_m[g] - gm) : 0.0f;
-        den  += g < NG ? fr[r]*sh_s[g] : 0.0f;
+        fr[r] = g < NSG ? exp(sh_m[g] - gm) : 0.0f;
+        den  += g < NSG ? fr[r]*sh_s[g] : 0.0f;
     }
     den = simd_sum(den);
 
@@ -208,7 +224,7 @@ kernel void kernel_flash_attn_ext_vec_amd(
             float4 v = 0.0f;
             for (short r = 0; r < GPL; ++r) {
                 const short g = tiisg*GPL + r;
-                if (g < NG) {
+                if (g < NSG) {
                     v += fr[r]*sh_acc[g*SAS + i];
                 }
             }
@@ -229,7 +245,7 @@ kernel void kernel_flash_attn_ext_vec_amd(
             float4 v = 0.0f;
             for (short r = 0; r < GPL; ++r) {
                 const short g = tiisg*GPL + r;
-                if (g < NG) {
+                if (g < NSG) {
                     v += fr[r]*sh_acc[g*SAS + i];
                 }
             }
@@ -337,29 +353,6 @@ template [[host_name("kernel_flash_attn_ext_vec_amd_dk" #dk "_" nm "_w64_wg32")]
 FA_AMD_PAIR_W64("kf16_vf16",   half4,      1, dequantize_f16_t4,  half4,      1, dequantize_f16_t4)
 FA_AMD_PAIR_W64("kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
 
-// sh_acc needs about 33 KB on 64 lanes, over the 32 KB a GCN 1.0 threadgroup gets; these
-// twins halve the simdgroups and the host falls back to them when the full one is refused
-#define FA_AMD_INST_W64_LDS(dk, nsg, subw, nm, kt, nkk, dkf, vt, nkv, dvf) \
-template [[host_name("kernel_flash_attn_ext_vec_amd_dk" #dk "_" nm "_w64_lds32")]] kernel flash_attn_ext_vec_amd_t \
-    kernel_flash_attn_ext_vec_amd<dk, nsg/2, kt, nkk, dkf, vt, nkv, dvf, 64, 1, subw>; \
-template [[host_name("kernel_flash_attn_ext_vec_amd_dk" #dk "_" nm "_w64_wg32_lds32")]] kernel flash_attn_ext_vec_amd_t \
-    kernel_flash_attn_ext_vec_amd<dk, nsg/2, kt, nkk, dkf, vt, nkv, dvf, 64, 32, subw>;
-#define FA_AMD_PAIR_W64_LDS(nm, kt, nkk, dkf, vt, nkv, dvf) \
-    FA_AMD_INST_W64_LDS( 64, 16,  8, nm, kt, nkk, dkf, vt, nkv, dvf) \
-    FA_AMD_INST_W64_LDS(128,  8,  8, nm, kt, nkk, dkf, vt, nkv, dvf) \
-    FA_AMD_INST_W64_LDS(256,  8, 16, nm, kt, nkk, dkf, vt, nkv, dvf) \
-    FA_AMD_INST_W64_LDS(512,  8, 32, nm, kt, nkk, dkf, vt, nkv, dvf)
-FA_AMD_PAIR_W64_LDS("kf16_vf16",   half4,      1, dequantize_f16_t4,  half4,      1, dequantize_f16_t4)
-FA_AMD_PAIR_W64_LDS("kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
-FA_AMD_PAIR_W64_LDS("kq8_0_vf16",  block_q8_0, 8, dequantize_q8_0_t4_h2, half4,      1, dequantize_f16_t4)
-FA_AMD_PAIR_W64_LDS("kq4_0_vf16",  block_q4_0, 8, dequantize_q4_0_t4, half4,      1, dequantize_f16_t4)
-FA_AMD_PAIR_W64_LDS("kq4_0_vq4_0", block_q4_0, 8, dequantize_q4_0_t4, block_q4_0, 8, dequantize_q4_0_t4)
-FA_AMD_PAIR_W64_LDS("kf16_vq8_0",  half4,      1, dequantize_f16_t4,  block_q8_0, 8, dequantize_q8_0_t4_h2)
-FA_AMD_PAIR_W64_LDS("kf16_vq4_0",  half4,      1, dequantize_f16_t4,  block_q4_0, 8, dequantize_q4_0_t4)
-FA_AMD_PAIR_W64_LDS("kq8_0_vq4_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q4_0, 8, dequantize_q4_0_t4)
-FA_AMD_PAIR_W64_LDS("kq4_0_vq8_0", block_q4_0, 8, dequantize_q4_0_t4, block_q8_0, 8, dequantize_q8_0_t4_h2)
-#undef FA_AMD_PAIR_W64_LDS
-
 // DK=72 (vision towers: qwen3vl_merger and SigLIP are 1152/16). f16 only: 72 is
 // not a multiple of the 32-element quant block, so quantized K/V cannot occur.
 // DV4=18 is not a power of two, so the auto subw would break the shuffle reduction;
@@ -423,8 +416,7 @@ FA_AMD_TURBO("kturbo2_vq4_0", block_turbo2_0, 32, dequantize_turbo2_0_t4, block_
 FA_AMD_TURBO("kturbo3_vq4_0", block_turbo3_0, 32, dequantize_turbo3_0_t4, block_q4_0, 8, dequantize_q4_0_t4)
 FA_AMD_TURBO("kturbo4_vq4_0", block_turbo4_0, 32, dequantize_turbo4_0_t4, block_q4_0, 8, dequantize_q4_0_t4)
 #undef FA_AMD_TURBO
-// wave64 (GCN/Vega) parity; nsg=8. Untested on real hardware.
-// The 32 KB twins skip dk384, which fits as is, and dk640 has no split kernel to pair with.
+// wave64 (GCN/Vega) parity; nsg=8.
 #define FA_AMD_TURBO_W64(nm, kt, nkk, dkf, vt, nkv, dvf) \
     FA_AMD_INST_W64_S(128, 8,  8, nm, kt, nkk, dkf, vt, nkv, dvf) \
     FA_AMD_INST_W64_WG(128, 8, 8, nm, kt, nkk, dkf, vt, nkv, dvf) \
@@ -433,12 +425,7 @@ FA_AMD_TURBO("kturbo4_vq4_0", block_turbo4_0, 32, dequantize_turbo4_0_t4, block_
     FA_AMD_INST_W64_S(384, 8, 32, nm, kt, nkk, dkf, vt, nkv, dvf) \
     FA_AMD_INST_W64_WG(512, 8, 32, nm, kt, nkk, dkf, vt, nkv, dvf) \
     FA_AMD_INST_W64_S(512, 8, 32, nm, kt, nkk, dkf, vt, nkv, dvf) \
-    FA_AMD_INST_W64_S(640, 8, 32, nm, kt, nkk, dkf, vt, nkv, dvf) \
-    FA_AMD_INST_W64_LDS(128, 8,  8, nm, kt, nkk, dkf, vt, nkv, dvf) \
-    FA_AMD_INST_W64_LDS(256, 8, 16, nm, kt, nkk, dkf, vt, nkv, dvf) \
-    FA_AMD_INST_W64_LDS(512, 8, 32, nm, kt, nkk, dkf, vt, nkv, dvf) \
-template [[host_name("kernel_flash_attn_ext_vec_amd_dk640_" nm "_w64_lds32")]] kernel flash_attn_ext_vec_amd_t \
-    kernel_flash_attn_ext_vec_amd<640, 4, kt, nkk, dkf, vt, nkv, dvf, 64, 1, 32>;
+    FA_AMD_INST_W64_S(640, 8, 32, nm, kt, nkk, dkf, vt, nkv, dvf)
 FA_AMD_TURBO_W64("kq8_0_vturbo2", block_q8_0, 8, dequantize_q8_0_t4_h2, block_turbo2_0, 32, dequantize_turbo2_0_t4)
 FA_AMD_TURBO_W64("kq8_0_vturbo3", block_q8_0, 8, dequantize_q8_0_t4_h2, block_turbo3_0, 32, dequantize_turbo3_0_t4)
 FA_AMD_TURBO_W64("kq8_0_vturbo4", block_q8_0, 8, dequantize_q8_0_t4_h2, block_turbo4_0, 32, dequantize_turbo4_0_t4)
@@ -467,7 +454,6 @@ FA_AMD_TURBO_W64("kturbo2_vq4_0", block_turbo2_0, 32, dequantize_turbo2_0_t4, bl
 FA_AMD_TURBO_W64("kturbo3_vq4_0", block_turbo3_0, 32, dequantize_turbo3_0_t4, block_q4_0, 8, dequantize_q4_0_t4)
 FA_AMD_TURBO_W64("kturbo4_vq4_0", block_turbo4_0, 32, dequantize_turbo4_0_t4, block_q4_0, 8, dequantize_q4_0_t4)
 #undef FA_AMD_TURBO_W64
-#undef FA_AMD_INST_W64_LDS
 
 #undef FA_AMD_INST_W64
 #undef FA_AMD_INST_W64_S
@@ -880,9 +866,9 @@ kernel void kernel_flash_attn_ext_pf_amd(
             for (short rr = 0; rr < NQR; ++rr) {
                 for (short cc = 0; cc < NKC; ++cc) {
                     const short col = kg + 16*cc;
-                    const half x = j0 + col < args.ne11 ? pmr[rr][j0 + col] : (half) -MAXHALF;
+                    const half x = j0 + col < args.ne11 ? pmr[rr][j0 + col] : (half) -INFINITY;
                     mv[rr][cc] = x;
-                    any = max(any, (float) x > -1e30f ? 1.0f : 0.0f);
+                    any = max(any, (j0 + col < args.ne11 && (float) x > -1e30f) ? 1.0f : 0.0f);
                 }
             }
         }

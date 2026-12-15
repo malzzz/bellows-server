@@ -42,6 +42,7 @@ kernel void kernel_flash_attn_ext_pf_amd_w64(
     threadgroup half sq [BQ*SQS];
     threadgroup half skv[SKV];     // K rows first, then V transposed over the same memory
     threadgroup half sp [BQ*SVS];  // softmax weights
+    threadgroup int  sh_any[3];    // ring-buffered tile occupancy flag for empty-tile skip
 
     const short kg = tiitg % LG;
     const short qg = tiitg / LG;
@@ -90,22 +91,47 @@ kernel void kernel_flash_attn_ext_pf_amd_w64(
         }
     }
 
-    for (int j0 = 0; j0 < args.ne11; j0 += BK) {
+    if (args.has_mask) {
+        if (tiitg == 0) {
+            sh_any[0] = 0;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
-        // mask and K read together so their loads overlap
+    for (int j0 = 0, slot = 0; j0 < args.ne11; j0 += BK, slot = (slot == 2 ? 0 : slot + 1)) {
+        // check mask before loading K/V so fully masked tiles (causal upper triangle, SWA) skip both
         half  mv[NQR][NKC];
         float any = 1.0f;
         if (args.has_mask) {
+            const int next_slot = slot == 2 ? 0 : slot + 1;
             any = 0.0f;
             for (short rr = 0; rr < NQR; ++rr) {
+                const int jq = iq1 + qg + NQG*rr;
+                const bool valid_q = jq < args.ne01;
                 for (short cc = 0; cc < NKC; ++cc) {
                     const short col = kg + LG*cc;
-                    const half x = j0 + col < args.ne11 ? pmr[rr][j0 + col] : (half) -MAXHALF;
+                    const half x = j0 + col < args.ne11 ? pmr[rr][j0 + col] : (half) -INFINITY;
                     mv[rr][cc] = x;
-                    any = max(any, (float) x > -1e30f ? 1.0f : 0.0f);
+                    if (valid_q && j0 + col < args.ne11 && (float) x > -1e30f) {
+                        any = 1.0f;
+                    }
                 }
             }
+            for (ushort o = 1; o < LG; o <<= 1) {
+                any = max(any, simd_shuffle_xor(any, o));
+            }
+            if (kg == 0 && any > 0.0f) {
+                sh_any[slot] = 1;
+            }
+            if (tiitg == 0) {
+                sh_any[next_slot] = 0;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sh_any[slot] == 0) {
+                continue;
+            }
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
         for (short c = tiitg; c < BK*DK4; c += NT) {
@@ -120,10 +146,6 @@ kernel void kernel_flash_attn_ext_pf_amd_w64(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // skip is per query group; the loads and barriers below stay uniform
-        for (ushort o = 1; o < LG; o <<= 1) {
-            any = max(any, simd_shuffle_xor(any, o));
-        }
         if (any > 0.0f) {
 
         float sc[NQR][NKC];

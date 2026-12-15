@@ -563,6 +563,40 @@ void dequantize_nvfp4(device const block_nvfp4 * xb, short il, thread type4x4 & 
     reg = (type4x4) reg_f;
 }
 
+// prescaled by 2^-6 so max UE4M3*E2M1 (448*6 = 2688 -> 42) stays in half range during manual GEMM accumulation
+template <typename type4x4>
+void dequantize_nvfp4_s6(device const block_nvfp4 * xb, short il, thread type4x4 & reg) {
+    device const uint32_t * q32 = (device const uint32_t *) (xb->qs + 8*(int)il);
+    const uint32_t w0 = q32[0];
+    const uint32_t w1 = q32[1];
+
+    const float d = ue4m3_to_fp32(xb->d[(int) il]) * 0.015625f;
+
+    float4x4 reg_f;
+
+    reg_f[0][0] = d * kvalues_mxfp4_f[(w0      ) & 0x0F];
+    reg_f[0][1] = d * kvalues_mxfp4_f[(w0 >>  8) & 0x0F];
+    reg_f[0][2] = d * kvalues_mxfp4_f[(w0 >> 16) & 0x0F];
+    reg_f[0][3] = d * kvalues_mxfp4_f[(w0 >> 24) & 0x0F];
+
+    reg_f[1][0] = d * kvalues_mxfp4_f[(w1      ) & 0x0F];
+    reg_f[1][1] = d * kvalues_mxfp4_f[(w1 >>  8) & 0x0F];
+    reg_f[1][2] = d * kvalues_mxfp4_f[(w1 >> 16) & 0x0F];
+    reg_f[1][3] = d * kvalues_mxfp4_f[(w1 >> 24) & 0x0F];
+
+    reg_f[2][0] = d * kvalues_mxfp4_f[(w0 >>  4) & 0x0F];
+    reg_f[2][1] = d * kvalues_mxfp4_f[(w0 >> 12) & 0x0F];
+    reg_f[2][2] = d * kvalues_mxfp4_f[(w0 >> 20) & 0x0F];
+    reg_f[2][3] = d * kvalues_mxfp4_f[(w0 >> 28) & 0x0F];
+
+    reg_f[3][0] = d * kvalues_mxfp4_f[(w1 >>  4) & 0x0F];
+    reg_f[3][1] = d * kvalues_mxfp4_f[(w1 >> 12) & 0x0F];
+    reg_f[3][2] = d * kvalues_mxfp4_f[(w1 >> 20) & 0x0F];
+    reg_f[3][3] = d * kvalues_mxfp4_f[(w1 >> 28) & 0x0F];
+
+    reg = (type4x4) reg_f;
+}
+
 template <typename type4>
 void dequantize_nvfp4_t4(device const block_nvfp4 * xb, short il, thread type4 & reg) {
     const short s   = il/4; // sub-block
@@ -775,7 +809,7 @@ constexpr bool has_dequantize_words() {
     return is_same<block_q, block_q8_0>::value || is_same<block_q, block_q4_0>::value ||
            is_same<block_q, block_q4_1>::value || is_same<block_q, block_q2_K>::value ||
            is_same<block_q, block_q5_0>::value || is_same<block_q, block_q5_1>::value ||
-           is_same<block_q, block_mxfp4>::value;
+           is_same<block_q, block_mxfp4>::value || is_same<block_q, block_nvfp4>::value;
 }
 
 // 16 bytes on a 4-byte boundary
@@ -977,6 +1011,11 @@ void dequantize_words(device const block_mxfp4 * xb, short il, thread type4x4 & 
     }
 
     reg = (type4x4) reg_f;
+}
+
+template <typename type4x4>
+void dequantize_words(device const block_nvfp4 * xb, short il, thread type4x4 & reg) {
+    dequantize_nvfp4_s6(xb, il, reg);
 }
 
 template <typename type4x4>
