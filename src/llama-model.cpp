@@ -1958,8 +1958,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
     }
 
-    const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+    // split across physical weight layers so virtual loop cache slots co-locate with their weights
+    const int n_phys = n_layer_physical();
+    const int i_gpu_start = std::max(n_phys + 1 - n_gpu_layers, 0);
+    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_phys + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
@@ -1976,14 +1978,113 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // there is very little benefit to offloading the input layer, so always keep it on the CPU
     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
 
-    // assign the repeating layers to the devices according to the splits
+    // assign the physical layers to the devices according to the splits
     pimpl->dev_layer.resize(n_layer_all);
-    for (int il = 0; il < n_layer_all; ++il) {
-        pimpl->dev_layer[il] = get_layer_buft_list(il);
+    int core_start = 0;
+    int core_end   = 0;
+    bool used_loop_split = false;
+    if (loop_core_range(core_start, core_end) &&
+        params.split_mode == LLAMA_SPLIT_MODE_LAYER &&
+        n_devices() >= 2 &&
+        act_gpu_layers > 0 &&
+        core_start >= i_gpu_start &&
+        core_start < core_end &&
+        core_end <= n_phys &&
+        core_end <= i_gpu_start + act_gpu_layers) {
+        const int core_len = core_end - core_start;
+        size_t d_core = 0;
+        float share_core = splits[0];
+        for (size_t d = 1; d < n_devices(); ++d) {
+            const float sh = splits[d] - splits[d - 1];
+            if (sh > share_core) {
+                share_core = sh;
+                d_core = d;
+            }
+        }
+        const float other_sum = 1.0f - share_core;
+        if (other_sum > 0.0f && share_core >= (float) core_len / (float) act_gpu_layers * 0.85f) {
+            // keep the looped core contiguous on one GPU to avoid repeated cross-GPU transfers across passes
+            used_loop_split = true;
+            auto * core_dev = devices.at(d_core).dev;
+            const llama_model::impl::layer_dev core_ld = { core_dev, &pimpl->gpu_buft_list.at(core_dev) };
+
+            // expand the contiguous core range when d_core's split share exceeds core_len
+            const int i_gpu_end = i_gpu_start + act_gpu_layers;
+            int c0 = core_start;
+            int c1 = core_end;
+            int extra = std::max(0, (int) std::floor(share_core * (float) act_gpu_layers) - core_len);
+            if (d_core == 0) {
+                const int d0 = std::min(extra, c0 - i_gpu_start);
+                c0 -= d0;
+                extra -= d0;
+                const int d1 = std::min(extra, i_gpu_end - c1);
+                c1 += d1;
+            } else {
+                const int d1 = std::min(extra, i_gpu_end - c1);
+                c1 += d1;
+                extra -= d1;
+                const int d0 = std::min(extra, c0 - i_gpu_start);
+                c0 -= d0;
+            }
+
+            std::vector<size_t> other_devs;
+            std::vector<float>  other_splits;
+            float acc = 0.0f;
+            for (size_t d = 0; d < n_devices(); ++d) {
+                if (d == d_core) {
+                    continue;
+                }
+                const float sh = d == 0 ? splits[0] : (splits[d] - splits[d - 1]);
+                if (sh > 0.0f) {
+                    acc += sh / other_sum;
+                    other_devs.push_back(d);
+                    other_splits.push_back(acc);
+                }
+            }
+            if (!other_splits.empty()) {
+                other_splits.back() = 1.0f;
+            }
+
+            const int n_other_gpu = act_gpu_layers - (c1 - c0);
+            int other_idx = 0;
+            auto assign_slot = [&](int il) -> llama_model::impl::layer_dev {
+                if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
+                    return { cpu_dev, &pimpl->cpu_buft_list };
+                }
+                if (il >= c0 && il < c1) {
+                    return core_ld;
+                }
+                if (other_devs.empty() || n_other_gpu <= 0) {
+                    return core_ld;
+                }
+                const float pos = (float) other_idx++ / (float) n_other_gpu;
+                const size_t oi = std::min<size_t>(
+                        std::upper_bound(other_splits.begin(), other_splits.end(), pos) - other_splits.begin(),
+                        other_devs.size() - 1);
+                auto * dev = devices.at(other_devs[oi]).dev;
+                return { dev, &pimpl->gpu_buft_list.at(dev) };
+            };
+
+            for (int il = 0; il < n_phys; ++il) {
+                pimpl->dev_layer[il] = assign_slot(il);
+            }
+            pimpl->dev_output = assign_slot(n_phys);
+            LLAMA_LOG_INFO("%s: keeping looped core [%d, %d) contiguous on %s\n",
+                    __func__, c0, c1, ggml_backend_dev_name(core_dev));
+        }
     }
 
-    // assign the output layer
-    pimpl->dev_output = get_layer_buft_list(n_layer_all);
+    if (!used_loop_split) {
+        for (int il = 0; il < n_phys; ++il) {
+            pimpl->dev_layer[il] = get_layer_buft_list(il);
+        }
+        pimpl->dev_output = get_layer_buft_list(n_phys);
+    }
+
+    // co-locate virtual loop cache slots with their physical weight layer
+    for (int il = n_phys; il < n_layer_all; ++il) {
+        pimpl->dev_layer[il] = pimpl->dev_layer[layer_physical(il)];
+    }
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 

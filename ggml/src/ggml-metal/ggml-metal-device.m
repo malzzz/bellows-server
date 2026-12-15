@@ -2568,6 +2568,7 @@ static bool ggml_metal_supports_wave64_mul_mat_type(enum ggml_type t) {
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -3310,7 +3311,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_metal_op_mul_mat_use_fwht(op, dev->props.max_theadgroup_memory_size)) {
                 return has_simdgroup_reduction;
             }
-            if ((op->src[0]->type == GGML_TYPE_NVFP4 && !dev->props.has_tensor && (dev->props.simd_width != 32 || dev->props.has_unified_memory)) || ggml_metal_type_is_ternary(op->src[0]->type)) {
+            if ((op->src[0]->type == GGML_TYPE_NVFP4 && !dev->props.has_tensor && ((dev->props.simd_width != 32 && dev->props.simd_width != 64) || dev->props.has_unified_memory)) || ggml_metal_type_is_ternary(op->src[0]->type)) {
                 return false;
             }
             if (has_simdgroup_reduction) {
@@ -3345,7 +3346,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (dev->props.use_mm_manual && op->src[1]->type == GGML_TYPE_BF16 && op->src[0]->type != GGML_TYPE_BF16) {
                 return false;
             }
-            if ((op->src[0]->type == GGML_TYPE_NVFP4 && !dev->props.has_tensor && (dev->props.simd_width != 32 || dev->props.has_unified_memory)) || ggml_metal_type_is_ternary(op->src[0]->type)) {
+            if ((op->src[0]->type == GGML_TYPE_NVFP4 && !dev->props.has_tensor && ((dev->props.simd_width != 32 && dev->props.simd_width != 64) || dev->props.has_unified_memory)) || ggml_metal_type_is_ternary(op->src[0]->type)) {
                 return false;
             }
             // the expert map gives each expert one thread of a threadgroup

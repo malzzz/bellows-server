@@ -544,9 +544,9 @@ void dequantize_mxfp4_t4(device const block_mxfp4 * xb, short il, thread type4 &
 // the 16 weights of a sub-block are the low nibbles of its 8 bytes followed by the high nibbles
 template <typename type4x4>
 void dequantize_nvfp4(device const block_nvfp4 * xb, short il, thread type4x4 & reg) {
-    device const uint8_t * q = (device const uint8_t *)xb->qs + 8*il;
+    device const uint8_t * q = (device const uint8_t *)xb->qs + 8*(int)il;
 
-    const float d = ue4m3_to_fp32(xb->d[il]);
+    const float d = ue4m3_to_fp32(xb->d[(int) il]);
 
     float4x4 reg_f;
 
@@ -568,9 +568,9 @@ void dequantize_nvfp4_t4(device const block_nvfp4 * xb, short il, thread type4 &
     const short s   = il/4; // sub-block
     const short il4 = il%4; // 4-weight chunk within the sub-block
 
-    device const uint8_t * q = (device const uint8_t *)xb->qs + 8*s + 4*(il4 % 2);
+    device const uint8_t * q = (device const uint8_t *)xb->qs + 8*(int)s + 4*((int)il4 % 2);
 
-    const float d = ue4m3_to_fp32(xb->d[s]);
+    const float d = ue4m3_to_fp32(xb->d[(int) s]);
     const uint8_t shr = il4 >= 2 ? 4 : 0;
 
     reg[0] = d * kvalues_mxfp4_f[(q[0] >> shr) & 0x0F];

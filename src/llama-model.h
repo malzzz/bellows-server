@@ -1101,6 +1101,15 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    // physical weight layer count and virtual-slot-to-physical mapping (for looped architectures)
+    virtual int n_layer_physical() const { return (int) hparams.n_layer_all; }
+    virtual int layer_physical(int il) const { return il; }
+    virtual bool loop_core_range(int & start, int & end) const {
+        GGML_UNUSED(start);
+        GGML_UNUSED(end);
+        return false;
+    }
+
 protected:
     llama_model_params params;
 

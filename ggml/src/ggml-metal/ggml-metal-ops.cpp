@@ -3846,6 +3846,7 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
          op->src[0]->type == GGML_TYPE_Q2_K ||
          op->src[0]->type == GGML_TYPE_Q3_K ||
          op->src[0]->type == GGML_TYPE_MXFP4 ||
+         op->src[0]->type == GGML_TYPE_NVFP4 ||
          op->src[0]->type == GGML_TYPE_IQ2_XXS ||
          op->src[0]->type == GGML_TYPE_IQ2_XS ||
          op->src[0]->type == GGML_TYPE_IQ3_XXS ||
@@ -4139,9 +4140,11 @@ static int ggml_metal_op_mul_mat_swiglu(ggml_metal_op_t ctx, int idx) {
     static const bool dense_disabled = TOSH_ENV("TOSH_DENSE_SWIGLU_FUSION_DISABLE") != nullptr;
     const ggml_type wt = gate->src[0]->type;
     const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx->dev);
-    const bool dense = !dense_disabled && props->simd_width == 32 && !props->has_unified_memory &&
-        (wt == GGML_TYPE_Q4_0 || wt == GGML_TYPE_Q5_K || wt == GGML_TYPE_Q8_0 || wt == GGML_TYPE_MXFP4 ||
-         (wt == GGML_TYPE_Q4_K && gate->src[0]->ne[0] > 2048 && gate->src[0]->ne[1] > 2048));
+    const bool dense = !dense_disabled && !props->has_unified_memory &&
+        ((props->simd_width == 32 &&
+          (wt == GGML_TYPE_Q4_0 || wt == GGML_TYPE_Q5_K || wt == GGML_TYPE_Q8_0 || wt == GGML_TYPE_MXFP4 ||
+           (wt == GGML_TYPE_Q4_K && gate->src[0]->ne[0] > 2048 && gate->src[0]->ne[1] > 2048))) ||
+         (props->simd_width == 64 && props->wave64_decode && wt == GGML_TYPE_Q8_0));
 
     const bool ok =
         (wt == GGML_TYPE_PQ2_0 || dense) && up->src[0]->type == wt &&
@@ -4197,7 +4200,9 @@ static int ggml_metal_op_mul_mat_swiglu(ggml_metal_op_t ctx, int idx) {
     const int nr0 = pipeline.nr0;
     const int nsg = pipeline.nsg;
     if (wt == GGML_TYPE_Q8_0) {
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+        if (pipeline.smem) {
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+        }
         ggml_metal_encoder_dispatch_threadgroups(enc, (w->ne[1] + nr0 - 1)/nr0, 1, 1, pipeline.nr1, nsg, 1);
     } else {
         if (pipeline.smem) {
@@ -4408,6 +4413,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
            op->src[0]->type == GGML_TYPE_Q5_1 ||
            op->src[0]->type == GGML_TYPE_Q8_0 ||
            op->src[0]->type == GGML_TYPE_MXFP4 ||
+           op->src[0]->type == GGML_TYPE_NVFP4 ||
            op->src[0]->type == GGML_TYPE_IQ4_NL ||
            false) && (ne11 >= 2 && ne11 <= ext_ceil(props_dev->simd_width, op->src[0]->type))
          ) ||
@@ -5019,6 +5025,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
              op->src[0]->type == GGML_TYPE_Q2_K ||
              op->src[0]->type == GGML_TYPE_Q3_K ||
              op->src[0]->type == GGML_TYPE_MXFP4 ||
+             op->src[0]->type == GGML_TYPE_NVFP4 ||
              op->src[0]->type == GGML_TYPE_IQ2_XXS ||
              op->src[0]->type == GGML_TYPE_IQ2_XS ||
              op->src[0]->type == GGML_TYPE_IQ3_XXS ||
@@ -5351,6 +5358,75 @@ int ggml_metal_op_tosh_dmoe_observe(ggml_metal_op_t ctx, int idx) {
 #endif
 int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    // wave64 nvfp4 decode: fold per-expert or per-tensor scale directly into the mat-vec kernel
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+    const ggml_tensor * scale = ggml_get_src_scale(op, 0);
+    if (op->src[0]->type == GGML_TYPE_NVFP4 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+        op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_I32 && op->src[2]->nb[0] == sizeof(int32_t) &&
+        op->src[0]->nb[0] == ggml_type_size(GGML_TYPE_NVFP4) && op->src[0]->nb[1] % op->src[0]->nb[0] == 0 &&
+        op->src[1]->nb[0] == sizeof(float) && ggml_is_contiguous(op) &&
+        ggml_get_src_scale(op, 1) == nullptr &&
+        props_dev->simd_width == 64 && props_dev->wave64_decode &&
+        TOSH_ENV("TOSH_MVID_W64_DISABLE") == nullptr &&
+        !ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm || props_dev->use_mm_manual) &&
+        scale != nullptr && scale->type == GGML_TYPE_F32 && scale->nb[0] == sizeof(float) &&
+        scale->ne[1] == 1 && scale->ne[2] == 1 && scale->ne[3] == 1 &&
+        (scale->ne[0] == 1 || scale->ne[0] == op->src[0]->ne[2])) {
+        const bool id_skip = op->src[2] != nullptr && op->src[2]->op == GGML_OP_TOSH_DMOE_PUBLISH;
+        char kname[96];
+        snprintf(kname, sizeof(kname), "kernel_mul_mv_id_nvfp4_f32_w64_s_sk=%d", id_skip ? 1 : 0);
+        auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, kname);
+        if (!pipeline.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_int16(cv, 1,       FC_MUL_MV + 0);
+            ggml_metal_cv_set_int16(cv, 64,      FC_MUL_MV + 5);
+            ggml_metal_cv_set_bool (cv, id_skip, FC_MUL_MV + 9);
+            pipeline = ggml_metal_library_compile_pipeline(ctx->lib, "kernel_mul_mv_id_nvfp4_f32_w64_s", kname, cv);
+            ggml_metal_cv_free(cv);
+        }
+
+        const int nr0 = 4;
+        const int32_t per_expert = (scale->ne[0] == op->src[0]->ne[2] && scale->ne[0] > 1) ? 1 : 0;
+
+        ggml_metal_kargs_mul_mv_id args = {
+            /*.nei0 =*/ (int32_t) op->src[2]->ne[0],
+            /*.nei1 =*/ (int32_t) op->src[2]->ne[1],
+            /*.nbi1 =*/ op->src[2]->nb[1],
+            /*.ne00 =*/ (int32_t) op->src[0]->ne[0],
+            /*.ne01 =*/ (int32_t) op->src[0]->ne[1],
+            /*.ne02 =*/ (int32_t) op->src[0]->ne[2],
+            /*.nb00 =*/ op->src[0]->nb[0],
+            /*.nb01 =*/ op->src[0]->nb[1],
+            /*.nb02 =*/ op->src[0]->nb[2],
+            /*.ne10 =*/ (int32_t) op->src[1]->ne[0],
+            /*.ne11 =*/ (int32_t) op->src[1]->ne[1],
+            /*.ne12 =*/ (int32_t) op->src[1]->ne[2],
+            /*.ne13 =*/ (int32_t) op->src[1]->ne[3],
+            /*.nb10 =*/ op->src[1]->nb[0],
+            /*.nb11 =*/ op->src[1]->nb[1],
+            /*.nb12 =*/ op->src[1]->nb[2],
+            /*.ne0  =*/ (int32_t) op->ne[0],
+            /*.ne1  =*/ (int32_t) op->ne[1],
+            /*.nb1  =*/ op->nb[1],
+            /*.nr0  =*/ nr0,
+        };
+
+        ggml_metal_encoder_t enc = ctx->enc;
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale),      5);
+        ggml_metal_encoder_set_bytes   (enc, (void *) &per_expert, sizeof(per_expert), 6);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 64 * sizeof(float), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (op->src[0]->ne[1] + nr0 - 1)/nr0, 1,
+                op->src[2]->ne[0]*op->src[2]->ne[1], 64, 1, 1);
+
+        return 1;
+    }
 
     const int n_fuse = ggml_metal_op_mul_mat_id_impl(ctx, idx);
 
