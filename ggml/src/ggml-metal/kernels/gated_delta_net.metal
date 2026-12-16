@@ -76,7 +76,7 @@ kernel void kernel_gated_delta_net_impl(
         ls[j] = s_ptr[is];
     }
 
-    device float * dst_attn = (device float *) (dst) + (i23*args.ne22*args.ne21 + i21)*S_v + i20;
+    device float * dst_attn = (device float *) (dst) + ((ulong) i23*args.ne22*args.ne21 + i21)*S_v + i20;
 
     device const float * q_ptr = (device const float *) (q + i23*args.nb03 + i01*args.nb01);
     device const float * k_ptr = (device const float *) (k + i23*args.nb13 + i11*args.nb11);
@@ -89,7 +89,7 @@ kernel void kernel_gated_delta_net_impl(
     // When n_tokens < K, only slots 0..n_tokens-1 are written; older slots are caller-owned.
 
     // output state base offset: after attention scores
-    const uint attn_size = args.ne22 * args.ne21 * S_v * args.ne23;
+    const ulong attn_size = (ulong) args.ne22 * args.ne21 * S_v * args.ne23;
     // output state per-slot size: S_v * S_v * H * n_seqs
     const uint state_size_per_snap = S_v * S_v * args.ne21 * args.ne23;
     // per-(seq,head) offset within a slot
@@ -159,7 +159,7 @@ kernel void kernel_gated_delta_net_impl(
         }
     }
 
-    for (short t = 0; t < args.ne22; t++) {
+    for (int t = 0; t < args.ne22; t++) {
         device const float * b_ptr = (device const float *) b_ptr_c;
         device const float * g_ptr = (device const float *) g_ptr_c;
 
@@ -227,7 +227,7 @@ kernel void kernel_gated_delta_net_impl(
         y = gdn_sum32(y)*q_n;
 
         if (tx == 0) {
-            dst_attn[t*args.ne21*S_v] = y*scale;
+            dst_attn[(ulong) t*args.ne21*S_v] = y*scale;
         }
 
         q_ptr += args.ns02;
@@ -319,7 +319,7 @@ kernel void kernel_gated_delta_net_lpr(
         ls[j] = s_ptr[j];
     }
 
-    device float * dst_attn = (device float *) (dst) + (i23*args.ne22*args.ne21 + i21)*S_v + i20;
+    device float * dst_attn = (device float *) (dst) + ((ulong) i23*args.ne22*args.ne21 + i21)*S_v + i20;
 
     device const float * q_ptr = (device const float *) (q + i23*args.nb03 + i01*args.nb01);
     device const float * k_ptr = (device const float *) (k + i23*args.nb13 + i11*args.nb11);
@@ -328,7 +328,7 @@ kernel void kernel_gated_delta_net_lpr(
     device const char * b_ptr_c = b + i23*args.nb43 + i21*args.nb41;
     device const char * g_ptr_c = g + i23*args.nb33 + i21*args.nb31;
 
-    const uint attn_size = args.ne22 * args.ne21 * S_v * args.ne23;
+    const ulong attn_size = (ulong) args.ne22 * args.ne21 * S_v * args.ne23;
     const uint state_size_per_snap = S_v * S_v * args.ne21 * args.ne23;
     const uint state_out_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
 
@@ -389,7 +389,7 @@ kernel void kernel_gated_delta_net_lpr(
         }
     }
 
-    for (short t = 0; t < args.ne22; t++) {
+    for (int t = 0; t < args.ne22; t++) {
         device const float * b_ptr = (device const float *) b_ptr_c;
         device const float * g_ptr = (device const float *) g_ptr_c;
 
@@ -454,7 +454,7 @@ kernel void kernel_gated_delta_net_lpr(
         y = gdn_sum_lpr<LPR>(y)*q_n;
 
         if (sub == 0) {
-            dst_attn[t*args.ne21*S_v] = y*scale;
+            dst_attn[(ulong) t*args.ne21*S_v] = y*scale;
         }
 
         q_ptr += args.ns02;
@@ -543,7 +543,7 @@ kernel void kernel_gated_delta_net_impl(
 
     thread T * ls = (thread T *) (lsf);
 
-    device float * dst_attn = (device float *) (dst) + (i23*args.ne22*args.ne21 + i21)*S_v + i20;
+    device float * dst_attn = (device float *) (dst) + ((ulong) i23*args.ne22*args.ne21 + i21)*S_v + i20;
 
     device const float * q_ptr = (device const float *) (q + i23*args.nb03 + i01*args.nb01);
     device const float * k_ptr = (device const float *) (k + i23*args.nb13 + i11*args.nb11);
@@ -552,7 +552,7 @@ kernel void kernel_gated_delta_net_impl(
     device const float * b_ptr  = (device const float *) (b) + (i23*args.ne22*args.ne21 + i21);
     device const float * g_ptr  = (device const float *) (g) + (i23*args.ne22*args.ne21 + i21)*G;
 
-    for (short t = 0; t < args.ne22; t++) {
+    for (int t = 0; t < args.ne22; t++) {
         device const T * qt_ptr = (device const T *) (q_ptr);
         device const T * kt_ptr = (device const T *) (k_ptr);
         device const T * gt_ptr = (device const T *) (g_ptr);
