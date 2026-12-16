@@ -17,8 +17,10 @@ constant bool  FC_mul_mm_id_amax [[function_constant(FC_MUL_MM + 11)]];
 constant bool  FC_mul_mm_ta_def [[function_constant(FC_MUL_MM + 12)]];
 constant bool  FC_mul_mm_ta = is_function_constant_defined(FC_mul_mm_ta_def) && FC_mul_mm_ta_def;
 // src1 columns arrive scaled by a power of two each, kept after dst, so a gradient fits the half tile
-constant bool  FC_mul_mm_cs_def [[function_constant(FC_MUL_MM + 13)]];
-constant bool  FC_mul_mm_cs = is_function_constant_defined(FC_mul_mm_cs_def) && FC_mul_mm_cs_def;
+constant bool  FC_mul_mm_cs_def   [[function_constant(FC_MUL_MM + 13)]];
+constant bool  FC_mul_mm_bmap_def [[function_constant(FC_MUL_MM + 14)]];
+constant bool  FC_mul_mm_cs   = is_function_constant_defined(FC_mul_mm_cs_def)   && FC_mul_mm_cs_def;
+constant bool  FC_mul_mm_bmap = is_function_constant_defined(FC_mul_mm_bmap_def) && FC_mul_mm_bmap_def;
 
 // each block_q contains 16*nl weights
 #ifdef GGML_METAL_HAS_TENSOR
@@ -702,22 +704,58 @@ kernel void kernel_mul_mm_id(
     constexpr int NL0 = NK/16;
     constexpr int NL1 = NK/8;
 
-    const int im = tgpig.z; // expert
-    const int r0 = tgpig.y*NR0;
-    const int r1 = tgpig.x*NR1;
+    const int r0 = (FC_mul_mm_bmap ? tgpig.x : tgpig.y)*NR0;
 
     device const uint32_t * tpe_u32 = (device const uint32_t *) (htpe);
     device const int32_t  * ids_i32 = (device const int32_t  *) (hids);
 
-    const int32_t neh1 = tpe_u32[im];
+    // Virtual 32-wide subgroup and lane; == sgitg/tiisg on wave32, keeps the
+    // tile offsets, store and scatter wave-agnostic on wave64.
+    const short lane = tiitg % 32;
+    const short vsg  = tiitg / 32;
 
-    if (r1 >= neh1) {
-        return;
+    int   im;
+    short nr1;
+    int   id_base;
+
+    if (FC_mul_mm_bmap) {
+        const uint32_t n_blks = tpe_u32[0];
+        if (tgpig.y >= n_blks) {
+            return;
+        }
+        const uint32_t tag     = tpe_u32[4 + 2*tgpig.y + 0];
+        const uint32_t r_start = tpe_u32[4 + 2*tgpig.y + 1];
+        nr1 = (short) ((tag >> 16) & 0x7FFFu);
+
+        if ((tag & 0x80000000u) != 0u) {
+            const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+            for (short j = vsg; j < nr1; j += 4) {
+                const int f   = ids_i32[r_start + j];
+                const int ide = f % args.ne20;
+                const int idt = f / args.ne20;
+                device float * D = (device float *) dst + r0 + (int64_t) ide*args.ne0 + (int64_t) idt*args.ne1*args.ne0;
+                for (int i = lane; i < nr0; i += 32) {
+                    D[i] = 0.0f;
+                }
+            }
+            return;
+        }
+
+        im      = (int) (tag & 0xFFFFu);
+        id_base = (int) r_start;
+    } else {
+        im = tgpig.z; // expert
+        const int r1 = tgpig.x*NR1;
+        const int32_t neh1 = tpe_u32[im];
+        if (r1 >= neh1) {
+            return;
+        }
+        nr1     = (neh1 - r1 < NR1) ? (neh1 - r1) : NR1;
+        id_base = im*args.ne21 + r1;
     }
 
     // if this block is of 64x32 shape or smaller
     const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
-    const short nr1 = (    neh1 - r1 < NR1) ? (    neh1 - r1) : NR1;
 
     // a thread shouldn't load data outside of the matrix
     const short lr0  = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1; // 0 .. 63
@@ -728,8 +766,8 @@ kernel void kernel_mul_mm_id(
 
     short il = il0;
 
-    const int id  = ids_i32[im*args.ne21 + r1 + lr1];
-    const int idb = NLR == 8 ? ids_i32[im*args.ne21 + r1 + lr1b] : 0;
+    const int id  = ids_i32[id_base + lr1];
+    const int idb = NLR == 8 ? ids_i32[id_base + lr1b] : 0;
 
     // int, not short: the AMD Metal compiler miscompiles device address math
     // built from short indices with ids-derived dynamic bases (reads zeros/junk
@@ -740,11 +778,6 @@ kernel void kernel_mul_mm_id(
 
     const int i11b = (idb % args.ne20) % args.ne11;
     const int i12b = (idb / args.ne20);
-
-    // Virtual 32-wide subgroup and lane; == sgitg/tiisg on wave32, keeps the
-    // tile offsets, store and scatter wave-agnostic on wave64.
-    const short lane = tiitg % 32;
-    const short vsg  = tiitg / 32;
 
     const uint64_t offset0 = im*args.nb02 + i13*args.nb03;
     const short    offset1 = il0/nl;
@@ -1164,7 +1197,7 @@ kernel void kernel_mul_mm_id(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (short j = vsg; j < 32 && j + 32*p < nr1; j += 4) {
-            const int id = ids_i32[im*args.ne21 + r1 + 32*p + j];
+            const int id = ids_i32[id_base + 32*p + j];
 
             // int, not short: the AMD Metal compiler miscompiles device address math
             // built from short indices with ids-derived dynamic bases

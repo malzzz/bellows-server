@@ -84,6 +84,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/pool.metal
     kernels/misc.metal
     kernels/tosh_moe.metal
+    kernels/moe_w64.metal
 )
 
 if (GGML_METAL_EMBED_LIBRARY)

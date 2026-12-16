@@ -150,6 +150,7 @@
 #define FC_GROUP_NORM                  2500
 #define FC_TURBO_WHT                   2600
 #define FC_FWHT                        2700
+#define FC_MOE_W64                     2800
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -694,6 +695,31 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb21;
 } ggml_metal_kargs_mul_mm_id_zero;
+
+typedef struct {
+    int32_t  ne;
+    int32_t  ne20;
+    int32_t  ne21;
+    uint64_t nb21;
+    int32_t  tile_m;
+    int32_t  n_wg;
+    int32_t  emit_tail;
+} ggml_metal_kargs_moe_scatter;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    int32_t  ne11;
+    uint64_t nb11;
+    uint64_t nb12;
+    int32_t  ne20;
+    int32_t  ne0;
+    int32_t  ne1;
+} ggml_metal_kargs_moe_t1;
 
 typedef struct {
     int32_t  ne00;

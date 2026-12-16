@@ -5990,6 +5990,726 @@ static int run_pre4c_bugfix_cases() {
     return failures;
 }
 
+static int run_pack4c1_moe_cases() {
+    ggml_backend_dev_t metal_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_backend_dev_t cpu_dev   = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!metal_dev || !cpu_dev) {
+        std::printf("Pack 4C-1 MoE cases: missing GPU or CPU device, skipping\n");
+        return 0;
+    }
+    ggml_backend_t gpu = ggml_backend_dev_init(metal_dev, nullptr);
+    ggml_backend_t cpu = ggml_backend_dev_init(cpu_dev,   nullptr);
+    if (!gpu || !cpu) {
+        if (gpu) { ggml_backend_free(gpu); }
+        if (cpu) { ggml_backend_free(cpu); }
+        return 1;
+    }
+
+    int failures = 0;
+
+    auto run_mmid_case = [&](const char * label, ggml_type wt, int64_t K, int64_t N,
+                             int64_t n_exp, int64_t n_used, int64_t n_tok,
+                             bool bcast_src1, bool with_drops, bool all_drops,
+                             bool with_dups, double nmse_tol) {
+        const int64_t ne11 = bcast_src1 ? 1 : n_used;
+        std::vector<int32_t> idv((size_t) (n_used * n_tok));
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t u = 0; u < n_used; ++u) {
+                if (all_drops) {
+                    idv[(size_t) (t * n_used + u)] = -1;
+                } else if (with_drops && ((t * 7 + u * 3) % 9 == 0)) {
+                    idv[(size_t) (t * n_used + u)] = -1;
+                } else if (with_dups && u == n_used - 1) {
+                    // duplicate slot 0 so dup=1 is exercised, plus Zipfian hot experts
+                    idv[(size_t) (t * n_used + u)] = idv[(size_t) (t * n_used + 0)];
+                } else if ((t + u) % 5 == 0) {
+                    idv[(size_t) (t * n_used + u)] = (int32_t) ((u % 3) % n_exp);
+                } else {
+                    idv[(size_t) (t * n_used + u)] = (int32_t) ((t * 11 + u * 5 + 3) % n_exp);
+                }
+            }
+        }
+
+        auto eval = [&](ggml_backend_t backend) {
+            ggml_context * ctx_in = graph_ctx(16);
+            ggml_tensor * w     = ggml_new_tensor_3d(ctx_in, wt, K, N, n_exp);
+            ggml_tensor * x     = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, K, ne11, n_tok);
+            ggml_tensor * ids   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, n_used, n_tok);
+            ggml_tensor * scale = wt == GGML_TYPE_NVFP4 ? ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, n_exp) : nullptr;
+            ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+            fill_tensor_det(w, 13);
+            fill_tensor_det(x, 29);
+            if (scale) {
+                std::vector<float> sc((size_t) n_exp);
+                for (int64_t e = 0; e < n_exp; ++e) { sc[(size_t) e] = 0.5f + 0.02f * (float) (e % 17); }
+                ggml_backend_tensor_set(scale, sc.data(), 0, ggml_nbytes(scale));
+            }
+            ggml_backend_tensor_set(ids, idv.data(), 0, ggml_nbytes(ids));
+
+            ggml_context * ctx = graph_ctx(32);
+            ggml_tensor * out = scale
+                ? ggml_mul_mat_id_ext(ctx, w, x, ids, scale, nullptr)
+                : ggml_mul_mat_id(ctx, w, x, ids);
+            ggml_cgraph * gf  = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+            ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            ggml_gallocr_alloc_graph(galloc, gf);
+            ggml_backend_graph_compute(backend, gf);
+
+            std::vector<float> res((size_t) ggml_nelements(out));
+            ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+
+            ggml_gallocr_free(galloc);
+            ggml_free(ctx);
+            ggml_backend_buffer_free(buf_in);
+            ggml_free(ctx_in);
+            return res;
+        };
+
+        const auto got = eval(gpu);
+        const auto ref = eval(cpu);
+
+        double sse = 0.0, ssq = 0.0, max_abs = 0.0;
+        bool finite = true;
+        bool drop_zero_ok = true;
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t u = 0; u < n_used; ++u) {
+                const bool dropped = idv[(size_t) (t * n_used + u)] < 0;
+                for (int64_t r = 0; r < N; ++r) {
+                    const size_t idx = (size_t) ((t * n_used + u) * N + r);
+                    const float g = got[idx];
+                    const float f = ref[idx];
+                    if (!std::isfinite(g)) { finite = false; break; }
+                    if (dropped && g != 0.0f) { drop_zero_ok = false; }
+                    const double d = (double) g - (double) f;
+                    max_abs = std::max(max_abs, std::fabs(d));
+                    sse += d * d;
+                    ssq += (double) f * (double) f;
+                }
+            }
+        }
+        const double nmse = ssq > 0.0 ? sse / ssq : sse;
+        const bool ok = finite && drop_zero_ok && (all_drops ? max_abs == 0.0 : nmse <= nmse_tol);
+        std::printf("Pack4C1 %-42s: nmse=%.3e max_abs=%.3e drop0=%d: %s\n",
+            label, nmse, max_abs, drop_zero_ok ? 1 : 0, ok ? "OK" : "FAIL");
+        if (!ok) {
+            int printed = 0;
+            for (int64_t t = 0; t < n_tok && printed < 8; ++t) {
+                for (int64_t u = 0; u < n_used && printed < 8; ++u) {
+                    for (int64_t r = 0; r < N && printed < 8; ++r) {
+                        const size_t idx = (size_t) ((t * n_used + u) * N + r);
+                        if (std::fabs(got[idx] - ref[idx]) > 1.0f) {
+                            std::printf("  diff t=%lld u=%lld id=%d r=%lld got=%.4f ref=%.4f\n",
+                                (long long) t, (long long) u, idv[(size_t) (t * n_used + u)],
+                                (long long) r, got[idx], ref[idx]);
+                            printed++;
+                        }
+                    }
+                }
+            }
+        }
+        failures += ok ? 0 : 1;
+    };
+
+    // 1. Tier 1 FM=4 across all 10 supported types (non-multiple-of-8 N=75, dup=1, partial -1 drops, both ne11=1 and ne11=n_used)
+    {
+        struct t1_case { ggml_type wt; int64_t K; double tol; const char * name; };
+        const t1_case cases[] = {
+            { GGML_TYPE_Q8_0,   256, 1e-4, "T1 Q8_0 K256"   },
+            { GGML_TYPE_Q4_K,   256, 2e-4, "T1 Q4_K K256"   },
+            { GGML_TYPE_Q5_K,   512, 2e-4, "T1 Q5_K K512"   },
+            { GGML_TYPE_Q6_K,   256, 2e-4, "T1 Q6_K K256"   },
+            { GGML_TYPE_IQ4_NL, 256, 2e-4, "T1 IQ4_NL K256" },
+            { GGML_TYPE_IQ4_XS, 256, 2e-4, "T1 IQ4_XS K256" },
+            { GGML_TYPE_NVFP4,  256, 5e-4, "T1 NVFP4 K256"  },
+            { GGML_TYPE_BF16,   128, 2e-4, "T1 BF16 sw8"    },
+            { GGML_TYPE_BF16,   256, 2e-4, "T1 BF16 sw16"   },
+            { GGML_TYPE_BF16,  1024, 2e-4, "T1 BF16 sw32"   },
+            { GGML_TYPE_F16,   1024, 2e-4, "T1 F16 sw32"    },
+            { GGML_TYPE_F32,    512, 1e-5, "T1 F32 sw16"    },
+            { GGML_TYPE_F32,   1024, 1e-5, "T1 F32 sw32"    },
+        };
+        for (const auto & tc : cases) {
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "%s bcast", tc.name);
+            run_mmid_case(lbl, tc.wt, tc.K, 75, 32, 4, 12, true,  true, false, true, tc.tol);
+            std::snprintf(lbl, sizeof(lbl), "%s per-slot", tc.name);
+            run_mmid_case(lbl, tc.wt, tc.K, 75, 32, 4, 12, false, true, false, true, tc.tol);
+        }
+        // all -1 dropped slots on Tier 1
+        run_mmid_case("T1 Q4_K all-dropped",  GGML_TYPE_Q4_K, 256, 75, 32, 4, 12, true, true, true, false, 1e-6);
+        run_mmid_case("T1 BF16 all-dropped",  GGML_TYPE_BF16, 256, 75, 32, 4, 12, true, true, true, false, 1e-6);
+    }
+
+    // 2. Tier 2 TM=16 narrow tile across quantized + BF16 + F16 (N=75, dup=1, -1 drops, both ne11 modes)
+    {
+        struct tm16_case { ggml_type wt; int64_t K; int64_t n_exp; int64_t n_tok; double tol; const char * name; };
+        const tm16_case cases[] = {
+            { GGML_TYPE_Q4_K,   256, 32, 20, 5e-4, "TM16 Q4_K"   },
+            { GGML_TYPE_Q5_K,   256, 32, 20, 5e-4, "TM16 Q5_K"   },
+            { GGML_TYPE_Q6_K,   256, 32, 20, 5e-4, "TM16 Q6_K"   },
+            { GGML_TYPE_Q8_0,   256, 32, 20, 5e-4, "TM16 Q8_0"   },
+            { GGML_TYPE_IQ4_NL, 256, 48, 34, 5e-4, "TM16 IQ4_NL" },
+            { GGML_TYPE_IQ4_XS, 256, 32, 20, 5e-4, "TM16 IQ4_XS" },
+            { GGML_TYPE_NVFP4,  256, 32, 20, 1e-3, "TM16 NVFP4"  },
+            { GGML_TYPE_BF16,   256, 32, 20, 5e-4, "TM16 BF16"   },
+            { GGML_TYPE_F16,    256, 32, 20, 5e-4, "TM16 F16"    },
+        };
+        for (const auto & tc : cases) {
+            run_mmid_case(tc.name, tc.wt, tc.K, 75, tc.n_exp, 4, tc.n_tok, true, true, false, true, tc.tol);
+        }
+        run_mmid_case("TM16 Q8_0 per-slot",    GGML_TYPE_Q8_0, 256, 75, 32, 4, 20, false, true, false, true, 5e-4);
+        run_mmid_case("TM16 Q8_0 all-dropped", GGML_TYPE_Q8_0, 256, 75, 32, 4, 20, true,  true, true,  false, 1e-6);
+    }
+
+    // 3. Multi-WG 3-pass scatter + blockmap (T > 4096) including TM=32 and TM=64 (Q6_K)
+    run_mmid_case("MultiWG T=5120 Q8_0 TM32", GGML_TYPE_Q8_0, 128, 64, 64, 8, 640, true, true, false, true, 5e-4);
+    run_mmid_case("MultiWG T=5120 Q6_K TM64", GGML_TYPE_Q6_K, 256, 64, 64, 8, 640, true, true, false, true, 5e-4);
+
+    // 4. Max-expert ne=1024 LDS boundary (both 1-WG Tier 1 and multi-WG Tier 2)
+    run_mmid_case("ne=1024 1WG T1 Q8_0",      GGML_TYPE_Q8_0, 128, 32, 1024, 4,  16, true, true, false, true, 1e-4);
+    run_mmid_case("ne=1024 MultiWG T2 Q8_0",  GGML_TYPE_Q8_0, 128, 32, 1024, 8, 520, true, true, false, true, 5e-4);
+
+    // 5. Cross-op moe_cache reuse (gate + up + swiglu + down) across Tier 1, TM=16, and mixed TM32/TM64 partial hit
+    {
+        struct ffn_case { ggml_type w_gu; ggml_type w_dn; int64_t n_exp; int64_t n_used; int64_t n_tok; const char * label; };
+        const ffn_case cases[] = {
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 32, 4,  12, "MoE cache T1 gate+up+down"     },
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 32, 4,  20, "MoE cache TM16 gate+up+down"   },
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,  8, 4, 120, "MoE cache TM32+TM64 partial"   },
+        };
+        for (const auto & fc : cases) {
+            const int64_t D = 256, H = 256;
+            std::vector<int32_t> idv((size_t) (fc.n_used * fc.n_tok));
+            for (int64_t t = 0; t < fc.n_tok; ++t) {
+                for (int64_t u = 0; u < fc.n_used; ++u) {
+                    idv[(size_t) (t * fc.n_used + u)] = (t + u) % 11 == 0 ? -1 : (int32_t) ((t * 5 + u * 3) % fc.n_exp);
+                }
+            }
+            auto eval_ffn = [&](ggml_backend_t backend) {
+                ggml_context * ctx_in = graph_ctx(16);
+                ggml_tensor * x    = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, D, 1, fc.n_tok);
+                ggml_tensor * wg   = ggml_new_tensor_3d(ctx_in, fc.w_gu, D, H, fc.n_exp);
+                ggml_tensor * wu   = ggml_new_tensor_3d(ctx_in, fc.w_gu, D, H, fc.n_exp);
+                ggml_tensor * wd   = ggml_new_tensor_3d(ctx_in, fc.w_dn, H, D, fc.n_exp);
+                ggml_tensor * ids  = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, fc.n_used, fc.n_tok);
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                fill_tensor_det(x,  7);
+                fill_tensor_det(wg, 11);
+                fill_tensor_det(wu, 19);
+                fill_tensor_det(wd, 23);
+                ggml_backend_tensor_set(ids, idv.data(), 0, ggml_nbytes(ids));
+
+                ggml_context * ctx = graph_ctx(64);
+                ggml_tensor * g   = ggml_mul_mat_id(ctx, wg, x, ids);
+                ggml_tensor * u   = ggml_mul_mat_id(ctx, wu, x, ids);
+                ggml_tensor * act = ggml_swiglu_split(ctx, g, u);
+                ggml_tensor * out = ggml_mul_mat_id(ctx, wd, act, ids);
+                ggml_cgraph * gf  = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                ggml_backend_graph_compute(backend, gf);
+
+                std::vector<float> res((size_t) ggml_nelements(out));
+                ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return res;
+            };
+            const auto got = eval_ffn(gpu);
+            const auto ref = eval_ffn(cpu);
+            double sse = 0.0, ssq = 0.0;
+            bool finite = true;
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (!std::isfinite(got[i])) { finite = false; break; }
+                const double d = (double) got[i] - (double) ref[i];
+                sse += d * d;
+                ssq += (double) ref[i] * (double) ref[i];
+            }
+            const double nmse = ssq > 0.0 ? sse / ssq : sse;
+            const bool ok = finite && nmse <= 1e-3;
+            std::printf("Pack4C1 %-42s: nmse=%.3e: %s\n", fc.label, nmse, ok ? "OK" : "FAIL");
+            failures += ok ? 0 : 1;
+        }
+    }
+
+    // 6. Cross-op moe_cache invalidation when ids is mutated in-place between two MUL_MAT_ID nodes
+    {
+        const int64_t K = 256, N = 64, n_exp = 32, n_used = 4, n_tok = 12;
+        std::vector<int32_t> idv_a((size_t) (n_used * n_tok));
+        std::vector<int32_t> idv_b((size_t) (n_used * n_tok));
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t u = 0; u < n_used; ++u) {
+                idv_a[(size_t) (t * n_used + u)] = (int32_t) ((t + u) % n_exp);
+                idv_b[(size_t) (t * n_used + u)] = (int32_t) ((n_exp - 1 - ((t * 3 + u * 5) % n_exp)) % n_exp);
+            }
+        }
+        auto eval_mut = [&](ggml_backend_t backend) {
+            ggml_context * ctx_in = graph_ctx(16);
+            ggml_tensor * w     = ggml_new_tensor_3d(ctx_in, GGML_TYPE_Q8_0, K, N, n_exp);
+            ggml_tensor * x     = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, K, 1, n_tok);
+            ggml_tensor * ids_a = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, n_used, n_tok);
+            ggml_tensor * ids_b = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, n_used, n_tok);
+            ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+            fill_tensor_det(w, 37);
+            fill_tensor_det(x, 43);
+            ggml_backend_tensor_set(ids_a, idv_a.data(), 0, ggml_nbytes(ids_a));
+            ggml_backend_tensor_set(ids_b, idv_b.data(), 0, ggml_nbytes(ids_b));
+
+            ggml_context * ctx = graph_ctx(64);
+            ggml_tensor * m0  = ggml_mul_mat_id(ctx, w, x, ids_a);
+            ggml_tensor * mut = ggml_cpy(ctx, ids_b, ids_a);
+            ggml_tensor * m1  = ggml_mul_mat_id(ctx, w, x, ids_a);
+            ggml_tensor * sum = ggml_add(ctx, m0, m1);
+            ggml_cgraph * gf  = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, m0);
+            ggml_build_forward_expand(gf, mut);
+            ggml_build_forward_expand(gf, sum);
+            ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            ggml_gallocr_alloc_graph(galloc, gf);
+            ggml_backend_graph_compute(backend, gf);
+
+            std::vector<float> res((size_t) ggml_nelements(sum));
+            ggml_backend_tensor_get(sum, res.data(), 0, ggml_nbytes(sum));
+            ggml_gallocr_free(galloc);
+            ggml_free(ctx);
+            ggml_backend_buffer_free(buf_in);
+            ggml_free(ctx_in);
+            return res;
+        };
+        const auto got = eval_mut(gpu);
+        const auto ref = eval_mut(cpu);
+        double sse = 0.0, ssq = 0.0;
+        bool finite = true;
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (!std::isfinite(got[i])) { finite = false; break; }
+            const double d = (double) got[i] - (double) ref[i];
+            sse += d * d;
+            ssq += (double) ref[i] * (double) ref[i];
+        }
+        const double nmse = ssq > 0.0 ? sse / ssq : sse;
+        const bool ok = finite && nmse <= 1e-4;
+        std::printf("Pack4C1 %-42s: nmse=%.3e: %s\n", "MoE cache ids-overwrite invalidation", nmse, ok ? "OK" : "FAIL");
+        failures += ok ? 0 : 1;
+    }
+
+    // 7. Cross-op moe_cache invalidation when an empty-src MUL_MAT zeroes over cached scratch
+    {
+        const int64_t K = 256, N = 64, n_exp = 16, n_used = 4, n_tok = 6;
+        std::vector<int32_t> idv((size_t) (n_used * n_tok));
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t u = 0; u < n_used; ++u) {
+                idv[(size_t) (t * n_used + u)] = (int32_t) ((t * 3 + u * 5) % n_exp);
+            }
+        }
+        auto eval_empty_zero = [&](ggml_backend_t backend, bool with_empty_zero) {
+            ggml_context * ctx_in = graph_ctx(16);
+            ggml_tensor * w     = ggml_new_tensor_3d(ctx_in, GGML_TYPE_Q8_0, K, N, n_exp);
+            ggml_tensor * x     = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, K, 1, n_tok);
+            ggml_tensor * ids   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, n_used, n_tok);
+            ggml_tensor * ew    = with_empty_zero ? ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 0, 162) : nullptr;
+            ggml_tensor * ex    = with_empty_zero ? ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 0, 10)  : nullptr;
+            ggml_tensor * c0buf = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, N, n_used, n_tok);
+            if (ew) { ew->nb[1] = sizeof(float); ex->nb[1] = sizeof(float); }
+            ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+            fill_tensor_det(w, 53);
+            fill_tensor_det(x, 59);
+            ggml_backend_tensor_set(ids, idv.data(), 0, ggml_nbytes(ids));
+
+            ggml_context * ctx = graph_ctx(64);
+            ggml_tensor * m0  = ggml_mul_mat_id(ctx, w, x, ids);
+            ggml_tensor * c0  = ggml_cpy(ctx, m0, c0buf);
+            // put >4 ops between c0 and z so c0's lookahead does not hide empty-src bug
+            ggml_tensor * d1  = ggml_scale_inplace(ctx, c0, 1.0f);
+            ggml_tensor * d2  = ggml_scale_inplace(ctx, d1, 1.0f);
+            ggml_tensor * d3  = ggml_scale_inplace(ctx, d2, 1.0f);
+            ggml_tensor * d4  = ggml_scale_inplace(ctx, d3, 1.0f);
+            ggml_tensor * z   = with_empty_zero ? ggml_mul_mat(ctx, ew, ex) : nullptr;
+            ggml_tensor * m1  = ggml_mul_mat_id(ctx, w, x, ids);
+            ggml_tensor * sum = ggml_add(ctx, d4, m1);
+            ggml_cgraph * gf  = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, d4);
+            if (z) {
+                ggml_build_forward_expand(gf, z);
+            }
+            ggml_build_forward_expand(gf, sum);
+            ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            ggml_gallocr_alloc_graph(galloc, gf);
+            ggml_backend_graph_compute(backend, gf);
+
+            std::vector<float> res((size_t) ggml_nelements(sum));
+            ggml_backend_tensor_get(sum, res.data(), 0, ggml_nbytes(sum));
+            ggml_gallocr_free(galloc);
+            ggml_free(ctx);
+            ggml_backend_buffer_free(buf_in);
+            ggml_free(ctx_in);
+            return res;
+        };
+        const auto got = eval_empty_zero(gpu, true);
+        const auto ref = eval_empty_zero(cpu, false);
+        double sse = 0.0, ssq = 0.0;
+        bool finite = true;
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (!std::isfinite(got[i])) { finite = false; break; }
+            const double d = (double) got[i] - (double) ref[i];
+            sse += d * d;
+            ssq += (double) ref[i] * (double) ref[i];
+        }
+        const double nmse = ssq > 0.0 ? sse / ssq : sse;
+        const bool ok = finite && nmse <= 1e-4;
+        std::printf("Pack4C1 %-42s: nmse=%.3e: %s\n", "MoE cache empty-src zero invalidation", nmse, ok ? "OK" : "FAIL");
+        failures += ok ? 0 : 1;
+    }
+
+    // 8. Non-contiguous ids (nb21 > ne20 * 4), odd n_used=3, F16 src1, and unaligned Q4_K view
+    {
+        // 8a. Odd n_used=3 + non-contiguous ids (strided nb21) on Tier 1 and Multi-WG Tier 2
+        struct strided_case {
+            const char * label;
+            ggml_type    wt;
+            int64_t      K, N, n_exp, n_used, n_tok;
+        };
+        const strided_case scases[] = {
+            { "Strided ids n_used=3 1WG T1 Q8_0",    GGML_TYPE_Q8_0, 256, 64, 32, 3, 12  },
+            { "Strided ids n_used=3 MultiWG T2 Q8_0",GGML_TYPE_Q8_0, 256, 64, 32, 3, 1500 },
+        };
+        for (const auto & sc : scases) {
+            const int64_t pad_used = sc.n_used + 3; // stride > ne20 * 4
+            std::vector<int32_t> idv((size_t) (pad_used * sc.n_tok), -1);
+            for (int64_t t = 0; t < sc.n_tok; ++t) {
+                for (int64_t u = 0; u < sc.n_used; ++u) {
+                    idv[(size_t) (t * pad_used + u)] = ((t + u) % 11 == 0) ? -1 : (int32_t) ((t * 7 + u * 5) % sc.n_exp);
+                }
+            }
+            auto eval_s = [&](ggml_backend_t backend) {
+                ggml_context * ctx_in = graph_ctx(16);
+                ggml_tensor * w    = ggml_new_tensor_3d(ctx_in, sc.wt, sc.K, sc.N, sc.n_exp);
+                ggml_tensor * x    = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, sc.K, 1, sc.n_tok);
+                ggml_tensor * idsp = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, pad_used, sc.n_tok);
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                fill_tensor_det(w, 61);
+                fill_tensor_det(x, 67);
+                ggml_backend_tensor_set(idsp, idv.data(), 0, ggml_nbytes(idsp));
+
+                ggml_context * ctx = graph_ctx(32);
+                ggml_tensor * ids = ggml_view_2d(ctx, idsp, sc.n_used, sc.n_tok, idsp->nb[1], 0);
+                ggml_tensor * out = ggml_mul_mat_id(ctx, w, x, ids);
+                ggml_cgraph * gf  = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                ggml_backend_graph_compute(backend, gf);
+
+                std::vector<float> res((size_t) ggml_nelements(out));
+                ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return res;
+            };
+            const auto got = eval_s(gpu);
+            const auto ref = eval_s(cpu);
+            double sse = 0.0, ssq = 0.0;
+            bool finite = true;
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (!std::isfinite(got[i])) { finite = false; break; }
+                const double d = (double) got[i] - (double) ref[i];
+                sse += d * d;
+                ssq += (double) ref[i] * (double) ref[i];
+            }
+            const double nmse = ssq > 0.0 ? sse / ssq : sse;
+            const bool ok = finite && nmse <= 1e-4;
+            std::printf("Pack4C1 %-42s: nmse=%.3e: %s\n", sc.label, nmse, ok ? "OK" : "FAIL");
+            failures += ok ? 0 : 1;
+        }
+
+        // 8b. Unaligned Q4_K src0 view (offset=4 bytes, breaks 16B uint4 alignment)
+        {
+            const int64_t K = 256, N = 64, n_exp = 16, n_used = 4, n_tok = 12;
+            const size_t row_bytes = ggml_row_size(GGML_TYPE_Q4_K, K);
+            const size_t exp_bytes = row_bytes * (size_t) N;
+            const size_t total_bytes = (size_t) (K * N * n_exp) + 16;
+            std::vector<int32_t> idv((size_t) (n_used * n_tok));
+            for (int64_t t = 0; t < n_tok; ++t) {
+                for (int64_t u = 0; u < n_used; ++u) {
+                    idv[(size_t) (t * n_used + u)] = (int32_t) ((t * 5 + u * 3) % n_exp);
+                }
+            }
+            // build deterministic Q4_K weight payload once on host
+            std::vector<uint8_t> raw_w(total_bytes, 0);
+            {
+                ggml_context * ctmp = graph_ctx(8);
+                ggml_tensor * wtmp = ggml_new_tensor_3d(ctmp, GGML_TYPE_Q4_K, K, N, n_exp);
+                ggml_backend_buffer_t btmp = ggml_backend_alloc_ctx_tensors(ctmp, cpu);
+                fill_tensor_det(wtmp, 71);
+                memcpy(raw_w.data() + 4, wtmp->data, ggml_nbytes(wtmp));
+                ggml_backend_buffer_free(btmp);
+                ggml_free(ctmp);
+            }
+            auto eval_unalign = [&](ggml_backend_t backend) {
+                ggml_context * ctx_in = graph_ctx(16);
+                ggml_tensor * raw = ggml_new_tensor_1d(ctx_in, GGML_TYPE_I8, (int64_t) total_bytes);
+                ggml_tensor * x   = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, K, 1, n_tok);
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, n_used, n_tok);
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                ggml_backend_tensor_set(raw, raw_w.data(), 0, total_bytes);
+                fill_tensor_det(x, 73);
+                ggml_backend_tensor_set(ids, idv.data(), 0, ggml_nbytes(ids));
+
+                ggml_context * ctx = graph_ctx(32);
+                ggml_tensor * w   = ggml_view_3d(ctx, raw, K, N, n_exp, row_bytes, exp_bytes, 4);
+                w->type = GGML_TYPE_Q4_K;
+                w->nb[0] = ggml_type_size(GGML_TYPE_Q4_K);
+                ggml_tensor * out = ggml_mul_mat_id(ctx, w, x, ids);
+                ggml_cgraph * gf  = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                ggml_backend_graph_compute(backend, gf);
+
+                std::vector<float> res((size_t) ggml_nelements(out));
+                ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return res;
+            };
+            const auto got = eval_unalign(gpu);
+            const auto ref = eval_unalign(cpu);
+            double sse = 0.0, ssq = 0.0;
+            bool finite = true;
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (!std::isfinite(got[i])) { finite = false; break; }
+                const double d = (double) got[i] - (double) ref[i];
+                sse += d * d;
+                ssq += (double) ref[i] * (double) ref[i];
+            }
+            const double nmse = ssq > 0.0 ? sse / ssq : sse;
+            const bool ok = finite && nmse <= 1e-4;
+            std::printf("Pack4C1 %-42s: nmse=%.3e: %s\n", "Q4_K unaligned-view src0 guard", nmse, ok ? "OK" : "FAIL");
+            failures += ok ? 0 : 1;
+        }
+
+        // 8c. F16 src1 on Tier 2 TM=16 (_f16_n_w64) and TM=32 (_f16_w64)
+        struct f16_src1_case {
+            const char * label;
+            ggml_type    wt;
+            int64_t      K, N, n_exp, n_used, n_tok;
+        };
+        const f16_src1_case f16_cases[] = {
+            { "F16 src1 TM=16 Q8_0",  GGML_TYPE_Q8_0, 256, 64, 32, 2, 32 },
+            { "F16 src1 TM=16 Q4_K",  GGML_TYPE_Q4_K, 256, 64, 32, 2, 32 },
+            { "F16 src1 TM=16 F16",   GGML_TYPE_F16,  256, 64, 32, 2, 32 },
+            { "F16 src1 TM=32 Q8_0",  GGML_TYPE_Q8_0, 256, 64, 16, 4, 32 },
+        };
+        for (const auto & fc : f16_cases) {
+            std::vector<int32_t> idv((size_t) (fc.n_used * fc.n_tok));
+            for (int64_t t = 0; t < fc.n_tok; ++t) {
+                for (int64_t u = 0; u < fc.n_used; ++u) {
+                    idv[(size_t) (t * fc.n_used + u)] = ((t + u) % 9 == 0) ? -1 : (int32_t) ((t * 5 + u * 3) % fc.n_exp);
+                }
+            }
+            auto eval_f16s1 = [&](ggml_backend_t backend, bool f16_src1) {
+                ggml_context * ctx_in = graph_ctx(16);
+                ggml_tensor * w   = ggml_new_tensor_3d(ctx_in, fc.wt, fc.K, fc.N, fc.n_exp);
+                ggml_tensor * xf  = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, fc.K, 1, fc.n_tok);
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, fc.n_used, fc.n_tok);
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                fill_tensor_det(w, 79);
+                fill_tensor_det(xf, 83);
+                ggml_backend_tensor_set(ids, idv.data(), 0, ggml_nbytes(ids));
+
+                ggml_context * ctx = graph_ctx(32);
+                ggml_tensor * x   = f16_src1 ? xf : ggml_cast(ctx, xf, GGML_TYPE_F32);
+                ggml_tensor * out = ggml_mul_mat_id(ctx, w, x, ids);
+                ggml_cgraph * gf  = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                ggml_backend_graph_compute(backend, gf);
+
+                std::vector<float> res((size_t) ggml_nelements(out));
+                ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return res;
+            };
+            const auto got = eval_f16s1(gpu, true);
+            const auto ref = eval_f16s1(cpu, false);
+            double sse = 0.0, ssq = 0.0;
+            bool finite = true;
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (!std::isfinite(got[i])) { finite = false; break; }
+                const double d = (double) got[i] - (double) ref[i];
+                sse += d * d;
+                ssq += (double) ref[i] * (double) ref[i];
+            }
+            const double nmse = ssq > 0.0 ? sse / ssq : sse;
+            const bool ok = finite && nmse <= 1e-4;
+            std::printf("Pack4C1 %-42s: nmse=%.3e: %s\n", fc.label, nmse, ok ? "OK" : "FAIL");
+            failures += ok ? 0 : 1;
+        }
+
+        // 8d. Heavy-collision / uneven-count / determinism stress (1-WG Tier 1 + Multi-WG Tier 2)
+        {
+            const int64_t K = 512, N = 256, n_exp = 256, n_used = 8, n_tok = 16;
+            std::vector<int32_t> idv((size_t) (n_used * n_tok));
+            // uneven Zipfian counts hitting nr = 1, 2, 3, 4 and multi-block hot experts on default Tier 1
+            for (int64_t t = 0; t < n_tok; ++t) {
+                idv[(size_t) (t * n_used + 0)] = (t < 15) ? 0 : 10;
+                idv[(size_t) (t * n_used + 1)] = (t < 13) ? 1 : (int32_t)(20 + t);
+                idv[(size_t) (t * n_used + 2)] = (t < 6)  ? 2 : (int32_t)(40 + t);
+                idv[(size_t) (t * n_used + 3)] = (int32_t) (70 + (t % 7));
+                idv[(size_t) (t * n_used + 4)] = (int32_t) (90 + (t % 5));
+                idv[(size_t) (t * n_used + 5)] = (int32_t) (110 + (t % 11));
+                idv[(size_t) (t * n_used + 6)] = (int32_t) (150 + t);
+                idv[(size_t) (t * n_used + 7)] = (int32_t) (200 + (t % 9));
+            }
+            const ggml_type dtypes[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_BF16 };
+            for (int per_slot = 0; per_slot < 2; ++per_slot) {
+                for (ggml_type wt : dtypes) {
+                    const int64_t ne11 = per_slot ? n_used : 1;
+                    ggml_context * ctx_c = graph_ctx(16);
+                    ggml_tensor * wc   = ggml_new_tensor_3d(ctx_c, wt, K, N, n_exp);
+                    ggml_tensor * xc   = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F32, K, ne11, n_tok);
+                    ggml_tensor * idsc = ggml_new_tensor_2d(ctx_c, GGML_TYPE_I32, n_used, n_tok);
+                    ggml_backend_buffer_t buf_c = ggml_backend_alloc_ctx_tensors(ctx_c, cpu);
+                    fill_tensor_det(wc, 89);
+                    fill_tensor_det(xc, 97);
+                    ggml_backend_tensor_set(idsc, idv.data(), 0, ggml_nbytes(idsc));
+
+                    std::vector<float> ref((size_t) (N * n_used * n_tok));
+                    {
+                        ggml_context * cg = graph_ctx(32);
+                        ggml_tensor * out = ggml_mul_mat_id(cg, wc, xc, idsc);
+                        ggml_cgraph * gf  = ggml_new_graph(cg);
+                        ggml_build_forward_expand(gf, out);
+                        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
+                        ggml_gallocr_alloc_graph(ga, gf);
+                        ggml_backend_graph_compute(cpu, gf);
+                        ggml_backend_tensor_get(out, ref.data(), 0, ggml_nbytes(out));
+                        ggml_gallocr_free(ga);
+                        ggml_free(cg);
+                    }
+
+                    ggml_context * ctx_g = graph_ctx(16);
+                    ggml_tensor * wg   = ggml_new_tensor_3d(ctx_g, wt, K, N, n_exp);
+                    ggml_tensor * xg   = ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, K, ne11, n_tok);
+                    ggml_tensor * idsg = ggml_new_tensor_2d(ctx_g, GGML_TYPE_I32, n_used, n_tok);
+                    ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors(ctx_g, gpu);
+                    ggml_backend_tensor_set(wg,   wc->data,   0, ggml_nbytes(wg));
+                    ggml_backend_tensor_set(xg,   xc->data,   0, ggml_nbytes(xg));
+                    ggml_backend_tensor_set(idsg, idv.data(), 0, ggml_nbytes(idsg));
+
+                    ggml_context * cg = graph_ctx(32);
+                    ggml_tensor * out = ggml_mul_mat_id(cg, wg, xg, idsg);
+                    ggml_cgraph * gf  = ggml_new_graph(cg);
+                    ggml_build_forward_expand(gf, out);
+                    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
+                    ggml_gallocr_alloc_graph(ga, gf);
+
+                    std::vector<float> r0((size_t) ggml_nelements(out));
+                    std::vector<float> r ((size_t) ggml_nelements(out));
+                    double max_nmse = 0.0;
+                    double max_diff_r0 = 0.0;
+                    int n_nondet = 0;
+                    for (int rep = 0; rep < 10; ++rep) {
+                        ggml_backend_graph_compute(gpu, gf);
+                        ggml_backend_tensor_get(out, r.data(), 0, ggml_nbytes(out));
+                        if (rep == 0) {
+                            r0 = r;
+                        }
+                        double sse = 0.0, ssq = 0.0;
+                        bool diff = false;
+                        for (size_t i = 0; i < r.size(); ++i) {
+                            const double d = (double) r[i] - (double) ref[i];
+                            sse += d * d;
+                            ssq += (double) ref[i] * (double) ref[i];
+                            const double dr = std::fabs((double) r[i] - (double) r0[i]);
+                            if (dr > 0.0) { diff = true; max_diff_r0 = std::max(max_diff_r0, dr); }
+                        }
+                        if (diff) { n_nondet++; }
+                        max_nmse = std::max(max_nmse, ssq > 0.0 ? sse / ssq : sse);
+                    }
+                    const bool ok = max_nmse <= 1e-4 && n_nondet == 0;
+                    std::printf("Pack4C1 Zipf %-6s %-22s: max_nmse=%.3e nondet=%d/10 max_dr=%.3e: %s\n",
+                        ggml_type_name(wt), per_slot ? "per-slot" : "bcast", max_nmse, n_nondet, max_diff_r0, ok ? "OK" : "FAIL");
+                    failures += ok ? 0 : 1;
+
+                    ggml_gallocr_free(ga);
+                    ggml_free(cg);
+                    ggml_backend_buffer_free(buf_g);
+                    ggml_free(ctx_g);
+                    ggml_backend_buffer_free(buf_c);
+                    ggml_free(ctx_c);
+                }
+            }
+
+            // Multi-WG scatter_place determinism (T = 5120 > 4096)
+            {
+                const int64_t K2 = 256, N2 = 64, n_exp2 = 64, n_used2 = 8, n_tok2 = 640;
+                std::vector<int32_t> idv2((size_t) (n_used2 * n_tok2));
+                for (int64_t t = 0; t < n_tok2; ++t) {
+                    for (int64_t u = 0; u < n_used2; ++u) {
+                        idv2[(size_t) (t * n_used2 + u)] = (u == 0) ? 0 : (int32_t) ((t * 7 + u * 13) % n_exp2);
+                    }
+                }
+                ggml_context * ctx_g = graph_ctx(16);
+                ggml_tensor * wg   = ggml_new_tensor_3d(ctx_g, GGML_TYPE_Q8_0, K2, N2, n_exp2);
+                ggml_tensor * xg   = ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, K2, 1, n_tok2);
+                ggml_tensor * idsg = ggml_new_tensor_2d(ctx_g, GGML_TYPE_I32, n_used2, n_tok2);
+                ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors(ctx_g, gpu);
+                fill_tensor_det(wg, 101);
+                fill_tensor_det(xg, 103);
+                ggml_backend_tensor_set(idsg, idv2.data(), 0, ggml_nbytes(idsg));
+
+                ggml_context * cg = graph_ctx(32);
+                ggml_tensor * out = ggml_mul_mat_id(cg, wg, xg, idsg);
+                ggml_cgraph * gf  = ggml_new_graph(cg);
+                ggml_build_forward_expand(gf, out);
+                ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
+                ggml_gallocr_alloc_graph(ga, gf);
+
+                std::vector<float> r0((size_t) ggml_nelements(out));
+                std::vector<float> r ((size_t) ggml_nelements(out));
+                double max_dr = 0.0;
+                int n_nondet = 0;
+                for (int rep = 0; rep < 5; ++rep) {
+                    ggml_backend_graph_compute(gpu, gf);
+                    ggml_backend_tensor_get(out, r.data(), 0, ggml_nbytes(out));
+                    if (rep == 0) { r0 = r; }
+                    bool diff = false;
+                    for (size_t i = 0; i < r.size(); ++i) {
+                        const double dr = std::fabs((double) r[i] - (double) r0[i]);
+                        if (dr > 0.0) { diff = true; max_dr = std::max(max_dr, dr); }
+                    }
+                    if (diff) { n_nondet++; }
+                }
+                const bool ok = n_nondet == 0;
+                std::printf("Pack4C1 MultiWG T=5120 Q8_0 determinism          : nondet=%d/5 max_dr=%.3e: %s\n",
+                    n_nondet, max_dr, ok ? "OK" : "FAIL");
+                failures += ok ? 0 : 1;
+
+                ggml_gallocr_free(ga);
+                ggml_free(cg);
+                ggml_backend_buffer_free(buf_g);
+                ggml_free(ctx_g);
+            }
+        }
+    }
+
+    ggml_backend_free(gpu);
+    ggml_backend_free(cpu);
+    return failures;
+}
+
 int main() {
     const bool fa_amd_env_before = std::getenv("TOSH_FA_AMD") != nullptr;
     const std::vector<device_case> devices = {
@@ -6015,7 +6735,8 @@ int main() {
         run_tier2a_numerical_cases() +
         run_tier2b_numerical_cases() +
         run_tier2b_tp2_cases() +
-        run_pre4c_bugfix_cases();
+        run_pre4c_bugfix_cases() +
+        run_pack4c1_moe_cases();
     const bool fa_amd_env_ok = (std::getenv("TOSH_FA_AMD") != nullptr) == fa_amd_env_before;
     std::printf("TOSH_FA_AMD env untouched after Metal init: %s\n", fa_amd_env_ok ? "OK" : "FAIL");
     failures += fa_amd_env_ok ? 0 : 1;

@@ -2433,7 +2433,115 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero(g
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_metal_library_t lib, const ggml_tensor * op) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_scatter(ggml_metal_library_t lib, const char * stage) {
+    char base[128];
+    snprintf(base, sizeof(base), "kernel_moe_%s", stage);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+    }
+
+    if (strcmp(stage, "scatter_blockmap_1wg") == 0) {
+        res.smem = 8736;
+    } else if (strcmp(stage, "scatter_place") == 0) {
+        res.smem = 4624;
+    } else if (strcmp(stage, "scatter_scan") == 0 || strcmp(stage, "blockmap") == 0) {
+        res.smem = 4368;
+    } else {
+        res.smem = 4112;
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_t1(ggml_metal_library_t lib, const ggml_tensor * op) {
+    char base[128];
+    char name[160];
+
+    const ggml_type tsrc0 = op->src[0]->type;
+    const int32_t   ne00  = (int32_t) op->src[0]->ne[0];
+    const ggml_metal_device_props * props = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
+    const bool align = props->needs_aligned_loads;
+
+    int nr0 = 8;
+    bool uses_align = false;
+
+    switch (tsrc0) {
+        case GGML_TYPE_Q8_0:
+            snprintf(base, sizeof(base), "kernel_moe_t1_q8_0_f32_w64");
+            uses_align = true;
+            break;
+        case GGML_TYPE_Q4_K:
+            snprintf(base, sizeof(base), "kernel_moe_t1_q4_K_f32_w64");
+            break;
+        case GGML_TYPE_Q5_K:
+            snprintf(base, sizeof(base), "kernel_moe_t1_q5_K_f32_w64");
+            break;
+        case GGML_TYPE_Q6_K:
+            snprintf(base, sizeof(base), "kernel_moe_t1_q6_K_f32_w64");
+            uses_align = true;
+            break;
+        case GGML_TYPE_IQ4_NL:
+            snprintf(base, sizeof(base), "kernel_moe_t1_iq4_nl_f32_w64");
+            uses_align = true;
+            break;
+        case GGML_TYPE_IQ4_XS:
+            nr0 = 4;
+            snprintf(base, sizeof(base), "kernel_moe_t1_iq4_xs_f32_w64");
+            break;
+        case GGML_TYPE_NVFP4:
+            snprintf(base, sizeof(base), "kernel_moe_t1_nvfp4_f32_w64");
+            break;
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            {
+                // 4096B bank-aliasing guard: 32 lanes/row when row stride aliases HBM2 banks
+                int lanes = 16;
+                if (ne00 <= 128) {
+                    lanes = 8;
+                } else if (ne00 <= 512) {
+                    lanes = 16;
+                } else if (tsrc0 == GGML_TYPE_F32 ? (ne00 % 512 == 0) : (ne00 % 1024 == 0)) {
+                    lanes = 32;
+                }
+                nr0 = 64 / lanes;
+                const char * tname = tsrc0 == GGML_TYPE_BF16 ? "bf16e" : ggml_type_name(tsrc0);
+                snprintf(base, sizeof(base), "kernel_moe_t1_%s_f32_sw%d_w64", tname, lanes);
+            } break;
+        default:
+            GGML_ABORT("unsupported moe_t1 type");
+    }
+
+    if (uses_align) {
+        snprintf(name, sizeof(name), "%s_al=%d", base, align ? 1 : 0);
+    } else {
+        snprintf(name, sizeof(name), "%s", base);
+    }
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        if (uses_align) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_bool(cv, align, FC_MOE_W64 + 0);
+            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+            ggml_metal_cv_free(cv);
+        } else {
+            res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+        }
+    }
+
+    res.nr0  = nr0;
+    res.nr1  = 4;
+    res.nsg  = 1;
+    res.sgw  = 64;
+    res.smem = 0;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_ex(ggml_metal_library_t lib, const ggml_tensor * op, int tile_m, bool bmap) {
     char base[256];
     char name[256];
 
@@ -2450,7 +2558,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
 
-    const bool use_mm_manual = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->use_mm_manual;
+    const bool use_mm_manual = props_dev->use_mm_manual;
 
     // src1 prec [TAG_GGML_PREC]
     const bool amax = use_mm_manual && prec_f32;
@@ -2464,25 +2572,35 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
                           (tsrc0 == GGML_TYPE_BF16 && TOSH_ENV("TOSH_MM_BF16_ACC_F32") != nullptr)) &&
                          TOSH_ENV("TOSH_MM_ACC_F32_DISABLE") == nullptr;
 
-    // one grid per expert already keeps the GPU in threadgroups, so the 8x4 tile does not need
-    // the dense token floor. What it needs is an average expert that fills the narrow tile:
-    // below that its 64 columns are mostly padding and it loses (measured -5% at 14 tokens
-    // per expert, +2.3% at 45)
     static const int wide_floor = []() {
         const char * s = TOSH_ENV("TOSH_MMID_WIDE_FLOOR");
         return s ? atoi(s) : 32;
     }();
 
-    // on wave64, wide wins on q6_K at tpe >= 32 while regressing iq4_nl, nvfp4, and q4_K under real skewed routing
-    const int simd_width = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->simd_width;
+    const int simd_width = props_dev->simd_width;
     const bool wide_width_ok = simd_width != 64 ||
                                tsrc0 == GGML_TYPE_Q6_K ||
                                TOSH_ENV("TOSH_MMID_WIDE_W64_ENABLE") != nullptr;
 
     const int64_t tpe = op->src[0]->ne[2] > 0 ? op->src[2]->ne[0]*op->src[2]->ne[1] / op->src[0]->ne[2] : 0;
 
-    bool wide = use_mm_manual && tsrc1 == GGML_TYPE_F32 && wide_width_ok &&
-                tpe >= wide_floor && TOSH_ENV("TOSH_MMID_WIDE_DISABLE") == nullptr;
+    const bool w64_type_ok =
+        tsrc0 != GGML_TYPE_F8_E4M3 &&
+        (tsrc1 == GGML_TYPE_F32 || (tsrc1 == GGML_TYPE_F16 && tsrc0 != GGML_TYPE_BF16));
+
+    bool wide = false;
+    bool narrow16 = false;
+    if (tile_m == 16) {
+        narrow16 = simd_width == 64 && use_mm_manual && !amax && w64_type_ok &&
+                   TOSH_ENV("TOSH_MMID_W64_DISABLE") == nullptr;
+    } else if (tile_m == 64) {
+        wide = use_mm_manual && tsrc1 == GGML_TYPE_F32 && wide_width_ok &&
+               TOSH_ENV("TOSH_MMID_WIDE_DISABLE") == nullptr;
+    } else if (tile_m == 0) {
+        wide = use_mm_manual && tsrc1 == GGML_TYPE_F32 && wide_width_ok &&
+               tpe >= wide_floor && TOSH_ENV("TOSH_MMID_WIDE_DISABLE") == nullptr;
+    }
+
     if (wide) {
         // it needs 64 accumulators, so only where the dequant leaves the registers
         switch (tsrc0) {
@@ -2512,26 +2630,24 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
         }
     }
 
-    // the 64-lane twin lives in mul_mm_w64.metal, beside the dense one; it has no src1 rescale.
-    // q4_K stays on mmid_32 where it beats w64 across batch sizes.
-    const bool w64 = simd_width == 64 && use_mm_manual && !amax &&
-                     tsrc0 != GGML_TYPE_Q4_K &&
-                     TOSH_ENV("TOSH_MMID_W64_DISABLE") == nullptr;
+    // TM=16 exists only on w64 (all types including q4_K). For TM=32/64, q4_K defaults to mmid_32 unless overridden.
+    const bool q4k_on_w64 = TOSH_ENV("TOSH_MMID_Q4K_W64") != nullptr;
+    const bool w64 = narrow16 ||
+                     (simd_width == 64 && use_mm_manual && !amax && w64_type_ok &&
+                      (tsrc0 != GGML_TYPE_Q4_K || q4k_on_w64) &&
+                      TOSH_ENV("TOSH_MMID_W64_DISABLE") == nullptr);
 
-    // the narrow mxfp4 kernel is bfloat when the device has the type, and the manual path keeps
-    // its packed sums in that type; the wide and 64-lane variants are already half, and so is the
-    // narrow one without bfloat
-    const bool half_id = use_mm_manual && !wide && !w64 && tsrc0 == GGML_TYPE_MXFP4 && tsrc1 == GGML_TYPE_F32 &&
-                         ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_bfloat &&
+    const bool half_id = use_mm_manual && !wide && !narrow16 && !w64 && tsrc0 == GGML_TYPE_MXFP4 && tsrc1 == GGML_TYPE_F32 &&
+                         props_dev->has_bfloat &&
                          TOSH_ENV("TOSH_MMID_HALF_DISABLE") == nullptr;
 
-    // the AMD kernels keep their own names: they rescale an f32 src1 instead of keeping it whole
     const bool use_tensor = props_dev->has_tensor && !prec_f32;
-    const char * infix  = use_tensor ? "_tensor" : "";
-    const char * suffix = use_mm_manual ? "" : (prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : ""));
+    const char * infix    = use_tensor ? "_tensor" : "";
+    const char * suffix   = use_mm_manual ? "" : (prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : ""));
+    const char * tile_sfx = wide ? "_w" : (narrow16 ? "_n" : "");
     snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s%s%s%s%s", infix, ggml_metal_tname_pair(lib, tsrc0, tsrc1), ggml_type_name(tsrc1),
-             suffix, wide ? "_w" : "", w64 ? "_w64" : "", half_id ? "_h" : "");
-    snprintf(name, 256, "%s_bci=%d_mm=%d_af=%d_amax=%d", base, bc_inp, use_mm_manual, acc_f32, amax);
+             suffix, tile_sfx, w64 ? "_w64" : "", half_id ? "_h" : "");
+    snprintf(name, 256, "%s_bci=%d_mm=%d_af=%d_amax=%d_bmap=%d", base, bc_inp, use_mm_manual, acc_f32, amax, bmap ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2541,17 +2657,24 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
         ggml_metal_cv_set_bool(cv, use_mm_manual, FC_MUL_MM + 6);
         ggml_metal_cv_set_bool(cv, acc_f32,       FC_MUL_MM + 9);
         ggml_metal_cv_set_bool(cv, amax,          FC_MUL_MM + 11);
+        if (!use_tensor) {
+            ggml_metal_cv_set_bool(cv, bmap,      FC_MUL_MM + 14);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
         ggml_metal_cv_free(cv);
     }
 
-    res.smem = prec_f32 && !use_mm_manual ? 12288 : 8192;
+    res.smem = prec_f32 && !use_mm_manual ? 12288 : (narrow16 ? 5120 : 8192);
     res.nr0  = 64;
-    res.nr1  = wide ? 64 : 32;
+    res.nr1  = wide ? 64 : (narrow16 ? 16 : 32);
 
     return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_metal_library_t lib, const ggml_tensor * op) {
+    return ggml_metal_library_get_pipeline_mul_mm_id_ex(lib, op, 0, false);
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_metal_library_t lib, const ggml_tensor * op) {

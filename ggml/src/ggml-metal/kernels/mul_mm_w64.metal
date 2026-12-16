@@ -21,6 +21,8 @@ constant bool  FC_mul_mm_manual        [[function_constant(FC_MUL_MM + 6)]];
 constant bool  FC_mul_mm_narrow        [[function_constant(FC_MUL_MM + 7)]];
 constant bool  FC_mul_mm_double_buffer [[function_constant(FC_MUL_MM + 8)]];
 constant bool  FC_mul_mm_acc_f32       [[function_constant(FC_MUL_MM + 9)]];
+constant bool  FC_mul_mm_bmap_def      [[function_constant(FC_MUL_MM + 14)]];
+constant bool  FC_mul_mm_bmap = is_function_constant_defined(FC_mul_mm_bmap_def) && FC_mul_mm_bmap_def;
 
 // NLR rows and NCC columns of the output per lane. NCC 4 with 8 lanes per row block gives a
 // wave 32 columns, which is what keeps the accumulator count equal to the 32-lane path.
@@ -320,7 +322,7 @@ typedef decltype(kernel_mul_mm_w64<half, half4x4, simdgroup_half8x8, half, half2
 // The expert GEMM, same treatment as kernel_mul_mm_w64 above: one wave owns a tile instead of
 // two virtual 32-lane halves, so a wave covers 32 columns and the column index falls out of the
 // lane id. The dispatch already hands this kernel 128 threads flat, which is two whole waves.
-template<typename S0, typename S0_4x4, typename S0_8x8, typename S1, typename S1_2x4, typename S1_8x8, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread S0_4x4 &), typename T0, typename T0_4x4, typename T1, typename T1_2x4, short NLR = 4>
+template<typename S0, typename S0_4x4, typename S0_8x8, typename S1, typename S1_2x4, typename S1_8x8, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread S0_4x4 &), typename T0, typename T0_4x4, typename T1, typename T1_2x4, short NLR = 4, short NCC = 4>
 kernel void kernel_mul_mm_id_w64(
         constant ggml_metal_kargs_mul_mm_id & args,
         device const char * src0,
@@ -337,28 +339,59 @@ kernel void kernel_mul_mm_id_w64(
     threadgroup S1 * sb = (threadgroup S1 *)(shmem + 4096);
 
     constexpr int NR0 = 64;
-    constexpr int NR1 = NLR == 8 ? 64 : 32;
-    constexpr short NCC = 4;
+    constexpr int NR1 = (NLR == 8 ? 2 : 1) * (8 * NCC);
 
     constexpr int NK  = 32;
     constexpr int NL0 = NK/16;
-    constexpr int NL1 = NK/8;
+    constexpr int NL1 = NCC == 2 ? (NK/4) : (NK/8);
 
-    const int im = tgpig.z; // expert
-    const int r0 = tgpig.y*NR0;
-    const int r1 = tgpig.x*NR1;
+    const int r0 = (FC_mul_mm_bmap ? tgpig.x : tgpig.y)*NR0;
 
     device const uint32_t * tpe_u32 = (device const uint32_t *) (htpe);
     device const int32_t  * ids_i32 = (device const int32_t  *) (hids);
 
-    const int32_t neh1 = tpe_u32[im];
+    int   im;
+    short nr1;
+    int   id_base;
 
-    if (r1 >= neh1) {
-        return;
+    if (FC_mul_mm_bmap) {
+        const uint32_t n_blks = tpe_u32[0];
+        if (tgpig.y >= n_blks) {
+            return;
+        }
+        const uint32_t tag     = tpe_u32[4 + 2*tgpig.y + 0];
+        const uint32_t r_start = tpe_u32[4 + 2*tgpig.y + 1];
+        nr1 = (short) ((tag >> 16) & 0x7FFFu);
+
+        if ((tag & 0x80000000u) != 0u) {
+            const short nr0  = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+            const short lane = tiitg % 64;
+            for (short j = (short) sgitg; j < nr1; j += 2) {
+                const int f   = ids_i32[r_start + j];
+                const int ide = f % args.ne20;
+                const int idt = f / args.ne20;
+                device float * D = (device float *) dst + r0 + (int64_t) ide*args.ne0 + (int64_t) idt*args.ne1*args.ne0;
+                if (lane < nr0) {
+                    D[lane] = 0.0f;
+                }
+            }
+            return;
+        }
+
+        im      = (int) (tag & 0xFFFFu);
+        id_base = (int) r_start;
+    } else {
+        im = tgpig.z; // expert
+        const int r1 = tgpig.x*NR1;
+        const int32_t neh1 = tpe_u32[im];
+        if (r1 >= neh1) {
+            return;
+        }
+        nr1     = (neh1 - r1 < NR1) ? (neh1 - r1) : NR1;
+        id_base = im*args.ne21 + r1;
     }
 
     const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
-    const short nr1 = (    neh1 - r1 < NR1) ? (    neh1 - r1) : NR1;
 
     // a thread shouldn't load data outside of the matrix
     const short lr0  = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1; // 0 .. 63
@@ -369,8 +402,8 @@ kernel void kernel_mul_mm_id_w64(
 
     short il = il0;
 
-    const int id  = ids_i32[im*args.ne21 + r1 + lr1];
-    const int idb = NLR == 8 ? ids_i32[im*args.ne21 + r1 + lr1b] : 0;
+    const int id  = ids_i32[id_base + lr1];
+    const int idb = NLR == 8 ? ids_i32[id_base + lr1b] : 0;
 
     // int, not short: the AMD Metal compiler miscompiles device address math
     // built from short indices with ids-derived dynamic bases (reads zeros/junk
@@ -387,7 +420,7 @@ kernel void kernel_mul_mm_id_w64(
 
     device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
 
-    const short iy = 8*(tiitg % NL1);
+    const short iy = (NCC == 2 ? 4 : 8)*(tiitg % NL1);
 
     device const T1 * y = (device const T1 *)(src1
         + args.nb13*i13
@@ -452,7 +485,23 @@ kernel void kernel_mul_mm_id_w64(
             *(threadgroup vec<S0, 4> *)(sa + 64*ib1 + 8*lx + 4) = temp_a[3];
         }
 
-        {
+        if (NCC == 2) {
+            const short k_chunk = tiitg % 8;
+            const short sx = k_chunk / 2;
+            const short kh = (k_chunk % 2) * 4;
+            const short col = tiitg / 8;
+            const short sy = col / 8;
+            const short ly = col % 8;
+            const short ib = 2*sx + sy;
+
+            if (FC_mul_mm_bc_inp) {
+                for (short i = 0; i < 4; ++i) {
+                    *(sb + 64*ib + 8*ly + kh + i) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
+                }
+            } else {
+                *(threadgroup vec<S1, 4> *)(sb + 64*ib + 8*ly + kh) = vec<S1, 4>(*((device const vec<T1, 4> *) y));
+            }
+        } else {
             constexpr short ncb = NLR == 8 ? 8 : 4;
 
             const short sx = (tiitg%NL1);
@@ -491,7 +540,7 @@ kernel void kernel_mul_mm_id_w64(
         threadgroup const S0 * lsma = (sa + (NLR == 8 ? 0 : 4*64*(sgitg % 2)));
         threadgroup const S1 * lsmb = (sb + (NLR == 8 ? 4*64*sgitg : 0));
 
-        constexpr short bstride = (NLR == 8 ? 8 : 4)*64;
+        constexpr short bstride = (NLR == 8 ? 8 : (NCC == 2 ? 2 : 4))*64;
 
         if (sg_live) {
             // packed rank-1 updates on (k, k+1) pairs, flushed to float once per NK
@@ -636,8 +685,8 @@ kernel void kernel_mul_mm_id_w64(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (short j = sgitg; j < 32 && j + 32*p < nr1; j += 2) {
-            const int id = ids_i32[im*args.ne21 + r1 + 32*p + j];
+        for (short j = sgitg; j < (NCC == 2 ? 16 : 32) && j + 32*p < nr1; j += 2) {
+            const int id = ids_i32[id_base + 32*p + j];
 
             // int, not short: the AMD Metal compiler miscompiles device address math
             // built from short indices with ids-derived dynamic bases
@@ -833,3 +882,64 @@ template [[host_name("kernel_mul_mm_id_iq1_m_f16_w64")]]   kernel mul_mm_id_w64_
 template [[host_name("kernel_mul_mm_id_iq4_nl_f16_w64")]]  kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_nl,  2,     dequantize_iq4_nl,  float,  float4x4,  half, half2x4>;
 template [[host_name("kernel_mul_mm_id_iq4_xs_f16_w64")]]  kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float,  float4x4,  half, half2x4>;
 template [[host_name("kernel_mul_mm_id_tq2_0_f16_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_tq2_0,   QK_NL, dequantize_tq2_0,   float,  float4x4,  half, half2x4>;
+// narrow TM=16 (NLR=4, NCC=2) wave64 MoE tiles
+template [[host_name("kernel_mul_mm_id_f32_f32_n_w64")]]     kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   float4x4,      1,     dequantize_f32,     float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_f16_f32_n_w64")]]     kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   half4x4,       1,     dequantize_f16,     half,   half4x4,   float, float2x4, 4, 2>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_mul_mm_id_bf16_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<bfloat, bfloat4x4, simdgroup_bfloat8x8, bfloat, bfloat2x4, simdgroup_bfloat8x8, bfloat4x4,     1,     dequantize_bf16,    bfloat, bfloat4x4, float, float2x4, 4, 2>;
+#endif
+template [[host_name("kernel_mul_mm_id_bf16e_f32_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   bf16e4x4,      1,     dequantize_bf16e,   float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_q1_0_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q1_0,    8,     dequantize_q1_0,    float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_q2_0_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q2_0,    4,     dequantize_q2_0,    float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_pq2_0_f32_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_pq2_0,   8,     dequantize_pq2_0,   float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_ptq1_0_f32_n_w64")]]  kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_ptq1_0,  8,     dequantize_ptq1_0,  float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_q4_0_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q4_0,    2,     dequantize_q4_0,    float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_q4_1_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q4_1,    2,     dequantize_q4_1,    float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_q5_0_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q5_0,    2,     dequantize_q5_0,    float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_q5_1_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q5_1,    2,     dequantize_q5_1,    float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_q8_0_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q8_0,    2,     dequantize_q8_0,    float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_mxfp4_f32_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_mxfp4,   2,     dequantize_mxfp4,   float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_nvfp4_f32_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_nvfp4,   4,     dequantize_nvfp4_s6,float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_q2_K_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q2_K,    QK_NL, dequantize_q2_K,    float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_q3_K_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q3_K,    QK_NL, dequantize_q3_K,    float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_q4_K_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q4_K,    QK_NL, dequantize_q4_K,    float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_q5_K_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q5_K,    QK_NL, dequantize_q5_K,    float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_q6_K_f32_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q6_K,    QK_NL, dequantize_q6_K,    float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_iq2_xxs_f32_n_w64")]] kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq2_xxs, QK_NL, dequantize_iq2_xxs, float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_iq2_xs_f32_n_w64")]]  kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq2_xs,  QK_NL, dequantize_iq2_xs,  float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_iq3_xxs_f32_n_w64")]] kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq3_xxs, QK_NL, dequantize_iq3_xxs, float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_iq3_s_f32_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq3_s,   QK_NL, dequantize_iq3_s,   float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_iq2_s_f32_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq2_s,   QK_NL, dequantize_iq2_s,   float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_iq1_s_f32_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq1_s,   QK_NL, dequantize_iq1_s,   float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_iq1_m_f32_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq1_m,   QK_NL, dequantize_iq1_m,   float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_iq4_nl_f32_n_w64")]]  kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_nl,  2,     dequantize_iq4_nl,  float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_iq4_xs_f32_n_w64")]]  kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_tq2_0_f32_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_tq2_0,   QK_NL, dequantize_tq2_0,   float,  float4x4,  float, float2x4, 4, 2>;
+template [[host_name("kernel_mul_mm_id_f32_f16_n_w64")]]     kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   float4x4,      1,     dequantize_f32,     float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_f16_f16_n_w64")]]     kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   half4x4,       1,     dequantize_f16,     half,   half4x4,   half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_q1_0_f16_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q1_0,    8,     dequantize_q1_0,    float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_q2_0_f16_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q2_0,    4,     dequantize_q2_0,    float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_pq2_0_f16_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_pq2_0,   8,     dequantize_pq2_0,   float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_ptq1_0_f16_n_w64")]]  kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_ptq1_0,  8,     dequantize_ptq1_0,  float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_q4_0_f16_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q4_0,    2,     dequantize_q4_0,    float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_q4_1_f16_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q4_1,    2,     dequantize_q4_1,    float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_q5_0_f16_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q5_0,    2,     dequantize_q5_0,    float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_q5_1_f16_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q5_1,    2,     dequantize_q5_1,    float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_q8_0_f16_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q8_0,    2,     dequantize_q8_0,    float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_mxfp4_f16_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_mxfp4,   2,     dequantize_mxfp4,   float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_nvfp4_f16_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_nvfp4,   4,     dequantize_nvfp4_s6,float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_q2_K_f16_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q2_K,    QK_NL, dequantize_q2_K,    float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_q3_K_f16_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q3_K,    QK_NL, dequantize_q3_K,    float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_q4_K_f16_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q4_K,    QK_NL, dequantize_q4_K,    float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_q5_K_f16_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q5_K,    QK_NL, dequantize_q5_K,    float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_q6_K_f16_n_w64")]]    kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q6_K,    QK_NL, dequantize_q6_K,    float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_iq2_xxs_f16_n_w64")]] kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq2_xxs, QK_NL, dequantize_iq2_xxs, float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_iq2_xs_f16_n_w64")]]  kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq2_xs,  QK_NL, dequantize_iq2_xs,  float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_iq3_xxs_f16_n_w64")]] kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq3_xxs, QK_NL, dequantize_iq3_xxs, float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_iq3_s_f16_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq3_s,   QK_NL, dequantize_iq3_s,   float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_iq2_s_f16_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq2_s,   QK_NL, dequantize_iq2_s,   float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_iq1_s_f16_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq1_s,   QK_NL, dequantize_iq1_s,   float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_iq1_m_f16_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq1_m,   QK_NL, dequantize_iq1_m,   float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_iq4_nl_f16_n_w64")]]  kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_nl,  2,     dequantize_iq4_nl,  float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_iq4_xs_f16_n_w64")]]  kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float,  float4x4,  half,  half2x4,  4, 2>;
+template [[host_name("kernel_mul_mm_id_tq2_0_f16_n_w64")]]   kernel mul_mm_id_w64_t kernel_mul_mm_id_w64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_tq2_0,   QK_NL, dequantize_tq2_0,   float,  float4x4,  half,  half2x4,  4, 2>;

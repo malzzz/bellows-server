@@ -198,6 +198,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(POOL,            pool)           \
     X(TURBO,           turbo)          \
     X(TOSH_MOE,        tosh_moe)       \
+    X(MOE_W64,         moe_w64)        \
     X(MISC,            misc)
 
 enum ggml_metal_lib_kind {

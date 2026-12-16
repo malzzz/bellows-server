@@ -197,6 +197,9 @@ int ggml_metal_mv_nc2_rows(enum ggml_type type, int simd_width, int ne11, int ne
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_ex      (ggml_metal_library_t lib, const struct ggml_tensor * op, int tile_m, bool bmap);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_scatter       (ggml_metal_library_t lib, const char * stage);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_t1            (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax            (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_tosh_topk_moe     (ggml_metal_library_t lib);

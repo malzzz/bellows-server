@@ -217,6 +217,30 @@ struct ggml_metal_op {
 
     int debug_graph;
 
+    struct moe_bmap_cache {
+        bool     valid          = false;
+        bool     map_valid      = false;
+        bool     read_in_flight = false;
+        void *   ids_metal      = nullptr;
+        size_t   ids_offs       = 0;
+        size_t   ids_size       = 0;
+        int32_t  ne02           = 0;
+        int32_t  ne20           = 0;
+        int32_t  ne21           = 0;
+        uint64_t nb21           = 0;
+        int32_t  emit_tail      = 0;
+        int32_t  tile_m         = 0;
+        void *   scr_metal      = nullptr;
+        size_t   scr_offs       = 0;
+        size_t   scr_size       = 0;
+        size_t   sorted_offs    = 0;
+        size_t   sorted_size    = 0;
+        size_t   off_offs       = 0;
+        size_t   off_size       = 0;
+        size_t   map_offs       = 0;
+        size_t   map_size       = 0;
+    } moe_cache;
+
 private:
     ggml_cgraph * gf;
 
@@ -266,6 +290,8 @@ int ggml_metal_op_n_nodes(ggml_metal_op_t ctx) {
 }
 
 static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
+    ctx->moe_cache.read_in_flight = false;
+
     if (!ctx->mem_ranges) {
         return true;
     }
@@ -275,6 +301,54 @@ static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
     ggml_mem_ranges_reset(ctx->mem_ranges);
 
     return true;
+}
+
+static bool ggml_metal_range_overlaps(void * m0, size_t lo0, size_t hi0, void * m1, size_t lo1, size_t hi1) {
+    return m0 != nullptr && m0 == m1 && lo0 < hi1 && lo1 < hi0;
+}
+
+static bool ggml_metal_op_moe_cache_range_hits(const ggml_metal_op_t ctx, void * metal, size_t lo, size_t hi) {
+    if (!ctx->moe_cache.valid || metal == nullptr || lo >= hi) {
+        return false;
+    }
+    const auto & mc = ctx->moe_cache;
+    return ggml_metal_range_overlaps(metal, lo, hi, mc.ids_metal, mc.ids_offs, mc.ids_offs + mc.ids_size) ||
+           ggml_metal_range_overlaps(metal, lo, hi, mc.scr_metal, mc.scr_offs, mc.scr_offs + mc.scr_size);
+}
+
+static bool ggml_metal_op_moe_cache_tensor_hits(const ggml_metal_op_t ctx, const ggml_tensor * t) {
+    if (!ctx->moe_cache.valid || !t) {
+        return false;
+    }
+    const ggml_tensor * base = t;
+    while (base->view_src) {
+        base = base->view_src;
+    }
+    ggml_backend_buffer_t buf = base->buffer;
+    if (!buf || ggml_backend_buffer_is_host(buf)) {
+        return false;
+    }
+    const ggml_metal_buffer_id bid = ggml_metal_get_buffer_id(base);
+    const size_t sz = ggml_backend_buft_get_alloc_size(buf->buft, base);
+    return ggml_metal_op_moe_cache_range_hits(ctx, bid.metal, bid.offs, bid.offs + sz);
+}
+
+static bool ggml_metal_op_moe_cache_op_writes_hit(const ggml_metal_op_t ctx, const ggml_tensor * nd) {
+    if (!ctx->moe_cache.valid || !nd) {
+        return false;
+    }
+    if (ggml_metal_op_moe_cache_tensor_hits(ctx, nd)) {
+        return true;
+    }
+    if (nd->op == GGML_OP_OPT_STEP_ADAMW) {
+        return ggml_metal_op_moe_cache_tensor_hits(ctx, nd->src[0]) ||
+               ggml_metal_op_moe_cache_tensor_hits(ctx, nd->src[2]) ||
+               ggml_metal_op_moe_cache_tensor_hits(ctx, nd->src[3]);
+    }
+    if (nd->op == GGML_OP_OPT_STEP_SGD) {
+        return ggml_metal_op_moe_cache_tensor_hits(ctx, nd->src[0]);
+    }
+    return false;
 }
 
 static bool ggml_metal_op_concurrency_check(ggml_metal_op_t ctx, const ggml_tensor * node) {
@@ -348,12 +422,24 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_cv_free(cv);
             }
             if (pz.pipeline) {
+                if (ctx->moe_cache.valid && ggml_metal_op_moe_cache_tensor_hits(ctx, node)) {
+                    if (ctx->moe_cache.read_in_flight) {
+                        ggml_metal_op_concurrency_reset(ctx);
+                    }
+                    ctx->moe_cache.valid = false;
+                }
+                if (ctx->use_concurrency) {
+                    ggml_metal_op_concurrency_reset(ctx);
+                }
                 const uint64_t n = ggml_nbytes(node);
                 const int nth = std::min<int>(256, ggml_metal_pipeline_max_theads_per_threadgroup(pz));
                 ggml_metal_encoder_set_pipeline(ctx->enc, pz);
                 ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(node), 0);
                 ggml_metal_encoder_set_bytes   (ctx->enc, (void *) &n, sizeof(n), 1);
                 ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (int) ((n + nth - 1)/nth), 1, 1, nth, 1, 1);
+                if (ctx->use_concurrency) {
+                    ggml_metal_op_concurrency_reset(ctx);
+                }
                 return 1;
             }
         }
@@ -382,12 +468,45 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         bool is_concurrent = ggml_metal_op_concurrency_check(ctx, node);
 
         if (is_concurrent && ctx->use_fusion()) {
-            int n_fuse = 1;
-            const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+            int n_fuse_chk = 1;
+            const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse_chk);
             if (fusion) {
                 // every node of the group contributes sources and destinations, check all of them
-                for (int j = 0; j < n_fuse; ++j) {
+                for (int j = 0; j < n_fuse_chk; ++j) {
                     if (!ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + j))) {
+                        is_concurrent = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // invalidate cached MoE scatter/blockmap if a non-MUL_MAT_ID write aliases its buffers;
+        // on concurrent encoders, force a barrier if an in-flight kernel is still reading scratch
+        if (ctx->moe_cache.valid && node->op != GGML_OP_MUL_MAT_ID) {
+            bool hits_cache = ggml_metal_op_moe_cache_op_writes_hit(ctx, node);
+            if (!hits_cache && ctx->use_fusion()) {
+                int n_fuse_chk = 1;
+                if (ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse_chk)) {
+                    for (int j = 1; j < n_fuse_chk; ++j) {
+                        if (ggml_metal_op_moe_cache_op_writes_hit(ctx, ctx->node(idx + j))) {
+                            hits_cache = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (hits_cache) {
+                if (ctx->moe_cache.read_in_flight) {
+                    is_concurrent = false;
+                }
+                ctx->moe_cache.valid = false;
+            } else if (ctx->use_concurrency && is_concurrent && ctx->moe_cache.read_in_flight && ctx->use_fusion()) {
+                // guard non-table custom fusions (up to 6-node tosh_topk_moe) with a barrier only;
+                // actual invalidation for fused nodes happens after dispatch once n_fuse is known
+                const int n_look = std::min(ctx->n_nodes() - idx, 6);
+                for (int j = 1; j < n_look; ++j) {
+                    if (ggml_metal_op_moe_cache_op_writes_hit(ctx, ctx->node(idx + j))) {
                         is_concurrent = false;
                         break;
                     }
@@ -443,19 +562,19 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         return 1;
     }
 
-    if ((node->op == GGML_OP_RMS_NORM ||
+    const int n_norm_fwht =
+        (node->op == GGML_OP_RMS_NORM ||
          (node->op == GGML_OP_ADD && !ggml_metal_fb_residual_armed(ctx->dev, node->src[0]) && !ggml_metal_fb_residual_armed(ctx->dev, node->src[1]))) &&
-        ctx->use_fusion() && !ctx->use_concurrency) {
-        const int n = ggml_metal_op_rms_norm_fwht(ctx, idx);
-        if (n > 0) {
-            return n;
-        }
-    }
+        ctx->use_fusion() && !ctx->use_concurrency
+            ? ggml_metal_op_rms_norm_fwht(ctx, idx)
+            : 0;
 
-    const int n_fwht = ctx->use_fusion() && (node->op == GGML_OP_MUL || node->op == GGML_OP_CONT) ?
+    const int n_fwht = n_norm_fwht == 0 && ctx->use_fusion() && (node->op == GGML_OP_MUL || node->op == GGML_OP_CONT) ?
         ggml_metal_op_fwht_fused(ctx, idx) : 0;
 
-    if (n_fwht > 0) {
+    if (n_norm_fwht > 0) {
+        n_fuse = n_norm_fwht;
+    } else if (n_fwht > 0) {
         n_fuse = n_fwht;
     } else
     switch (node->op) {
@@ -770,7 +889,12 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
 
     // update the mem ranges in the encoding context
     for (int i = 0; i < n_fuse; ++i) {
-        if (!ggml_metal_op_concurrency_add(ctx, ctx->node(idx + i))) {
+        const ggml_tensor * nd = ctx->node(idx + i);
+        if (i > 0 && ctx->moe_cache.valid && nd->op != GGML_OP_MUL_MAT_ID &&
+            ggml_metal_op_moe_cache_op_writes_hit(ctx, nd)) {
+            ctx->moe_cache.valid = false;
+        }
+        if (!ggml_metal_op_concurrency_add(ctx, nd)) {
             ggml_metal_op_concurrency_reset(ctx);
         }
     }
@@ -3495,6 +3619,12 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     const bool fusion = ggml_metal_gdn_state_fusion_on(ctx);
     const ggml_tensor * rows_src = fusion ? ggml_metal_gdn_rows_src(ctx->graph(), op) : nullptr;
     const ggml_tensor * fold_dst = fusion ? ggml_metal_gdn_fold_dst(ctx, idx) : nullptr;
+    if (fold_dst != nullptr && ctx->moe_cache.valid && ggml_metal_op_moe_cache_tensor_hits(ctx, fold_dst)) {
+        if (ctx->moe_cache.read_in_flight) {
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+        ctx->moe_cache.valid = false;
+    }
 
     ggml_metal_gdn_l2 l2q, l2k;
     const bool use_raw = ggml_get_op_params_i32(op, 3) != 0;
@@ -5572,17 +5702,15 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     return n_fuse;
 }
 
-// upper bound on the number of entry tiles emitted by kernel_mul_mm_id_map0: the full tiles
-// over all entries plus at most one partial tile per expert
-static int64_t ggml_metal_op_mul_mat_id_max_tiles(const ggml_tensor * op) {
-    const int64_t ne02 = op->src[0]->ne[2]; // n_expert
-    const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
-    const int64_t ne21 = op->src[2]->ne[1]; // n_token
-
-    const int64_t n_rows = ne20*ne21;
-    const int64_t tiles  = (n_rows + 31)/32 + (ne02 < n_rows ? ne02 : n_rows) - 1;
-
-    return n_rows < tiles ? n_rows : tiles;
+// upper bound on blocks emitted by compact blockmap for a given tile_m (includes -1 tail bucket)
+static int64_t ggml_metal_op_mul_mat_id_max_blocks(int64_t ne02, int64_t ne20, int64_t ne21, int64_t tile_m) {
+    const int64_t T = ne20 * ne21;
+    if (T <= 0) {
+        return 0;
+    }
+    const int64_t K = std::min<int64_t>(ne02 + 1, T);
+    const int64_t cap = (T - K) / tile_m + K;
+    return std::min<int64_t>(T, cap);
 }
 
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
@@ -5600,6 +5728,190 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
     const int64_t ne21 = op->src[2]->ne[1]; // n_token
 
     return ggml_type_size(GGML_TYPE_I32)*ne02*ne21;
+}
+
+size_t ggml_metal_op_mul_mat_id_extra_scratch(const ggml_tensor * op, int simd_width) {
+    assert(op->op == GGML_OP_MUL_MAT_ID);
+    GGML_UNUSED(simd_width);
+
+    const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne20 = op->src[2]->ne[0];
+    const int64_t ne21 = op->src[2]->ne[1];
+    const int64_t T    = ne20 * ne21;
+
+    if (ne02 > 1024) {
+        return ggml_metal_op_mul_mat_id_extra_tpe(op) + ggml_metal_op_mul_mat_id_extra_ids(op);
+    }
+
+    const size_t sorted_bytes = GGML_PAD((size_t) T * sizeof(int32_t), 16);
+    const size_t off_bytes    = GGML_PAD((size_t) (ne02 + 2) * sizeof(uint32_t), 16);
+    const int64_t n_wg        = T > 4096 ? (T + 2047) / 2048 : 0;
+    const size_t bcnt_bytes   = n_wg > 0 ? GGML_PAD((size_t) n_wg * (size_t) (ne02 + 1) * sizeof(uint32_t), 16) : 0;
+    const int64_t map_cap     = ggml_metal_op_mul_mat_id_max_blocks(ne02, ne20, ne21, 4);
+    const size_t map_bytes    = GGML_PAD((size_t) (4 + 2 * map_cap) * sizeof(uint32_t), 16);
+    const size_t compact      = sorted_bytes + off_bytes + std::max(bcnt_bytes, map_bytes);
+
+    if (TOSH_ENV("TOSH_W64_MMID_LEGACY") != nullptr) {
+        const size_t legacy = ggml_metal_op_mul_mat_id_extra_tpe(op) + ggml_metal_op_mul_mat_id_extra_ids(op);
+        return std::max(compact, legacy);
+    }
+
+    return compact;
+}
+
+enum ggml_metal_moe_w64_tier {
+    GGML_METAL_MOE_W64_T0_MV = 0,
+    GGML_METAL_MOE_W64_T1_FM4,
+    GGML_METAL_MOE_W64_T2_TM16,
+    GGML_METAL_MOE_W64_T2_TM32,
+    GGML_METAL_MOE_W64_T2_TM64,
+};
+
+static bool ggml_metal_op_mul_mat_id_has_tier1(const ggml_tensor * op) {
+    if (op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    const ggml_type tsrc0 = op->src[0]->type;
+    if (op->src[0]->nb[0] != ggml_type_size(tsrc0) || op->src[1]->nb[0] != sizeof(float)) {
+        return false;
+    }
+    // Tier 1 float4 activation loads require 16-byte aligned src1 rows
+    if (op->src[1]->nb[1] % 16 != 0 ||
+        (op->src[1]->ne[2] > 1 && op->src[1]->nb[2] % 16 != 0) ||
+        ((uintptr_t) op->src[1]->data % 16 != 0)) {
+        return false;
+    }
+    const int64_t ne00 = op->src[0]->ne[0];
+    size_t align0 = 0;
+    bool shape_ok = false;
+    switch (tsrc0) {
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ4_NL:
+            shape_ok = ne00 >= 32 && ne00 % 32 == 0;
+            align0   = 2;
+            break;
+        case GGML_TYPE_NVFP4:
+            shape_ok = ne00 >= 64 && ne00 % 64 == 0;
+            align0   = 4;
+            break;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+            shape_ok = ne00 >= 256 && ne00 % 256 == 0;
+            align0   = 16;
+            break;
+        case GGML_TYPE_Q6_K:
+            shape_ok = ne00 >= 256 && ne00 % 256 == 0;
+            align0   = 2;
+            break;
+        case GGML_TYPE_IQ4_XS:
+            shape_ok = ne00 >= 256 && ne00 % 256 == 0;
+            align0   = 4;
+            break;
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            shape_ok = ne00 >= 32 && ne00 % 4 == 0;
+            align0   = 4 * ggml_type_size(tsrc0);
+            break;
+        default:
+            return false;
+    }
+    return shape_ok &&
+           op->src[0]->nb[1] % align0 == 0 &&
+           (op->src[0]->ne[2] == 1 || op->src[0]->nb[2] % align0 == 0) &&
+           ((uintptr_t) op->src[0]->data % align0 == 0);
+}
+
+static ggml_metal_moe_w64_tier ggml_metal_op_mul_mat_id_w64_tier(const ggml_tensor * op) {
+    // narrow DMoE publish uses -1 skips that stay on Tier 0
+    if (op->src[2]->op == GGML_OP_TOSH_DMOE_PUBLISH && ggml_get_op_params_i32(op->src[2], 1) == 0) {
+        return GGML_METAL_MOE_W64_T0_MV;
+    }
+    if (TOSH_ENV("TOSH_W64_MMID_PREFILL_DISABLE") != nullptr) {
+        return GGML_METAL_MOE_W64_T0_MV;
+    }
+
+    const int64_t ne00 = op->src[0]->ne[0];
+    const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne20 = op->src[2]->ne[0];
+    const int64_t ne21 = op->src[2]->ne[1];
+    const int64_t T    = ne20 * ne21;
+
+    static const int t0_max = []() {
+        const char * s = TOSH_ENV("TOSH_MOE_T0_MAX");
+        return s ? atoi(s) : 16;
+    }();
+    static const int t1_max_tok = []() {
+        const char * s = TOSH_ENV("TOSH_MOE_T1_MAX_TOK");
+        return s ? atoi(s) : 0;
+    }();
+    static const int t1_max_avg = []() {
+        const char * s = TOSH_ENV("TOSH_MOE_T1_MAX_AVG");
+        return s ? atoi(s) : 2;
+    }();
+    static const int t1_max_avg_fp = []() {
+        const char * s = TOSH_ENV("TOSH_MOE_T1_MAX_AVG_FP");
+        return s ? atoi(s) : 2;
+    }();
+    static const int tm16_max_avg = []() {
+        const char * s = TOSH_ENV("TOSH_MOE_TM16_MAX_AVG");
+        return s ? atoi(s) : 3;
+    }();
+    static const int tm16_max_avg_fp = []() {
+        const char * s = TOSH_ENV("TOSH_MOE_TM16_MAX_AVG_FP");
+        return s ? atoi(s) : 18;
+    }();
+    static const int tm32_max_avg = []() {
+        const char * s = TOSH_ENV("TOSH_MOE_TM32_MAX_AVG");
+        return s ? atoi(s) : 48;
+    }();
+    static const bool t1_disable = TOSH_ENV("TOSH_MOE_T1_DISABLE") != nullptr;
+    static const bool tm16_disable = TOSH_ENV("TOSH_MOE_TM16_DISABLE") != nullptr;
+
+    const ggml_type tsrc0 = op->src[0]->type;
+    const bool is_fp = (tsrc0 == GGML_TYPE_BF16 || tsrc0 == GGML_TYPE_F16 || tsrc0 == GGML_TYPE_F32);
+    const bool can_t2 = ne00 >= 64;
+    const int tm16_cap = is_fp ? tm16_max_avg_fp : tm16_max_avg;
+
+    // F16 src1 is supported only by Tier 2 mul_mm_id
+    if (op->src[1]->type == GGML_TYPE_F16) {
+        if (!tm16_disable && T <= ne02 * tm16_cap) {
+            return GGML_METAL_MOE_W64_T2_TM16;
+        }
+        return GGML_METAL_MOE_W64_T2_TM32;
+    }
+
+    const bool has_t1 = !t1_disable && ggml_metal_op_mul_mat_id_has_tier1(op);
+    if (ne21 <= 1 || T <= t0_max) {
+        return GGML_METAL_MOE_W64_T0_MV;
+    }
+
+    const int avg_cap = is_fp ? t1_max_avg_fp : t1_max_avg;
+    const int tok_cap = t1_max_tok > 0 ? t1_max_tok :
+        ((tsrc0 == GGML_TYPE_IQ4_NL || tsrc0 == GGML_TYPE_IQ4_XS) ? 32 : 16);
+    if (has_t1 && (!can_t2 || (ne21 <= tok_cap && T <= ne02 * avg_cap))) {
+        return GGML_METAL_MOE_W64_T1_FM4;
+    }
+
+    if (!can_t2) {
+        return GGML_METAL_MOE_W64_T0_MV;
+    }
+
+    // types without Tier 1 stay on Tier 0 below the legacy token floor so small batches do not pad to 16/32
+    if (!has_t1) {
+        const int64_t min_tokens = tsrc0 == GGML_TYPE_BF16 ? 8 : 32;
+        if (ne21 < min_tokens) {
+            return GGML_METAL_MOE_W64_T0_MV;
+        }
+    }
+
+    if (!tm16_disable && T <= ne02 * tm16_cap) {
+        return GGML_METAL_MOE_W64_T2_TM16;
+    }
+    if (T <= ne02 * tm32_max_avg) {
+        return GGML_METAL_MOE_W64_T2_TM32;
+    }
+    return GGML_METAL_MOE_W64_T2_TM64;
 }
 
 // gpt-oss decode: the gate and up expert mat-vecs, their per-expert bias adds and the clamped
@@ -5759,7 +6071,317 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
     const bool mm_id_manual_ok = props_dev->simd_width == 32 ||
         TOSH_ENV("TOSH_W64_MMID_PREFILL_DISABLE") == NULL;
 
-    const bool use_mm_id = ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm || (props_dev->use_mm_manual && mm_id_manual_ok));
+    const bool use_w64_compact =
+        props_dev->simd_width == 64 &&
+        props_dev->use_mm_manual &&
+        mm_id_manual_ok &&
+        ne02_run <= 1024 &&
+        TOSH_ENV("TOSH_W64_MMID_LEGACY") == nullptr;
+
+    if (use_w64_compact) {
+        const ggml_metal_moe_w64_tier tier = ggml_metal_op_mul_mat_id_w64_tier(op);
+
+        if (tier != GGML_METAL_MOE_W64_T0_MV) {
+            const int64_t T = (int64_t) ne20 * (int64_t) ne21;
+            const int32_t emit_tail = (op->src[2]->op != GGML_OP_TOSH_DMOE_PUBLISH) ? 1 : 0;
+
+            ggml_metal_pipeline_with_params main_ppl;
+            int32_t tile_m = 4;
+            if (tier == GGML_METAL_MOE_W64_T1_FM4) {
+                main_ppl = ggml_metal_library_get_pipeline_moe_t1(lib, op);
+                tile_m   = 4;
+            } else {
+                const int req_tile = tier == GGML_METAL_MOE_W64_T2_TM16 ? 16 :
+                                     (tier == GGML_METAL_MOE_W64_T2_TM64 ? 64 : 32);
+                main_ppl = ggml_metal_library_get_pipeline_mul_mm_id_ex(lib, op, req_tile, true);
+                tile_m   = main_ppl.nr1;
+            }
+
+            const size_t sorted_bytes = GGML_PAD((size_t) T * sizeof(int32_t), 16);
+            const size_t off_bytes    = GGML_PAD((size_t) (ne02_run + 2) * sizeof(uint32_t), 16);
+            const int32_t n_wg        = T > 4096 ? (int32_t) ((T + 2047) / 2048) : 0;
+            const size_t bcnt_bytes   = n_wg > 0 ? GGML_PAD((size_t) n_wg * (size_t) (ne02_run + 1) * sizeof(uint32_t), 16) : 0;
+            const int64_t map_cap     = ggml_metal_op_mul_mat_id_max_blocks(ne02_run, ne20, ne21, tile_m);
+            const size_t map_bytes    = GGML_PAD((size_t) (4 + 2 * map_cap) * sizeof(uint32_t), 16);
+            const size_t scr_size     = sorted_bytes + off_bytes + std::max(bcnt_bytes, map_bytes);
+
+            ggml_metal_buffer_id my_sorted = bid_dst;
+            my_sorted.offs += ggml_nbytes(op);
+
+            ggml_metal_buffer_id my_off = my_sorted;
+            my_off.offs += sorted_bytes;
+
+            ggml_metal_buffer_id my_bcnt_map = my_off;
+            my_bcnt_map.offs += off_bytes;
+
+            static const bool cache_disable = TOSH_ENV("TOSH_MOE_CACHE_DISABLE") != nullptr;
+
+            const size_t ids_span = std::max<size_t>(
+                ggml_nbytes(op->src[2]),
+                ne21 > 0 ? (size_t) (ne21 - 1) * nb21 + (size_t) ne20 * sizeof(int32_t) : 0);
+
+            const size_t dst_bytes = ggml_nbytes(op);
+            const bool dst_hits_cache =
+                ctx->moe_cache.valid &&
+                ggml_metal_op_moe_cache_range_hits(ctx, bid_dst.metal, bid_dst.offs, bid_dst.offs + dst_bytes);
+
+            const bool cache_key_match =
+                !cache_disable &&
+                !dst_hits_cache &&
+                ctx->moe_cache.valid &&
+                ctx->moe_cache.ids_metal == bid_src2.metal &&
+                ctx->moe_cache.ids_offs  == bid_src2.offs &&
+                ctx->moe_cache.ne02      == ne02_run &&
+                ctx->moe_cache.ne20      == ne20 &&
+                ctx->moe_cache.ne21      == ne21 &&
+                ctx->moe_cache.nb21      == nb21 &&
+                ctx->moe_cache.emit_tail == emit_tail;
+
+            ggml_metal_buffer_id bid_sorted = my_sorted;
+            ggml_metal_buffer_id bid_map    = my_bcnt_map;
+
+            auto & mc = ctx->moe_cache;
+            const bool map_disjoint_core =
+                !ggml_metal_range_overlaps(my_bcnt_map.metal, my_bcnt_map.offs, my_bcnt_map.offs + map_bytes,
+                                           mc.ids_metal, mc.ids_offs, mc.ids_offs + mc.ids_size) &&
+                !ggml_metal_range_overlaps(my_bcnt_map.metal, my_bcnt_map.offs, my_bcnt_map.offs + map_bytes,
+                                           mc.scr_metal, mc.sorted_offs, mc.sorted_offs + mc.sorted_size) &&
+                !ggml_metal_range_overlaps(my_bcnt_map.metal, my_bcnt_map.offs, my_bcnt_map.offs + map_bytes,
+                                           mc.scr_metal, mc.off_offs, mc.off_offs + mc.off_size);
+
+            if (cache_key_match && mc.map_valid && mc.tile_m == tile_m) {
+                // full cross-op hit: reuse both sorted and blockmap with zero scatter/barrier
+                if (ctx->debug_graph > 1) {
+                    GGML_LOG_DEBUG("%s: moe_cache full hit (tile_m=%d)\n", __func__, tile_m);
+                }
+                bid_sorted = { mc.scr_metal, mc.sorted_offs };
+                bid_map    = { mc.scr_metal, mc.map_offs };
+                mc.read_in_flight = ctx->use_concurrency;
+            } else if (cache_key_match && map_disjoint_core) {
+                // partial hit: reuse sorted + off, emit only single-WG blockmap for new tile_m
+                if (ctx->debug_graph > 1) {
+                    GGML_LOG_DEBUG("%s: moe_cache partial hit (tile_m=%d -> %d)\n", __func__, mc.tile_m, tile_m);
+                }
+                bid_sorted = { mc.scr_metal, mc.sorted_offs };
+                ggml_metal_buffer_id cached_off = { mc.scr_metal, mc.off_offs };
+
+                const bool map_overlaps_cached =
+                    mc.map_valid &&
+                    ggml_metal_range_overlaps(bid_map.metal, bid_map.offs, bid_map.offs + map_bytes,
+                                              mc.scr_metal, mc.map_offs, mc.map_offs + mc.map_size);
+                if (map_overlaps_cached) {
+                    if (mc.read_in_flight) {
+                        ggml_metal_op_concurrency_reset(ctx);
+                    }
+                    mc.map_valid = false;
+                }
+
+                ggml_metal_kargs_moe_scatter sargs = {
+                    /*.ne        =*/ ne02_run,
+                    /*.ne20      =*/ ne20,
+                    /*.ne21      =*/ ne21,
+                    /*.nb21      =*/ nb21,
+                    /*.tile_m    =*/ tile_m,
+                    /*.n_wg      =*/ 1,
+                    /*.emit_tail =*/ emit_tail,
+                };
+                auto p_bmap = ggml_metal_library_get_pipeline_moe_scatter(lib, "blockmap");
+                ggml_metal_encoder_set_pipeline(enc, p_bmap);
+                ggml_metal_encoder_set_bytes   (enc, &sargs, sizeof(sargs), 0);
+                ggml_metal_encoder_set_buffer  (enc, cached_off, 1);
+                ggml_metal_encoder_set_buffer  (enc, bid_map,    2);
+                ggml_metal_encoder_set_threadgroup_memory_size(enc, p_bmap.smem, 0);
+                ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 256, 1, 1);
+
+                ggml_metal_op_concurrency_reset(ctx);
+                if (!mc.map_valid &&
+                    bid_map.metal == mc.scr_metal &&
+                    bid_map.offs >= mc.scr_offs &&
+                    bid_map.offs + map_bytes <= mc.scr_offs + mc.scr_size) {
+                    mc.map_offs  = bid_map.offs;
+                    mc.map_size  = map_bytes;
+                    mc.tile_m    = tile_m;
+                    mc.map_valid = true;
+                }
+                mc.read_in_flight = ctx->use_concurrency;
+            } else {
+                // cache miss: ensure any previous in-flight cache reader finishes if dst or scratch aliases
+                if (ctx->debug_graph > 1) {
+                    GGML_LOG_DEBUG("%s: moe_cache miss (valid=%d dst_hits=%d key_match=%d tile_m=%d)\n",
+                        __func__, (int) mc.valid, (int) dst_hits_cache, (int) cache_key_match, tile_m);
+                }
+                if (mc.valid &&
+                    ggml_metal_op_moe_cache_range_hits(ctx, bid_dst.metal, bid_dst.offs, bid_dst.offs + dst_bytes + scr_size)) {
+                    if (mc.read_in_flight) {
+                        ggml_metal_op_concurrency_reset(ctx);
+                    }
+                    mc.valid = false;
+                }
+
+                ggml_metal_kargs_moe_scatter sargs = {
+                    /*.ne        =*/ ne02_run,
+                    /*.ne20      =*/ ne20,
+                    /*.ne21      =*/ ne21,
+                    /*.nb21      =*/ nb21,
+                    /*.tile_m    =*/ tile_m,
+                    /*.n_wg      =*/ n_wg > 0 ? n_wg : 1,
+                    /*.emit_tail =*/ emit_tail,
+                };
+
+                if (n_wg == 0) {
+                    auto p_1wg = ggml_metal_library_get_pipeline_moe_scatter(lib, "scatter_blockmap_1wg");
+                    ggml_metal_encoder_set_pipeline(enc, p_1wg);
+                    ggml_metal_encoder_set_bytes   (enc, &sargs, sizeof(sargs), 0);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src2,    1);
+                    ggml_metal_encoder_set_buffer  (enc, my_sorted,   2);
+                    ggml_metal_encoder_set_buffer  (enc, my_off,      3);
+                    ggml_metal_encoder_set_buffer  (enc, my_bcnt_map, 4);
+                    ggml_metal_encoder_set_threadgroup_memory_size(enc, p_1wg.smem, 0);
+                    ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 256, 1, 1);
+
+                    ggml_metal_op_concurrency_reset(ctx);
+                } else {
+                    auto p_hist  = ggml_metal_library_get_pipeline_moe_scatter(lib, "scatter_hist");
+                    auto p_scan  = ggml_metal_library_get_pipeline_moe_scatter(lib, "scatter_scan");
+                    auto p_place = ggml_metal_library_get_pipeline_moe_scatter(lib, "scatter_place");
+                    auto p_bmap  = ggml_metal_library_get_pipeline_moe_scatter(lib, "blockmap");
+
+                    ggml_metal_encoder_set_pipeline(enc, p_hist);
+                    ggml_metal_encoder_set_bytes   (enc, &sargs, sizeof(sargs), 0);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src2,    1);
+                    ggml_metal_encoder_set_buffer  (enc, my_bcnt_map, 2);
+                    ggml_metal_encoder_set_threadgroup_memory_size(enc, p_hist.smem, 0);
+                    ggml_metal_encoder_dispatch_threadgroups(enc, n_wg, 1, 1, 256, 1, 1);
+
+                    ggml_metal_op_concurrency_reset(ctx);
+
+                    ggml_metal_encoder_set_pipeline(enc, p_scan);
+                    ggml_metal_encoder_set_bytes   (enc, &sargs, sizeof(sargs), 0);
+                    ggml_metal_encoder_set_buffer  (enc, my_bcnt_map, 1);
+                    ggml_metal_encoder_set_buffer  (enc, my_off,      2);
+                    ggml_metal_encoder_set_threadgroup_memory_size(enc, p_scan.smem, 0);
+                    ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 256, 1, 1);
+
+                    ggml_metal_op_concurrency_reset(ctx);
+
+                    ggml_metal_encoder_set_pipeline(enc, p_place);
+                    ggml_metal_encoder_set_bytes   (enc, &sargs, sizeof(sargs), 0);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src2,    1);
+                    ggml_metal_encoder_set_buffer  (enc, my_bcnt_map, 2);
+                    ggml_metal_encoder_set_buffer  (enc, my_sorted,   3);
+                    ggml_metal_encoder_set_threadgroup_memory_size(enc, p_place.smem, 0);
+                    ggml_metal_encoder_dispatch_threadgroups(enc, n_wg, 1, 1, 256, 1, 1);
+
+                    ggml_metal_op_concurrency_reset(ctx);
+
+                    // bcnt is dead after place; blockmap aliases the same scratch region
+                    ggml_metal_encoder_set_pipeline(enc, p_bmap);
+                    ggml_metal_encoder_set_bytes   (enc, &sargs, sizeof(sargs), 0);
+                    ggml_metal_encoder_set_buffer  (enc, my_off,      1);
+                    ggml_metal_encoder_set_buffer  (enc, my_bcnt_map, 2);
+                    ggml_metal_encoder_set_threadgroup_memory_size(enc, p_bmap.smem, 0);
+                    ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 256, 1, 1);
+
+                    ggml_metal_op_concurrency_reset(ctx);
+                }
+
+                if (!cache_disable) {
+                    mc.valid          = true;
+                    mc.map_valid      = true;
+                    mc.read_in_flight = ctx->use_concurrency;
+                    mc.ids_metal      = bid_src2.metal;
+                    mc.ids_offs       = bid_src2.offs;
+                    mc.ids_size       = ids_span;
+                    mc.ne02           = ne02_run;
+                    mc.ne20           = ne20;
+                    mc.ne21           = ne21;
+                    mc.nb21           = nb21;
+                    mc.emit_tail      = emit_tail;
+                    mc.tile_m         = tile_m;
+                    mc.scr_metal      = my_sorted.metal;
+                    mc.scr_offs       = my_sorted.offs;
+                    mc.scr_size       = scr_size;
+                    mc.sorted_offs    = my_sorted.offs;
+                    mc.sorted_size    = sorted_bytes;
+                    mc.off_offs       = my_off.offs;
+                    mc.off_size       = off_bytes;
+                    mc.map_offs       = my_bcnt_map.offs;
+                    mc.map_size       = map_bytes;
+                }
+            }
+
+            if (tier == GGML_METAL_MOE_W64_T1_FM4) {
+                ggml_metal_kargs_moe_t1 t1_args = {
+                    /*.ne00 =*/ ne00,
+                    /*.ne01 =*/ ne01,
+                    /*.ne02 =*/ ne02_run,
+                    /*.nb00 =*/ nb00,
+                    /*.nb01 =*/ nb01,
+                    /*.nb02 =*/ nb02,
+                    /*.ne11 =*/ ne11,
+                    /*.nb11 =*/ nb11,
+                    /*.nb12 =*/ nb12,
+                    /*.ne20 =*/ ne20,
+                    /*.ne0  =*/ ne0,
+                    /*.ne1  =*/ ne1,
+                };
+
+                ggml_metal_encoder_set_pipeline(enc, main_ppl);
+                ggml_metal_encoder_set_bytes   (enc, &t1_args, sizeof(t1_args), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_src0,   1);
+                ggml_metal_encoder_set_buffer  (enc, bid_src1,   2);
+                ggml_metal_encoder_set_buffer  (enc, bid_map,    3);
+                ggml_metal_encoder_set_buffer  (enc, bid_sorted, 4);
+                ggml_metal_encoder_set_buffer  (enc, bid_dst,    5);
+
+                const int n_y = (ne01 + main_ppl.nr0 - 1) / main_ppl.nr0;
+                ggml_metal_encoder_dispatch_threadgroups(enc, n_y, (int) map_cap, 1, 64, 1, 1);
+            } else {
+                ggml_metal_kargs_mul_mm_id args = {
+                    /*.ne00  =*/ ne00,
+                    /*.ne02  =*/ ne02_run,
+                    /*.nb01  =*/ nb01,
+                    /*.nb02  =*/ nb02,
+                    /*.nb03  =*/ nb03,
+                    /*.ne11  =*/ ne11,
+                    /*.nb10  =*/ nb10,
+                    /*.nb11  =*/ nb11,
+                    /*.nb12  =*/ nb12,
+                    /*.nb13  =*/ nb13,
+                    /*.ne20  =*/ ne20,
+                    /*.ne21  =*/ ne21,
+                    /*.ne0   =*/ ne0,
+                    /*.ne1   =*/ ne1,
+                    /*.r2    =*/ r2,
+                    /*.r3    =*/ r3,
+                };
+
+                ggml_metal_encoder_set_pipeline(enc, main_ppl);
+                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_src0,   1);
+                ggml_metal_encoder_set_buffer  (enc, bid_src1,   2);
+                ggml_metal_encoder_set_buffer  (enc, bid_map,    3);
+                ggml_metal_encoder_set_buffer  (enc, bid_sorted, 4);
+                ggml_metal_encoder_set_buffer  (enc, bid_dst,    5);
+                ggml_metal_encoder_set_buffer  (enc, bid_sorted, 6);
+
+                ggml_metal_encoder_set_threadgroup_memory_size(enc, main_ppl.smem, 0);
+                ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + 63) / 64, (int) map_cap, 1, 128, 1, 1);
+            }
+
+            return 1;
+        }
+    }
+
+    if (ctx->moe_cache.valid && ggml_metal_op_moe_cache_tensor_hits(ctx, op)) {
+        if (ctx->moe_cache.read_in_flight) {
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+        ctx->moe_cache.valid = false;
+    }
+
+    const bool use_mm_id = !use_w64_compact &&
+        ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm || (props_dev->use_mm_manual && mm_id_manual_ok));
 
     // the tile path maps ids without the -1 a mixed expert layer publishes
     // (map0 matches ids as 16-bit expert numbers, so the -1 of a wide publish selects nothing)
@@ -6296,6 +6918,10 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     // wave64 nvfp4 decode: fold per-expert or per-tensor scale directly into the mat-vec kernel
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
     const ggml_tensor * scale = ggml_get_src_scale(op, 0);
+    const bool nvfp4_tier0 = props_dev->simd_width == 64 && props_dev->use_mm_manual &&
+        op->src[0]->ne[2] <= 1024 && TOSH_ENV("TOSH_W64_MMID_LEGACY") == nullptr
+        ? (ggml_metal_op_mul_mat_id_w64_tier(op) == GGML_METAL_MOE_W64_T0_MV)
+        : !ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm || props_dev->use_mm_manual);
     if (op->src[0]->type == GGML_TYPE_NVFP4 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
         op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_I32 && op->src[2]->nb[0] == sizeof(int32_t) &&
         op->src[0]->nb[0] == ggml_type_size(GGML_TYPE_NVFP4) && op->src[0]->nb[1] % op->src[0]->nb[0] == 0 &&
@@ -6303,10 +6929,16 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         ggml_get_src_scale(op, 1) == nullptr &&
         props_dev->simd_width == 64 && props_dev->wave64_decode &&
         TOSH_ENV("TOSH_MVID_W64_DISABLE") == nullptr &&
-        !ggml_metal_op_mul_mat_id_use_mm(op, props_dev->has_simdgroup_mm || props_dev->use_mm_manual) &&
+        nvfp4_tier0 &&
         scale != nullptr && scale->type == GGML_TYPE_F32 && scale->nb[0] == sizeof(float) &&
         scale->ne[1] == 1 && scale->ne[2] == 1 && scale->ne[3] == 1 &&
         (scale->ne[0] == 1 || scale->ne[0] == op->src[0]->ne[2])) {
+        if (ctx->moe_cache.valid && ggml_metal_op_moe_cache_tensor_hits(ctx, op)) {
+            if (ctx->moe_cache.read_in_flight) {
+                ggml_metal_op_concurrency_reset(ctx);
+            }
+            ctx->moe_cache.valid = false;
+        }
         const bool id_skip = op->src[2] != nullptr && op->src[2]->op == GGML_OP_TOSH_DMOE_PUBLISH;
         char kname[96];
         snprintf(kname, sizeof(kname), "kernel_mul_mv_id_nvfp4_f32_w64_s_sk=%d", id_skip ? 1 : 0);
