@@ -1856,9 +1856,17 @@ bool llama_context::get_causal_attn() const {
 }
 
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
-    if (!sampler && sampling.samplers.count(seq_id) == 0) {
+    if (!sampler && sampling.samplers.count(seq_id) == 0 && sampling.sharded.count(seq_id) == 0) {
         return true;
     }
+
+    auto refresh_sharded_top_k = [&]() {
+        int32_t max_k = 0;
+        for (const auto & entry : sampling.sharded) {
+            max_k = std::max(max_k, entry.second.top_k);
+        }
+        sampling.sharded_top_k_max = max_k;
+    };
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
@@ -1867,15 +1875,79 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         const bool tp_head = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
                              (head_model && head_model->split_mode() == LLAMA_SPLIT_MODE_TENSOR);
         if (tp_head && (!head_model || !head_model->output_head_mirrored())) {
+            ggml_backend_meta_split_state head_ss = {};
+            size_t head_n_devs = 0;
+            bool has_mtp_separate_head = false;
+            if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                for (size_t il = model.hparams.n_layer(); il < model.layers.size(); ++il) {
+                    if (model.layers[il].nextn.shared_head_head != nullptr) {
+                        has_mtp_separate_head = true;
+                        break;
+                    }
+                }
+            }
+            bool has_sharded_head =
+                head_model != nullptr &&
+                head_model->output != nullptr &&
+                !has_mtp_separate_head &&
+                model.d2t == nullptr &&
+                head_model->d2t == nullptr &&
+                model.dspark_markov_w1 == nullptr &&
+                head_model->output->ne[1] >= (int64_t) model.vocab.n_tokens() &&
+                model.vocab.n_tokens() > 1 &&
+                ggml_backend_meta_tensor_split_info(head_model->output, &head_ss, &head_n_devs) &&
+                head_ss.axis == GGML_BACKEND_SPLIT_AXIS_1 &&
+                head_ss.n_segments == 1 &&
+                head_ss.nr[0] == 1 &&
+                head_n_devs > 0;
+            if (has_sharded_head && head_model->output_b != nullptr) {
+                ggml_backend_meta_split_state bias_ss = {};
+                size_t bias_n_devs = 0;
+                has_sharded_head =
+                    ggml_backend_meta_tensor_split_info(head_model->output_b, &bias_ss, &bias_n_devs) &&
+                    bias_ss.axis == GGML_BACKEND_SPLIT_AXIS_0 &&
+                    bias_ss.n_segments == 1 &&
+                    bias_ss.nr[0] == 1 &&
+                    bias_n_devs == head_n_devs;
+            }
+
+            if (has_sharded_head) {
+                const llama_sampler_sharded_info info = llama_sampler_sharded_analyze(sampler, model.vocab.n_tokens());
+                if (info.supported) {
+                    llama_sampler_chain_init_sharded(sampler, info.prefix_end);
+                    sampling.samplers[seq_id] = sampler;
+                    sampling.sharded[seq_id]  = info;
+                    refresh_sharded_top_k();
+                    sched_need_reserve = true;
+                    LLAMA_LOG_DEBUG("%s: seq_id = %d using sharded backend sampling (greedy=%d, top_k=%d, prefix=%zu)\n",
+                            __func__, (int) seq_id, (int) info.greedy_only, info.top_k, info.prefix_end);
+                    return true;
+                }
+
+                llama_sampler_chain_reset_sharded(sampler);
+                LLAMA_LOG_DEBUG("%s: sampler for seq_id = %d requires full logits on vocab-sharded output head; using CPU\n",
+                        __func__, (int) seq_id);
+                if (sampling.samplers.count(seq_id) > 0 || sampling.sharded.count(seq_id) > 0) {
+                    sched_need_reserve = true;
+                }
+                sampling.samplers.erase(seq_id);
+                sampling.sharded.erase(seq_id);
+                refresh_sharded_top_k();
+                return false;
+            }
+
+            llama_sampler_chain_reset_sharded(sampler);
             static bool warned = false;
             if (!warned) {
-                LLAMA_LOG_WARN("%s: backend sampling with SPLIT_MODE_TENSOR requires a mirrored output head (TOSH_MIRROR_OUTPUT_HEAD=1); using CPU\n", __func__);
+                LLAMA_LOG_WARN("%s: backend sampling with SPLIT_MODE_TENSOR requires a mirrored or vocab-sharded output head; using CPU\n", __func__);
                 warned = true;
             }
-            if (sampling.samplers.count(seq_id) > 0) {
+            if (sampling.samplers.count(seq_id) > 0 || sampling.sharded.count(seq_id) > 0) {
                 sched_need_reserve = true;
             }
             sampling.samplers.erase(seq_id);
+            sampling.sharded.erase(seq_id);
+            refresh_sharded_top_k();
             return false;
         }
     }
@@ -1892,6 +1964,8 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
 
         sampling.samplers[seq_id] = sampler;
+        sampling.sharded.erase(seq_id);
+        refresh_sharded_top_k();
 
         sched_need_reserve = true;
 
@@ -1899,18 +1973,23 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     }
 
     if (sampler && !can_offload) {
+        llama_sampler_chain_reset_sharded(sampler);
         LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d, cannot be offloaded to the backend\n", __func__, llama_sampler_name(sampler), seq_id);
 
-        if (sampling.samplers.count(seq_id) > 0) {
+        if (sampling.samplers.count(seq_id) > 0 || sampling.sharded.count(seq_id) > 0) {
             sched_need_reserve = true;
         }
 
         sampling.samplers.erase(seq_id);
+        sampling.sharded.erase(seq_id);
+        refresh_sharded_top_k();
 
         return false;
     }
 
     sampling.samplers.erase(seq_id);
+    sampling.sharded.erase(seq_id);
+    refresh_sharded_top_k();
 
     sched_need_reserve = true;
 
@@ -2348,9 +2427,13 @@ static void copy_tensor_async_rows(
     }
 }
 
-static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
+static bool needs_raw_logits(
+        const llama_ubatch & ubatch,
+        bool output_all,
+        const std::map<llama_seq_id, llama_sampler *> & samplers,
+        const std::map<llama_seq_id, llama_sampler_sharded_info> & sharded) {
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
-        if (!ubatch.output[i]) {
+        if (!output_all && !ubatch.output[i]) {
             continue;
         }
 
@@ -2361,8 +2444,192 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
                 return true;
             }
         }
+        if (!sharded.empty() && ubatch.n_seq_id[i] > 1) {
+            const auto it0 = sharded.find(ubatch.seq_id[i][0]);
+            for (int32_t j = 1; j < ubatch.n_seq_id[i]; ++j) {
+                const auto itj = sharded.find(ubatch.seq_id[i][j]);
+                if ((it0 == sharded.end()) != (itj == sharded.end())) {
+                    return true;
+                }
+                if (it0 != sharded.end() &&
+                        (it0->second.greedy_only != itj->second.greedy_only || it0->second.top_k != itj->second.top_k)) {
+                    return true;
+                }
+            }
+        }
     }
     return false; // all sequences use backend sampling
+}
+
+static inline uint32_t sharded_f32_key(float x) {
+    uint32_t y;
+    std::memcpy(&y, &x, sizeof(y));
+    const uint32_t ax = y & 0x7FFFFFFFu;
+    if (ax > 0x7F800000u) {
+        return 0u; // NaN sorts below -INFINITY
+    }
+    if (ax == 0u) {
+        return 0x80000000u; // canonicalize -0.0f to +0.0f
+    }
+    return (y & 0x80000000u) ? ~y : (y | 0x80000000u);
+}
+
+void llama_context::extract_sharded_sampling(
+        const llama_ubatch     & ubatch,
+        const llm_graph_result * res,
+        bool                     output_all,
+        int64_t                  n_outputs_ubatch,
+        int64_t                  n_outputs_prev) {
+    ggml_tensor * t_logits = res->t_logits;
+    ggml_tensor * t_idx    = res->t_sharded_idx;
+    ggml_tensor * t_val    = res->t_sharded_val;
+    GGML_ASSERT(t_logits != nullptr && t_idx != nullptr && t_val != nullptr);
+
+    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_idx);
+    GGML_ASSERT(backend_res != nullptr);
+    GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), t_val) == backend_res);
+
+    ggml_backend_meta_split_state ss_logits = {};
+    ggml_backend_meta_split_state ss_idx    = {};
+    size_t n_devs = 0;
+    size_t n_devs_idx = 0;
+    const bool ok_logits = ggml_backend_meta_tensor_split_info(t_logits, &ss_logits, &n_devs);
+    const bool ok_idx    = ggml_backend_meta_tensor_split_info(t_idx,    &ss_idx,    &n_devs_idx);
+    GGML_ASSERT(ok_logits && ok_idx && n_devs == n_devs_idx && n_devs > 0 && n_devs <= GGML_BACKEND_META_MAX_DEVICES);
+    GGML_ASSERT(ss_logits.axis == GGML_BACKEND_SPLIT_AXIS_0 && ss_logits.n_segments == 1 && ss_logits.nr[0] == 1);
+    GGML_ASSERT(ss_idx.axis    == GGML_BACKEND_SPLIT_AXIS_0 && ss_idx.n_segments    == 1 && ss_idx.nr[0]    == 1);
+
+    const int64_t n_vocab = model.vocab.n_tokens();
+
+    size_t  elem_off[GGML_BACKEND_META_MAX_DEVICES]     = {};
+    size_t  byte_off_idx[GGML_BACKEND_META_MAX_DEVICES] = {};
+    size_t  byte_off_val[GGML_BACKEND_META_MAX_DEVICES] = {};
+    int64_t v_off[GGML_BACKEND_META_MAX_DEVICES]        = {};
+    size_t  total_elems = 0;
+    int64_t v_cur       = 0;
+    for (size_t j = 0; j < n_devs; ++j) {
+        v_off[j]        = v_cur;
+        v_cur          += ss_logits.ne[j];
+        elem_off[j]     = total_elems;
+        byte_off_idx[j] = total_elems * sizeof(int32_t);
+        byte_off_val[j] = total_elems * sizeof(float);
+        total_elems    += (size_t) ss_idx.ne[j] * (size_t) n_outputs_ubatch;
+    }
+    GGML_ASSERT(v_cur == n_vocab);
+
+    sampling.sharded_idx_buf.resize(total_elems);
+    sampling.sharded_val_buf.resize(total_elems);
+
+    ggml_backend_meta_get_tensor_pair_shards(
+            backend_res,
+            t_idx, sampling.sharded_idx_buf.data(), byte_off_idx,
+            t_val, sampling.sharded_val_buf.data(), byte_off_val);
+
+    int64_t row_u = 0;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (!output_all && !ubatch.output[i]) {
+            continue;
+        }
+        const int64_t row = n_outputs_prev + row_u;
+
+        bool all_sharded = ubatch.n_seq_id[i] > 0;
+        llama_sampler_sharded_info info;
+        if (all_sharded) {
+            const auto it0 = sampling.sharded.find(ubatch.seq_id[i][0]);
+            if (it0 == sampling.sharded.end()) {
+                all_sharded = false;
+            } else {
+                info = it0->second;
+                for (int32_t s = 1; s < ubatch.n_seq_id[i]; ++s) {
+                    const auto its = sampling.sharded.find(ubatch.seq_id[i][s]);
+                    if (its == sampling.sharded.end() ||
+                            its->second.greedy_only != info.greedy_only ||
+                            its->second.top_k != info.top_k) {
+                        all_sharded = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (all_sharded) {
+            if (info.greedy_only) {
+                bool        has_best = false;
+                llama_token best_id  = 0;
+                float       best_val = 0.0f;
+                uint32_t    best_key = 0u;
+
+                for (size_t j = 0; j < n_devs; ++j) {
+                    const int64_t k_j = ss_idx.ne[j];
+                    if (k_j <= 0) {
+                        continue;
+                    }
+                    const int32_t * idx_j = sampling.sharded_idx_buf.data() + elem_off[j] + (size_t) row_u * (size_t) k_j;
+                    const float   * val_j = sampling.sharded_val_buf.data() + elem_off[j] + (size_t) row_u * (size_t) k_j;
+                    for (int64_t c = 0; c < k_j; ++c) {
+                        const int32_t local_id = idx_j[c];
+                        GGML_ASSERT(local_id >= 0 && local_id < ss_logits.ne[j]);
+                        const llama_token gid = (llama_token) (v_off[j] + local_id);
+                        const float       val = val_j[c];
+                        const uint32_t    key = sharded_f32_key(val);
+                        if (!has_best || key > best_key || (key == best_key && gid < best_id)) {
+                            has_best = true;
+                            best_id  = gid;
+                            best_val = val;
+                            best_key = key;
+                        }
+                    }
+                }
+                GGML_ASSERT(has_best);
+
+                sampling.sampled.data[row] = best_id;
+                sampling.logits.data[(size_t) row * n_vocab] = best_val;
+                sampling.logits_count[row] = 1;
+                sampling.candidates.data[(size_t) row * n_vocab] = best_id;
+                sampling.candidates_count[row] = 1;
+            } else {
+                auto & merge_buf = sampling.sharded_merge_buf;
+                merge_buf.clear();
+
+                for (size_t j = 0; j < n_devs; ++j) {
+                    const int64_t k_j = ss_idx.ne[j];
+                    if (k_j <= 0) {
+                        continue;
+                    }
+                    const int32_t * idx_j = sampling.sharded_idx_buf.data() + elem_off[j] + (size_t) row_u * (size_t) k_j;
+                    const float   * val_j = sampling.sharded_val_buf.data() + elem_off[j] + (size_t) row_u * (size_t) k_j;
+                    for (int64_t c = 0; c < k_j; ++c) {
+                        const int32_t local_id = idx_j[c];
+                        GGML_ASSERT(local_id >= 0 && local_id < ss_logits.ne[j]);
+                        const llama_token gid = (llama_token) (v_off[j] + local_id);
+                        const float       val = val_j[c];
+                        merge_buf.push_back({ gid, val, sharded_f32_key(val) });
+                    }
+                }
+
+                const size_t k_out = std::min<size_t>((size_t) info.top_k, merge_buf.size());
+                GGML_ASSERT(k_out > 0 && k_out <= (size_t) n_vocab);
+
+                std::partial_sort(merge_buf.begin(), merge_buf.begin() + k_out, merge_buf.end(),
+                        [](const sampling_info::sharded_cand & a, const sampling_info::sharded_cand & b) {
+                            return a.key != b.key ? a.key > b.key : a.id < b.id;
+                        });
+
+                sampling.sampled.data[row] = LLAMA_TOKEN_NULL;
+                float       * dst_logits = sampling.logits.data     + (size_t) row * n_vocab;
+                llama_token * dst_cands  = sampling.candidates.data + (size_t) row * n_vocab;
+                for (size_t c = 0; c < k_out; ++c) {
+                    dst_logits[c] = merge_buf[c].val;
+                    dst_cands[c]  = merge_buf[c].id;
+                }
+                sampling.logits_count[row]     = (uint32_t) k_out;
+                sampling.candidates_count[row] = (uint32_t) k_out;
+            }
+        }
+
+        row_u++;
+    }
+    GGML_ASSERT(row_u == n_outputs_ubatch);
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
@@ -2425,6 +2692,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 seq_output_count[seq_id]++;
                 auto sampler = sampling.samplers.find(seq_id);
                 if (sampler != sampling.samplers.end() &&
+                        sampling.sharded.find(seq_id) == sampling.sharded.end() &&
                         seq_output_count[seq_id] > (int32_t) cparams.n_outputs_max_per_seq) {
                     LLAMA_LOG_ERROR("%s: backend sampling supports at most %u outputs per sequence "
                             "(seq_id %d had %d)\n", __func__, cparams.n_outputs_max_per_seq,
@@ -2552,7 +2820,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
-        llama_sampler_backend_begin(entry.second);
+        if (sampling.sharded.find(entry.first) == sampling.sharded.end()) {
+            llama_sampler_backend_begin(entry.second);
+        }
     }
 
     int64_t n_outputs_prev = 0;
@@ -2662,7 +2932,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, n_outputs_all == n_tokens_all, sampling.samplers, sampling.sharded)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -2769,7 +3039,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
         }
 
-        if (has_samplers) {
+        if (res->t_sharded_idx != nullptr && res->t_sharded_val != nullptr && n_outputs > 0) {
+            extract_sharded_sampling(ubatch, res, n_outputs_all == n_tokens_all, n_outputs, n_outputs_prev);
+        } else if (has_samplers) {
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
@@ -3173,8 +3445,12 @@ uint32_t llama_context::graph_max_nodes() const {
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
-    for (const auto & [seq_id, sampler] : sampling.samplers) {
-        res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+    if (sampling.sharded_top_k_max > 0) {
+        res += 8;
+    } else {
+        for (const auto & [seq_id, sampler] : sampling.samplers) {
+            res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+        }
     }
 
     if (cparams.training) {
@@ -3345,6 +3621,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
+        /*.sharded_sampling_top_k =*/ sampling.sharded_top_k_max,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,

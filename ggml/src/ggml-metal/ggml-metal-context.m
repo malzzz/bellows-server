@@ -1583,6 +1583,10 @@ void ggml_metal_read_batch_begin(ggml_metal_t ctx) {
     ggml_metal_device_read_batch_begin(ctx->dev);
 }
 
+void ggml_metal_read_batch_commit(ggml_metal_t ctx) {
+    ggml_metal_device_read_batch_commit(ctx->dev);
+}
+
 void ggml_metal_read_batch_end(ggml_metal_t ctx) {
     ggml_metal_device_read_batch_end(ctx->dev);
 }

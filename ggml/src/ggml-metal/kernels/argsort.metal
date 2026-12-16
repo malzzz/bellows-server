@@ -8,6 +8,33 @@ constant bool FC_topk_moe_pbias     [[function_constant(FC_TOPK_MOE + 4)]];
 
 constant int  FC_moe_reduce_n_expert_used [[function_constant(FC_MOE_REDUCE + 0)]];
 
+static inline uint ggml_top_k_f2ui(float x) {
+    uint y = as_type<uint>(x);
+    const uint ax = y & 0x7FFFFFFFu;
+    if (ax > 0x7F800000u) {
+        return 0u; // NaN sorts below -INFINITY
+    }
+    if (ax == 0u) {
+        return 0x80000000u; // canonicalize -0.0f to +0.0f
+    }
+    if ((y & 0x80000000u) != 0u) {
+        y ^= 0xFFFFFFFFu; // negative floats: flip all bits
+    } else {
+        y |= 0x80000000u; // positive floats: set the sign bit
+    }
+    return y;
+}
+
+template<ggml_sort_order order>
+static inline bool ggml_argsort_after(device const float * row, int32_t a, int32_t b) {
+    const uint ka = ggml_top_k_f2ui(row[a]);
+    const uint kb = ggml_top_k_f2ui(row[b]);
+    if (ka != kb) {
+        return order == GGML_SORT_ORDER_ASC ? (ka > kb) : (ka < kb);
+    }
+    return a > b;
+}
+
 // bitonic sort implementation following the CUDA kernels as reference
 typedef void (argsort_t)(
         constant   ggml_metal_kargs_argsort & args,
@@ -49,17 +76,13 @@ kernel void kernel_argsort_f32_i32(
             if (ixj > col) {
                 if ((col & k) == 0) {
                     if (shmem_i32[col] >= args.ne00 ||
-                       (shmem_i32[ixj] <  args.ne00 && (order == GGML_SORT_ORDER_ASC ?
-                            src0_row[shmem_i32[col]] > src0_row[shmem_i32[ixj]] :
-                            src0_row[shmem_i32[col]] < src0_row[shmem_i32[ixj]]))
+                       (shmem_i32[ixj] <  args.ne00 && ggml_argsort_after<order>(src0_row, shmem_i32[col], shmem_i32[ixj]))
                     ) {
                         SWAP(shmem_i32[col], shmem_i32[ixj]);
                     }
                 } else {
                     if (shmem_i32[ixj] >= args.ne00 ||
-                       (shmem_i32[col] <  args.ne00 && (order == GGML_SORT_ORDER_ASC ?
-                            src0_row[shmem_i32[col]] < src0_row[shmem_i32[ixj]] :
-                            src0_row[shmem_i32[col]] > src0_row[shmem_i32[ixj]]))
+                       (shmem_i32[col] <  args.ne00 && ggml_argsort_after<order>(src0_row, shmem_i32[ixj], shmem_i32[col]))
                     ) {
                         SWAP(shmem_i32[col], shmem_i32[ixj]);
                     }
@@ -158,15 +181,7 @@ kernel void kernel_argsort_merge_f32_i32(
         const int32_t idx0 = tmp0[mid];
         const int32_t idx1 = tmp1[k0 - mid - 1];
 
-        const float val0 = src0_row[idx0];
-        const float val1 = src0_row[idx1];
-
-        bool take_left;
-        if (order == GGML_SORT_ORDER_ASC) {
-            take_left = (val0 <= val1);
-        } else {
-            take_left = (val0 >= val1);
-        }
+        const bool take_left = !ggml_argsort_after<order>(src0_row, idx0, idx1);
 
         if (take_left) {
             low = mid + 1;
@@ -180,17 +195,17 @@ kernel void kernel_argsort_merge_f32_i32(
 
     // keep the merge fronts into registers
     int32_t idx0 = 0;
-    float   val0 = 0.0f;
+    uint    key0 = 0u;
     if (i < len0) {
         idx0 = tmp0[i];
-        val0 = src0_row[idx0];
+        key0 = ggml_top_k_f2ui(src0_row[idx0]);
     }
 
     int32_t idx1 = 0;
-    float   val1 = 0.0f;
+    uint    key1 = 0u;
     if (j < len1) {
         idx1 = tmp1[j];
-        val1 = src0_row[idx1];
+        key1 = ggml_top_k_f2ui(src0_row[idx1]);
     }
 
     for (int k = k0; k < k1; ++k) {
@@ -209,10 +224,10 @@ kernel void kernel_argsort_merge_f32_i32(
         } else {
             bool take_left;
 
-            if (order == GGML_SORT_ORDER_ASC) {
-                take_left = (val0 <= val1);
+            if (key0 != key1) {
+                take_left = order == GGML_SORT_ORDER_ASC ? (key0 < key1) : (key0 > key1);
             } else {
-                take_left = (val0 >= val1);
+                take_left = idx0 < idx1;
             }
 
             if (take_left) {
@@ -220,14 +235,14 @@ kernel void kernel_argsort_merge_f32_i32(
                 ++i;
                 if (i < len0) {
                     idx0 = tmp0[i];
-                    val0 = src0_row[idx0];
+                    key0 = ggml_top_k_f2ui(src0_row[idx0]);
                 }
             } else {
                 out_idx = idx1;
                 ++j;
                 if (j < len1) {
                     idx1 = tmp1[j];
-                    val1 = src0_row[idx1];
+                    key1 = ggml_top_k_f2ui(src0_row[idx1]);
                 }
             }
         }
@@ -238,23 +253,6 @@ kernel void kernel_argsort_merge_f32_i32(
 
 template [[host_name("kernel_argsort_merge_f32_i32_asc")]]  kernel argsort_merge_t kernel_argsort_merge_f32_i32<GGML_SORT_ORDER_ASC>;
 template [[host_name("kernel_argsort_merge_f32_i32_desc")]] kernel argsort_merge_t kernel_argsort_merge_f32_i32<GGML_SORT_ORDER_DESC>;
-
-static inline uint ggml_top_k_f2ui(float x) {
-    uint y = as_type<uint>(x);
-    const uint ax = y & 0x7FFFFFFFu;
-    if (ax > 0x7F800000u) {
-        return 0u; // NaN sorts below -INFINITY
-    }
-    if (ax == 0u) {
-        return 0x80000000u; // canonicalize -0.0f to +0.0f
-    }
-    if ((y & 0x80000000u) != 0u) {
-        y ^= 0xFFFFFFFFu; // negative floats: flip all bits
-    } else {
-        y |= 0x80000000u; // positive floats: set the sign bit
-    }
-    return y;
-}
 
 kernel void kernel_top_k_f32_i32(
         constant   ggml_metal_kargs_top_k & args,

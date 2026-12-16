@@ -643,6 +643,10 @@ static void ggml_backend_metal_read_batch_begin(ggml_backend_t backend) {
     ggml_metal_read_batch_begin((ggml_metal_t) backend->context);
 }
 
+static void ggml_backend_metal_read_batch_commit(ggml_backend_t backend) {
+    ggml_metal_read_batch_commit((ggml_metal_t) backend->context);
+}
+
 static void ggml_backend_metal_read_batch_end(ggml_backend_t backend) {
     ggml_metal_read_batch_end((ggml_metal_t) backend->context);
 }
@@ -760,6 +764,7 @@ static ggml_backend_i ggml_backend_metal_i = {
 #ifdef GGML_BACKEND_READ_BATCH
     /* .read_batch_begin        = */ ggml_backend_metal_read_batch_begin,
     /* .read_batch_end          = */ ggml_backend_metal_read_batch_end,
+    /* .read_batch_commit       = */ ggml_backend_metal_read_batch_commit,
 #endif
 };
 

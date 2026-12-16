@@ -1645,6 +1645,8 @@ void llm_graph_result::reset() {
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();
+    t_sharded_idx = nullptr;
+    t_sharded_val = nullptr;
     t_sampling_all.clear();
     t_moe_ids.clear();
 
@@ -1815,6 +1817,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
+    sharded_sampling_top_k(params.sharded_sampling_top_k),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -5180,6 +5183,57 @@ void llm_graph_context::build_h_nextn_dev() const {
 
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
+        return;
+    }
+
+    if (sharded_sampling_top_k > 0) {
+        if (res->t_logits->ne[1] <= 0 || res->t_logits->ne[0] <= 0) {
+            return;
+        }
+
+        const llama_model * head_model = model.output ? &model : (cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr);
+        GGML_ASSERT(head_model != nullptr && head_model->output != nullptr);
+
+        ggml_backend_meta_split_state head_ss = {};
+        size_t head_n_devs = 0;
+        const bool ok = ggml_backend_meta_tensor_split_info(head_model->output, &head_ss, &head_n_devs);
+        GGML_ASSERT(ok && head_ss.axis == GGML_BACKEND_SPLIT_AXIS_1 && head_ss.n_segments == 1 && head_ss.nr[0] == 1 && head_n_devs > 0);
+
+        ggml_tensor * logits = res->t_logits;
+        GGML_ASSERT(logits->ne[2] == 1 && logits->ne[3] == 1);
+        if (!ggml_is_contiguous(logits)) {
+            logits = ggml_cont(ctx0, logits);
+        }
+
+        const int64_t n_vocab_cur = logits->ne[0];
+        const int64_t n_rows      = logits->ne[1];
+        GGML_ASSERT(n_vocab_cur == (int64_t) model.vocab.n_tokens());
+
+        // prefix-clamp shard widths to n_vocab_cur so trailing padded rows (e.g. Inkling) match t_logits
+        int64_t rem = n_vocab_cur;
+        int64_t k_total = 0;
+        for (size_t j = 0; j < head_n_devs; ++j) {
+            const int64_t v_j = std::min(head_ss.ne[j], rem);
+            rem -= v_j;
+            k_total += std::min<int64_t>(sharded_sampling_top_k, v_j);
+        }
+        GGML_ASSERT(rem == 0 && k_total > 0);
+
+        ggml_tensor * t_idx = ggml_top_k(ctx0, logits, (int) k_total);
+        t_idx->op_params[0] = sharded_sampling_top_k;
+        ggml_set_name(t_idx, "sharded_top_k_idx");
+
+        ggml_tensor * logits_3d = ggml_reshape_3d(ctx0, logits, 1, n_vocab_cur, n_rows);
+        ggml_tensor * t_val = ggml_get_rows(ctx0, logits_3d, t_idx);
+        ggml_set_name(t_val, "sharded_top_k_val");
+
+        res->t_sharded_idx = t_idx;
+        res->t_sharded_val = t_val;
+        res->t_sampling_all.push_back(t_idx);
+        res->t_sampling_all.push_back(t_val);
+
+        ggml_build_forward_expand(gf, t_idx);
+        ggml_build_forward_expand(gf, t_val);
         return;
     }
 

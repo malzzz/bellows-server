@@ -8961,10 +8961,25 @@ void ggml_compute_forward_argsort(
 
 // ggml_compute_forward_top_k
 
+static inline uint32_t ggml_top_k_f32_key(float x) {
+    uint32_t y;
+    std::memcpy(&y, &x, sizeof(y));
+    const uint32_t ax = y & 0x7FFFFFFFu;
+    if (ax > 0x7F800000u) {
+        return 0u;
+    }
+    if (ax == 0u) {
+        return 0x80000000u;
+    }
+    return (y & 0x80000000u) ? ~y : (y | 0x80000000u);
+}
+
 struct cmp_top_k {
     const float * data;
     bool operator()(int32_t a, int32_t b) const {
-        return data[a] > data[b];
+        const uint32_t ka = ggml_top_k_f32_key(data[a]);
+        const uint32_t kb = ggml_top_k_f32_key(data[b]);
+        return ka != kb ? ka > kb : a < b;
     }
 };
 

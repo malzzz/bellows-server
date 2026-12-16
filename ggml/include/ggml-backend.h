@@ -472,6 +472,20 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    // query split state and device count of a meta-buffered tensor
+    GGML_API bool ggml_backend_meta_tensor_split_info(
+        const struct ggml_tensor * tensor, struct ggml_backend_meta_split_state * out_state, size_t * out_n_devices);
+
+    // mark a dim-0 prefix view (view_offs == 0, ne[0] <= src->ne[0]) so the meta backend
+    // clamps global elements [0..ne[0]-1] across SPLIT_AXIS_0 shards instead of slicing proportionally
+    GGML_API void ggml_backend_meta_view_set_prefix_split(struct ggml_tensor * view);
+
+    // read per-device shards of two meta-buffered tensors in one batched round-trip and wait for completion
+    GGML_API void ggml_backend_meta_get_tensor_pair_shards(
+        ggml_backend_t backend,
+        const struct ggml_tensor * t0, void * dst0, const size_t * off0,
+        const struct ggml_tensor * t1, void * dst1, const size_t * off1);
+
     //
     // Utils
     //

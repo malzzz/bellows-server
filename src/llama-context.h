@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-sampler.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -282,6 +283,14 @@ private:
     // from backend into host-side embd_layer_inp buffers
     bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
 
+    // read per-device top-k candidates from a vocab-sharded output head and merge into sampling buffers
+    void extract_sharded_sampling(
+            const llama_ubatch     & ubatch,
+            const llm_graph_result * res,
+            bool                     output_all,
+            int64_t                  n_outputs_ubatch,
+            int64_t                  n_outputs_prev);
+
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
 
@@ -390,6 +399,20 @@ private:
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
+
+        // vocab-sharded TP sampling state (empty when output head is mirrored or non-TP)
+        std::map<llama_seq_id, llama_sampler_sharded_info> sharded;
+        int32_t sharded_top_k_max = 0;
+
+        struct sharded_cand {
+            llama_token id;
+            float       val;
+            uint32_t    key;
+        };
+
+        std::vector<int32_t>      sharded_idx_buf;
+        std::vector<float>        sharded_val_buf;
+        std::vector<sharded_cand> sharded_merge_buf;
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};

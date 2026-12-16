@@ -484,8 +484,9 @@ bool   ggml_metal_device_stage_get(ggml_metal_device_t dev, struct ggml_metal_bu
 void   ggml_metal_prof_note(const char * name, size_t size, bool d2h);
 
 // batch small synchronous reads into one device round-trip
-void   ggml_metal_device_read_batch_begin(ggml_metal_device_t dev);
-void   ggml_metal_device_read_batch_end  (ggml_metal_device_t dev);
+void   ggml_metal_device_read_batch_begin (ggml_metal_device_t dev);
+void   ggml_metal_device_read_batch_commit(ggml_metal_device_t dev);
+void   ggml_metal_device_read_batch_end   (ggml_metal_device_t dev);
 
 // wait out the in-flight staged uploads (stage_set defers its waits)
 void   ggml_metal_device_upload_drain(ggml_metal_device_t dev);

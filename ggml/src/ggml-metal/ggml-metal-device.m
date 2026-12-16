@@ -1781,6 +1781,7 @@ struct ggml_metal_device {
     int                  stage_set_cur;
     // open read batch: blits accumulate into one command buffer, one wait at end
     bool                       stage_batch_open;
+    bool                       stage_batch_committed;
     id<MTLCommandBuffer>       stage_batch_cmd;   // created by the first read, released on flush
     id<MTLBlitCommandEncoder>  stage_batch_enc;
     size_t                     stage_batch_used;
@@ -4732,8 +4733,10 @@ static void ggml_metal_device_stage_batch_flush(ggml_metal_device_t dev) {
     if (dev->stage_batch_n == 0) {
         return;
     }
-    [dev->stage_batch_enc endEncoding];
-    [dev->stage_batch_cmd commit];
+    if (!dev->stage_batch_committed) {
+        [dev->stage_batch_enc endEncoding];
+        [dev->stage_batch_cmd commit];
+    }
     [dev->stage_batch_cmd waitUntilCompleted];
     for (int i = 0; i < dev->stage_batch_n; i++) {
         memcpy(dev->stage_batch_items[i].dst,
@@ -4742,10 +4745,11 @@ static void ggml_metal_device_stage_batch_flush(ggml_metal_device_t dev) {
     }
     [dev->stage_batch_enc release];
     [dev->stage_batch_cmd release];
-    dev->stage_batch_n    = 0;
-    dev->stage_batch_used = 0;
-    dev->stage_batch_enc  = nil;
-    dev->stage_batch_cmd  = nil;
+    dev->stage_batch_n         = 0;
+    dev->stage_batch_used      = 0;
+    dev->stage_batch_enc       = nil;
+    dev->stage_batch_cmd       = nil;
+    dev->stage_batch_committed = false;
 }
 
 void ggml_metal_device_read_batch_begin(ggml_metal_device_t dev) {
@@ -4756,6 +4760,18 @@ void ggml_metal_device_read_batch_begin(ggml_metal_device_t dev) {
     [dev->stage_lock lock];   // held until read_batch_end
     // no command buffer yet: one left uncommitted by an empty batch keeps its slot in the queue
     dev->stage_batch_open = true;
+}
+
+void ggml_metal_device_read_batch_commit(ggml_metal_device_t dev) {
+    if (dev->props.use_shared_buffers) {
+        return;
+    }
+    if (!dev->stage_batch_open || dev->stage_batch_n == 0 || dev->stage_batch_committed) {
+        return;
+    }
+    [dev->stage_batch_enc endEncoding];
+    [dev->stage_batch_cmd commit];
+    dev->stage_batch_committed = true;
 }
 
 void ggml_metal_device_read_batch_end(ggml_metal_device_t dev) {
@@ -4795,7 +4811,7 @@ bool ggml_metal_device_stage_get(ggml_metal_device_t dev, struct ggml_metal_buff
         }
         // a full batch drains and reopens, so a long run of reads still pays one wait per
         // staging buffer instead of one per read
-        if (dev->stage_batch_n == 16 || dev->stage_batch_used + size > ggml_metal_stage_batch_cap()) {
+        if (dev->stage_batch_committed || dev->stage_batch_n == 16 || dev->stage_batch_used + size > ggml_metal_stage_batch_cap()) {
             ggml_metal_device_stage_batch_flush(dev);
         }
         if (dev->stage_batch_cmd == nil) {

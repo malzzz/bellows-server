@@ -10545,8 +10545,9 @@ int ggml_metal_op_argmax(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = ggml_metal_library_get_pipeline_argmax(lib, op);
 
+    const int max_nth = std::min(std::min(1024, nw*nw), ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
     int nth = nw;
-    while (nth < ne00 && nth*ne01*ne02*ne03 < 256) {
+    while (nth < ne00 && nth*2 <= max_nth) {
         nth *= 2;
     }
 
@@ -11256,12 +11257,68 @@ static int ggml_metal_op_top_k_bitonic_ncols_thold(void) {
     return 128;
 }
 
+static bool ggml_metal_op_top_k_use_argmax(const ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_TOP_K);
+
+    // sharded meta TOP_K stores per-rank k in op_params[0]; use it so meta and sub-devices choose the same path
+    const int32_t k_param = ggml_get_op_params_i32(op, 0);
+    const int64_t top_k   = k_param > 0 ? k_param : op->ne[0];
+
+    return top_k == 1 &&
+        op->ne[0] > 0 &&
+        op->src[0]->type == GGML_TYPE_F32 &&
+        op->src[0]->ne[0] > 0 &&
+        op->src[0]->ne[2] == 1 &&
+        op->src[0]->ne[3] == 1 &&
+        op->src[0]->nb[0] == sizeof(float) &&
+        ggml_is_contiguous_1(op->src[0]) &&
+        ggml_is_contiguous(op);
+}
+
+static void ggml_metal_op_top_k_argmax(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+    GGML_ASSERT(op->ne[0] == 1);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
+
+    const int nw = ggml_metal_device_get_props(ctx->dev)->simd_width;
+
+    ggml_metal_kargs_argmax args = {
+        /*.ne00  =*/ ne00,
+        /*.nb01  =*/ nb01,
+        /*.npart =*/ 1,
+        /*.ne01  =*/ ne01,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_argmax(lib, op);
+
+    const int max_nth = std::min(std::min(1024, nw*nw), ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    int nth = nw;
+    while (nth < ne00 && nth*2 <= max_nth) {
+        nth *= 2;
+    }
+
+    const size_t smem = nw*(sizeof(uint32_t) + sizeof(int32_t));
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+    ggml_metal_encoder_dispatch_threadgroups(enc, ne01, 1, 1, nth, 1, 1);
+}
+
 bool ggml_metal_op_top_k_use_radix(const ggml_tensor * op, int simd_width) {
     GGML_ASSERT(op->op == GGML_OP_TOP_K);
 
-    const int64_t ncols = op->src[0]->ne[0];
-    const int64_t nrows = ggml_nrows(op->src[0]);
-    const int64_t top_k = op->ne[0];
+    const int64_t ncols   = op->src[0]->ne[0];
+    const int64_t nrows   = ggml_nrows(op->src[0]);
+    const int32_t k_param = ggml_get_op_params_i32(op, 0);
+    const int64_t top_k   = k_param > 0 ? k_param : op->ne[0];
 
     if (ncols <= ggml_metal_op_top_k_bitonic_ncols_thold()) {
         return false;
@@ -11291,6 +11348,10 @@ bool ggml_metal_op_top_k_use_radix(const ggml_tensor * op, int simd_width) {
 size_t ggml_metal_op_top_k_extra(const ggml_tensor * op, int simd_width) {
     GGML_ASSERT(op->op == GGML_OP_TOP_K);
 
+    if (ggml_metal_op_top_k_use_argmax(op)) {
+        return 0;
+    }
+
     const int64_t nrows = ggml_nrows(op->src[0]);
     const size_t tensor_bytes = ggml_nbytes(op);
 
@@ -11298,6 +11359,18 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op, int simd_width) {
     if (ggml_metal_op_top_k_use_radix(op, simd_width)) {
         const size_t bitonic = 2*sizeof(int32_t)*ggml_metal_op_top_k_bitonic_ncols_thold()*nrows;
         total = tensor_bytes > bitonic ? tensor_bytes : bitonic;
+        // keep alloc size monotonic across the nrows <= 2 bitonic fallback so gallocr never ping-pongs
+        if (simd_width == 64) {
+            const int64_t ncols   = op->src[0]->ne[0];
+            const int32_t k_param = ggml_get_op_params_i32(op, 0);
+            const int64_t top_k   = k_param > 0 ? k_param : op->ne[0];
+            if (top_k <= 128 && ncols >= 32768 && TOSH_ENV("TOSH_TOP_K_RADIX_W64_FORCE") == nullptr) {
+                const size_t bitonic_2 = 2*sizeof(int32_t)*(size_t) ncols*2;
+                if (bitonic_2 > total) {
+                    total = bitonic_2;
+                }
+            }
+        }
     } else {
         total = 2*sizeof(int32_t)*ggml_nelements(op->src[0]);
     }
@@ -11308,7 +11381,9 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op, int simd_width) {
 int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
-    if (ggml_metal_op_top_k_use_radix(op, ggml_metal_device_get_props(ctx->dev)->simd_width)) {
+    if (ggml_metal_op_top_k_use_argmax(op)) {
+        ggml_metal_op_top_k_argmax(ctx, idx);
+    } else if (ggml_metal_op_top_k_use_radix(op, ggml_metal_device_get_props(ctx->dev)->simd_width)) {
         ggml_metal_op_top_k_radix(ctx, idx);
     } else {
         ggml_metal_op_top_k_bitonic(ctx, idx);

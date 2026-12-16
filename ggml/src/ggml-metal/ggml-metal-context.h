@@ -26,8 +26,9 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
 
 // batch small synchronous reads into one device round-trip
-void ggml_metal_read_batch_begin(ggml_metal_t ctx);
-void ggml_metal_read_batch_end  (ggml_metal_t ctx);
+void ggml_metal_read_batch_begin (ggml_metal_t ctx);
+void ggml_metal_read_batch_commit(ggml_metal_t ctx);
+void ggml_metal_read_batch_end   (ggml_metal_t ctx);
 // prefer_events picks the event hand-off over the peer copy when both are enabled; the caller
 // decides, since peer wins the prefill and events the decode.
 // hold_dst leaves the destination command buffer open for the add that follows the copy, which

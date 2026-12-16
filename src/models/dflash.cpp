@@ -574,7 +574,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
-        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+        ggml_tensor * cur_unpad = ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0);
+        ggml_backend_meta_view_set_prefix_split(cur_unpad);
+        cur = ggml_cont(ctx0, cur_unpad);
     }
 
     // DFlash2 feeds these logits to the selector, so they need the target's output

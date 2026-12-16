@@ -904,6 +904,7 @@ struct llm_graph_params {
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    int32_t sharded_sampling_top_k = 0;
 
     static bool samplers_equal(
           const std::map<llama_seq_id, llama_sampler *> & lhs,
@@ -967,11 +968,15 @@ struct llm_graph_params {
             return false;
         }
 
+        if (sharded_sampling_top_k != other.sharded_sampling_top_k) {
+            return false;
+        }
+
         if (!samplers_equal(samplers, other.samplers)) {
             return false;
         }
 
-        if (samplers.size() > 0) {
+        if (samplers.size() > 0 && sharded_sampling_top_k == 0) {
             if (!ubatch.data || !other.ubatch.data) {
                 return false;
             }
@@ -1074,6 +1079,9 @@ public:
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;
+
+    ggml_tensor * t_sharded_idx = nullptr;
+    ggml_tensor * t_sharded_val = nullptr;
 
     std::vector<ggml_tensor *> t_sampling_all;
 
@@ -1183,6 +1191,7 @@ struct llm_graph_context {
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    const int32_t sharded_sampling_top_k;
 
     const llm_graph_cb & cb_func;
 

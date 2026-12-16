@@ -14,6 +14,7 @@ struct llama_sampler_chain {
 
     // has .backend_init() been called?
     bool is_init = false;
+    bool is_sharded = false;
 
     uint32_t n_nodes = 0;
 
@@ -37,6 +38,17 @@ struct llama_sampler_chain {
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
+
+struct llama_sampler_sharded_info {
+    bool    supported   = false;
+    bool    greedy_only = false;
+    int32_t top_k       = 0;
+    size_t  prefix_end  = 0;
+};
+
+llama_sampler_sharded_info llama_sampler_sharded_analyze(const llama_sampler * sampler, int32_t n_vocab);
+void llama_sampler_chain_init_sharded(llama_sampler * sampler, size_t prefix_end);
+void llama_sampler_chain_reset_sharded(llama_sampler * sampler);
 
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,

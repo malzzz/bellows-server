@@ -701,6 +701,20 @@ static void llama_sampler_chain_apply(struct llama_sampler * smpl, llama_token_d
     }
 }
 
+static void llama_sampler_chain_apply_all(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+
+    time_meas tm(chain->t_sample_us, chain->params.no_perf);
+
+    for (auto & entry : chain->samplers) {
+        if (entry.ptr->iface->apply == nullptr) {
+            continue;
+        }
+
+        llama_sampler_apply(entry.ptr, cur_p);
+    }
+}
+
 static void llama_sampler_chain_reset(struct llama_sampler * smpl) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
 
@@ -737,9 +751,10 @@ static bool llama_sampler_chain_backend_init(
         uint32_t                     n_outputs_max_per_seq) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
 
-    GGML_ASSERT(chain->is_init == false && "llama_sampler_chain_backend_init() called twice");
+    GGML_ASSERT((chain->is_init == false || chain->is_sharded) && "llama_sampler_chain_backend_init() called twice");
 
-    chain->is_init = true;
+    chain->is_init    = true;
+    chain->is_sharded = false;
 
     bool res = true;
     bool backend_prefix = true;
@@ -874,6 +889,7 @@ struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_param
         /* .ctx   = */ new llama_sampler_chain {
             /* .params               = */ params,
             /* .is_init              = */ false,
+            /* .is_sharded           = */ false,
             /* .n_nodes              = */ 0,
             /* .samplers             = */ {},
             /* .cur                  = */ {},
@@ -924,6 +940,8 @@ llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_conte
 
     auto & cur = *cur_ptr;
 
+    const bool from_backend = sampled_probs != nullptr || sampled_logits != nullptr;
+
     if (sampled_probs) {
         const uint32_t sampled_probs_count = llama_get_sampled_probs_count_ith(ctx, idx);
         cur.resize(sampled_probs_count);
@@ -952,7 +970,11 @@ llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_conte
         /* .sorted     = */ false,
     };
 
-    llama_sampler_apply(smpl, &cur_p);
+    if (!from_backend && smpl->iface == &llama_sampler_chain_i) {
+        llama_sampler_chain_apply_all(smpl, &cur_p);
+    } else {
+        llama_sampler_apply(smpl, &cur_p);
+    }
 
     GGML_ASSERT(cur_p.selected >= 0 && cur_p.selected < (int32_t) cur_p.size);
 
@@ -4378,4 +4400,122 @@ void llama_perf_sampler_reset(struct llama_sampler * chain) {
 
     ctx->t_sample_us = 0;
     ctx->n_sample    = 0;
+}
+
+static bool llama_sampler_is_argmax_preserving(const llama_sampler * smpl) {
+    if (smpl == nullptr || smpl->iface == &llama_sampler_empty_i) {
+        return true;
+    }
+    if (smpl->iface == &llama_sampler_top_k_i) {
+        const auto * ctx = (const llama_sampler_top_k *) smpl->ctx;
+        return ctx->k >= 1;
+    }
+    if (smpl->iface == &llama_sampler_top_p_i) {
+        const auto * ctx = (const llama_sampler_top_p *) smpl->ctx;
+        return (ctx->p > 0.0f && ctx->p <= 1.0f) || ctx->min_keep >= 1;
+    }
+    if (smpl->iface == &llama_sampler_min_p_i) {
+        const auto * ctx = (const llama_sampler_min_p *) smpl->ctx;
+        return ctx->p >= 0.0f && ctx->p <= 1.0f;
+    }
+    if (smpl->iface == &llama_sampler_temp_i) {
+        const auto * ctx = (const llama_sampler_temp *) smpl->ctx;
+        return std::isfinite(ctx->temp) && ctx->temp >= 0.0f;
+    }
+    if (smpl->iface == &llama_sampler_temp_ext_i) {
+        const auto * ctx = (const llama_sampler_temp_ext *) smpl->ctx;
+        return std::isfinite(ctx->temp) && ctx->temp >= 0.0f && ctx->delta <= 0.0f;
+    }
+    return false;
+}
+
+llama_sampler_sharded_info llama_sampler_sharded_analyze(const llama_sampler * sampler, int32_t n_vocab) {
+    llama_sampler_sharded_info res;
+    if (sampler == nullptr || sampler->iface != &llama_sampler_chain_i || n_vocab <= 1) {
+        return res;
+    }
+
+    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+    const size_t n = chain->samplers.size();
+    if (n == 0) {
+        return res;
+    }
+
+    size_t first_active = n;
+    for (size_t i = 0; i < n; ++i) {
+        if (chain->samplers[i].ptr->iface != &llama_sampler_empty_i) {
+            first_active = i;
+            break;
+        }
+    }
+    if (first_active == n) {
+        return res;
+    }
+
+    // greedy-equivalent chain: argmax-preserving prefix ending in greedy
+    bool greedy_chain = false;
+    for (size_t i = first_active; i < n; ++i) {
+        const llama_sampler * s = chain->samplers[i].ptr;
+        if (s->iface == &llama_sampler_greedy_i) {
+            greedy_chain = true;
+            for (size_t j = i + 1; j < n; ++j) {
+                if (chain->samplers[j].ptr->iface != &llama_sampler_empty_i) {
+                    greedy_chain = false;
+                    break;
+                }
+            }
+            break;
+        }
+        if (!llama_sampler_is_argmax_preserving(s)) {
+            break;
+        }
+    }
+    if (greedy_chain) {
+        res.supported   = true;
+        res.greedy_only = true;
+        res.top_k       = 1;
+        res.prefix_end  = n;
+        return res;
+    }
+
+    // exact top-k prefix: offload per-rank top-k, run remaining samplers on CPU
+    const llama_sampler * first = chain->samplers[first_active].ptr;
+    if (first->iface == &llama_sampler_top_k_i) {
+        const auto * ctx = (const llama_sampler_top_k *) first->ctx;
+        const int32_t k = std::min(ctx->k, n_vocab);
+        const int32_t max_k = std::min(n_vocab, 2048);
+        if (k >= 1 && k <= max_k) {
+            res.supported   = true;
+            res.greedy_only = false;
+            res.top_k       = k;
+            res.prefix_end  = first_active + 1;
+            return res;
+        }
+    }
+
+    return res;
+}
+
+void llama_sampler_chain_init_sharded(llama_sampler * sampler, size_t prefix_end) {
+    GGML_ASSERT(sampler != nullptr && sampler->iface == &llama_sampler_chain_i);
+
+    auto * chain = (llama_sampler_chain *) sampler->ctx;
+    chain->is_init    = prefix_end > 0;
+    chain->is_sharded = prefix_end > 0;
+    chain->n_nodes    = 0;
+
+    for (size_t i = 0; i < chain->samplers.size(); ++i) {
+        chain->samplers[i].is_backend = i < prefix_end;
+    }
+}
+
+void llama_sampler_chain_reset_sharded(llama_sampler * sampler) {
+    if (sampler == nullptr || sampler->iface != &llama_sampler_chain_i) {
+        return;
+    }
+
+    auto * chain = (llama_sampler_chain *) sampler->ctx;
+    if (chain->is_sharded) {
+        llama_sampler_chain_init_sharded(sampler, 0);
+    }
 }
