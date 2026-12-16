@@ -16445,6 +16445,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
     }
+    // MTP verify (nb=4) and batch-boundary sizes across vec / mm32 / mm64 AMD paths
+    for (int bs : { 4, 7, 9, 31, 33, 65 }) {
+        for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_F8_E4M3}) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, bs, 1, 1, type_K));
+        }
+    }
 
     for (int dir : { 0, 1 }) {
         test_cases.emplace_back(new test_turbo_wht({ 128, 1,  1, 1 }, dir));

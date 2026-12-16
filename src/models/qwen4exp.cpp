@@ -497,7 +497,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (mctx_idx && hparams.indexer_kpool > 0) {
-        inp_kpool = build_inp_kpool(mctx_hyb);
+        int n_qsa_layers = 0;
+        for (int il = 0; il < n_layer; ++il) {
+            if (!hparams.is_recr(il) && model.layers[il].index_q_proj != nullptr) {
+                ++n_qsa_layers;
+            }
+        }
+        inp_kpool = build_inp_kpool(mctx_hyb, n_qsa_layers >= 2);
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
@@ -654,7 +660,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
                 "the indexer cache must track the attention cache cell for cell");
-        inp_kpool = build_inp_kpool(mctx_hyb);
+        inp_kpool = build_inp_kpool(mctx_hyb, false);
     }
 
     const bool kv_only = mtp_kv_only() && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
@@ -756,6 +762,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, gated);
 }
 
+static bool qwen4exp_qsa_eager() {
+    const char * v = getenv("TOSH_QSA_EAGER");
+    return v != nullptr && atoi(v) != 0;
+}
+
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
@@ -785,6 +796,8 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
+        // never reuse a below-bound graph once any sequence crosses top_pools (kpool_pad rounds 512..575 to 576)
+        res &= below_bound       == (allow_sel_reuse && !qwen4exp_qsa_eager() && mctx->get_n_kpool_seq_max() <= top_pools);
 
         return res;
     }
@@ -801,12 +814,16 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
-    uint32_t n_new = 0; // padded to a stable bound, never below 1
-    uint32_t n_sel = 0;
-    uint32_t n_kv  = 0;
+    uint32_t top_pools       = 0;
+    uint32_t n_new           = 0; // padded to a stable bound, never below 1
+    uint32_t n_sel           = 0;
+    uint32_t n_kv            = 0;
+    bool     allow_sel_reuse = false;
+    bool     below_bound     = false;
 };
 
-llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
+llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(
+        const llama_memory_hybrid_idx_context * mctx_hyb, bool allow_sel_reuse) {
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
 
@@ -832,10 +849,13 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
-    inp->n_kv  = mctx_idx->get_n_kv();
-    inp->n_new = mctx_hyb->get_n_kpool_new();
+    inp->n_kv            = mctx_idx->get_n_kv();
+    inp->n_new           = mctx_hyb->get_n_kpool_new();
+    inp->top_pools       = hparams.indexer_top_k / kpool;
+    inp->allow_sel_reuse = allow_sel_reuse;
+    inp->below_bound     = allow_sel_reuse && !qwen4exp_qsa_eager() && mctx_hyb->get_n_kpool_seq_max() <= inp->top_pools;
     // the top blocks plus the tail
-    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+    inp->n_sel = kpool*std::min<uint32_t>(n_pool, inp->top_pools) + kpool - 1;
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -872,9 +892,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
 
+    // below the exactness bound every visible pool fits in top_k, so all QSA layers produce the same mask;
+    // raw-key caching and new-pool updates still run on every layer so the cache stays valid past the bound
+    const bool reuse_sel = !kv_only && inp_kpool->below_bound && qsa_sel_shared != nullptr;
+    const bool need_q    = !kv_only && !reuse_sel;
+
     // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
-    ggml_tensor * q     = kv_only ? nullptr : build_lora_mm(model.layers[il].index_q_proj, cur);
+    ggml_tensor * q     = need_q ? build_lora_mm(model.layers[il].index_q_proj, cur) : nullptr;
     ggml_build_forward_expand(gf, k_raw);
     if (q) {
         ggml_build_forward_expand(gf, q);
@@ -914,6 +939,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (kv_only) {
         return nullptr;
     }
+    if (reuse_sel) {
+        return qsa_sel_shared;
+    }
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -949,6 +977,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_tensor * sel = ggml_top_k_mask(ctx0, qsa_keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
+
+        if (inp_kpool->below_bound) {
+            qsa_sel_shared = sel;
+        }
 
         return sel;
     }
@@ -1002,6 +1034,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     sel = ggml_view_2d(ctx0, sel, n_kv, n_tokens, sel->nb[2], 0);
     sel = ggml_cont(ctx0, sel);
     cb(sel, "indexer_sel", il);
+
+    if (inp_kpool->below_bound) {
+        qsa_sel_shared = sel;
+    }
 
     return sel;
 }

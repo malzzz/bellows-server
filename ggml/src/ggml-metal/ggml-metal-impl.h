@@ -169,9 +169,12 @@
 #define OP_LIGHTNING_INDEXER_NKPSG   8
 #define OP_LIGHTNING_INDEXER_NSG     8
 #define OP_LIGHTNING_INDEXER_NBPTG   8
-// GPUs without simdgroup matrices: keys and query rows per threadgroup of the scalar kernel
-#define OP_LIGHTNING_INDEXER_AMD_NK  64
-#define OP_LIGHTNING_INDEXER_AMD_NB   4
+// GPUs without simdgroup matrices: tile sizes for vec (small nb) and 2D-tiled (large nb) kernels
+#define OP_LIGHTNING_INDEXER_AMD_NK      64
+#define OP_LIGHTNING_INDEXER_AMD_NB32    32
+#define OP_LIGHTNING_INDEXER_AMD_NB64    64
+#define OP_LIGHTNING_INDEXER_AMD_VEC_NK   8
+#define OP_LIGHTNING_INDEXER_AMD_VEC_NB   4
 
 #define OP_UNARY_NUM_SCALE      10
 #define OP_UNARY_NUM_FILL       11
@@ -2029,6 +2032,31 @@ typedef struct {
     uint64_t nb_d2;
     uint64_t nb_d3;
 } ggml_metal_kargs_rel_pos_mask;
+
+typedef struct {
+    int32_t  idx_dim;
+    int32_t  kpool;
+    int32_t  n_new;
+    int32_t  rope_mode; // 0 = normal, 1 = neox, 2 = mrope, 3 = imrope
+    uint64_t src_nb1;
+    uint64_t dst_nb1;
+    float    scale;
+    float    eps;
+    int32_t  n_dims;
+    int32_t  n_offs;
+    int32_t  n_ctx_orig;
+    int32_t  has_ff;
+    float    freq_base;
+    float    freq_scale;
+    float    ext_factor;
+    float    attn_factor;
+    float    beta_fast;
+    float    beta_slow;
+    int32_t  sect_0;
+    int32_t  sect_1;
+    int32_t  sect_2;
+    int32_t  sect_3;
+} ggml_metal_kargs_kpool_update;
 
 #if !defined(__METAL_VERSION__)
 #include <stdlib.h>

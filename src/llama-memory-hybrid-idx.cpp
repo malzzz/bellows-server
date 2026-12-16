@@ -362,10 +362,11 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     std::vector<uint32_t> rep_gen; // per global cell, the generation that last marked a pool with that rep
     uint32_t generation = 0;
 
-    uint32_t n_pool_real = 0;
-    uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
-    uint32_t n_new       = 0;
-    uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+    uint32_t n_pool_real    = 0;
+    uint32_t n_pool_ub      = 0; // pools of the ubatch's sequences, the only ones the indexer scores
+    uint32_t n_pool_seq_max = 0; // max complete pools in any sequence of the ubatch
+    uint32_t n_new          = 0;
+    uint32_t n_new_g        = 1; // graph size of the new pool list, stable across decode steps
 };
 
 namespace {
@@ -506,10 +507,11 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         const auto * idx = mem->get_mem_idx();
         const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
-        st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
-        st.n_pool_ub   = st.n_pool_real;
-        st.n_new   = st.n_pool_real;
-        st.n_new_g = std::max(st.n_new, 1u);
+        st.n_pool_real    = std::max(st.n_pool_real, uint32_t(n_pool_max));
+        st.n_pool_ub      = st.n_pool_real;
+        st.n_pool_seq_max = st.n_pool_real;
+        st.n_new          = st.n_pool_real;
+        st.n_new_g        = std::max(st.n_new, 1u);
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
     }
@@ -633,6 +635,9 @@ llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kp
 
     kpool_state st;
     st.n_pool_real = lay.n_pool_real;
+    for (const auto & sq : lay.seqs) {
+        st.n_pool_seq_max = std::max(st.n_pool_seq_max, (uint32_t) sq.pools.size());
+    }
 
     return st;
 }
@@ -700,9 +705,12 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     GGML_ASSERT(ip == st.is_new.size());
 
     // the indexer scores only the pools of the ubatch's sequences
-    st.n_pool_ub = 0;
+    st.n_pool_ub      = 0;
+    st.n_pool_seq_max = 0;
     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
-        st.n_pool_ub += (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
+        const uint32_t np = (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
+        st.n_pool_ub      += np;
+        st.n_pool_seq_max  = std::max(st.n_pool_seq_max, np);
     }
 
     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
@@ -754,6 +762,15 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
+}
+
+uint32_t llama_memory_hybrid_idx_context::get_n_kpool_seq_max() const {
+    return kpool_cur().n_pool_seq_max;
+}
+
+void llama_memory_hybrid_idx_context::set_n_kpool_seq_max(uint32_t n) {
+    GGML_ASSERT(kpool_st != nullptr && i_kpool == i_cur);
+    kpool_st->n_pool_seq_max = n;
 }
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,

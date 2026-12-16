@@ -7529,6 +7529,284 @@ static int run_gdn_conv_replay_cases() {
     return failures;
 }
 
+static int run_kpool_update_cases() {
+    int failures = 0;
+
+    ggml_backend_t gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+    if (!gpu) {
+        std::printf("kpool_update: no GPU backend, skipping\n");
+        return 0;
+    }
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    GGML_ASSERT(cpu != nullptr);
+
+    auto run_case = [&](ggml_type ktype, ggml_type rtype, int64_t idx_dim, int64_t kpool, int64_t n_new,
+            int rope_mode, bool all_same_dummy, bool with_ff_yarn, float tol, const char * label) {
+        const int64_t n_cells = std::max<int64_t>(64, n_new * kpool + 16);
+        int sections[4] = { 11, 11, 10, 0 };
+        const int n_dims = 64;
+        const bool is_multi_pos = rope_mode == GGML_ROPE_TYPE_MROPE || rope_mode == GGML_ROPE_TYPE_IMROPE;
+
+        auto eval = [&](ggml_backend_t backend, bool & matched_full) {
+            ggml_context * ctx = graph_ctx(128);
+            ggml_tensor * k_store = ggml_new_tensor_3d(ctx, ktype, 2 * idx_dim, n_cells, 1);
+            ggml_tensor * flat_i  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kpool * n_new);
+            ggml_tensor * w_norm  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, idx_dim);
+            ggml_tensor * pos     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (is_multi_pos ? 4 : 1) * n_new);
+            ggml_tensor * rep     = ggml_new_tensor_1d(ctx, rtype, n_new);
+            ggml_tensor * ff      = with_ff_yarn ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_dims / 2) : nullptr;
+
+            ggml_tensor * key_gate = ggml_view_2d(ctx, k_store, idx_dim, n_cells, k_store->nb[1], 0);
+            ggml_tensor * pooled   = ggml_view_2d(ctx, k_store, idx_dim, n_cells, k_store->nb[1], ggml_row_size(ktype, idx_dim));
+
+            ggml_tensor * rows = ggml_get_rows(ctx, key_gate, flat_i);
+            rows = ggml_reshape_3d(ctx, rows, idx_dim, kpool, n_new);
+
+            ggml_tensor * pooled_new = nullptr;
+            for (int64_t i = 0; i < kpool; ++i) {
+                ggml_tensor * sl = ggml_view_2d(ctx, rows, idx_dim, n_new, rows->nb[2], (size_t) i * rows->nb[1]);
+                pooled_new = pooled_new ? ggml_add(ctx, pooled_new, sl) : ggml_cont(ctx, sl);
+            }
+            pooled_new = ggml_scale(ctx, pooled_new, 1.0f / (float) kpool);
+            pooled_new = ggml_mul(ctx, ggml_rms_norm(ctx, pooled_new, 1e-6f), w_norm);
+            pooled_new = ggml_reshape_3d(ctx, pooled_new, idx_dim, 1, n_new);
+            const float freq_scale = with_ff_yarn ? 0.5f : 1.0f;
+            const float ext_factor = with_ff_yarn ? 1.0f : 0.0f;
+            if (is_multi_pos) {
+                pooled_new = ggml_rope_multi(ctx, pooled_new, pos, ff, n_dims, sections,
+                        rope_mode, 32768, 1000000.0f, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
+            } else {
+                pooled_new = ggml_rope_ext(ctx, pooled_new, pos, ff, n_dims,
+                        rope_mode, 32768, 1000000.0f, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
+            }
+            pooled_new = ggml_reshape_2d(ctx, pooled_new, idx_dim, n_new);
+            ggml_tensor * out = ggml_set_rows(ctx, pooled, pooled_new, rep);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+
+            if (ff) {
+                std::vector<float> ffv((size_t) (n_dims / 2));
+                for (int i = 0; i < n_dims / 2; ++i) {
+                    ffv[(size_t) i] = 1.0f + 0.05f * (float) i;
+                }
+                ggml_backend_tensor_set(ff, ffv.data(), 0, ggml_nbytes(ff));
+            }
+
+            // fill k_store (raw keys + initial pooled markers)
+            std::vector<float> kf((size_t) (2 * idx_dim * n_cells));
+            for (int64_t r = 0; r < n_cells; ++r) {
+                for (int64_t d = 0; d < idx_dim; ++d) {
+                    kf[(size_t) (r * 2 * idx_dim + d)]           = 0.7f * std::sin(0.037f * (float) (r * idx_dim + d + 1));
+                    kf[(size_t) (r * 2 * idx_dim + idx_dim + d)] = -0.125f * std::cos(0.023f * (float) (r * idx_dim + d + 1));
+                }
+            }
+            std::vector<uint8_t> kraw(ggml_nbytes(k_store));
+            if (ktype == GGML_TYPE_F32) {
+                std::memcpy(kraw.data(), kf.data(), kraw.size());
+            } else if (ktype == GGML_TYPE_F16) {
+                ggml_fp32_to_fp16_row(kf.data(), (ggml_fp16_t *) kraw.data(), (int64_t) kf.size());
+            } else if (ktype == GGML_TYPE_BF16) {
+                ggml_fp32_to_bf16_row(kf.data(), (ggml_bf16_t *) kraw.data(), (int64_t) kf.size());
+            } else if (ktype == GGML_TYPE_F8_E4M3) {
+                ggml_get_type_traits(ktype)->from_float_ref(kf.data(), kraw.data(), (int64_t) kf.size());
+            } else {
+                ggml_quantize_chunk(ktype, kf.data(), kraw.data(), 0, n_cells, 2 * idx_dim, nullptr);
+            }
+            ggml_backend_tensor_set(k_store, kraw.data(), 0, kraw.size());
+
+            std::vector<float> wn((size_t) idx_dim);
+            for (int64_t d = 0; d < idx_dim; ++d) {
+                wn[(size_t) d] = 1.0f + 0.3f * std::cos(0.09f * (float) (d + 1));
+            }
+            ggml_backend_tensor_set(w_norm, wn.data(), 0, ggml_nbytes(w_norm));
+
+            std::vector<int32_t> iv((size_t) (kpool * n_new));
+            std::vector<int64_t> rv64((size_t) n_new);
+            std::vector<int32_t> rv32((size_t) n_new);
+            for (int64_t p = 0; p < n_new; ++p) {
+                if (all_same_dummy && p == n_new - 1) {
+                    const int64_t pad_c = n_cells - 1;
+                    for (int64_t k = 0; k < kpool; ++k) {
+                        iv[(size_t) (p * kpool + k)] = (int32_t) pad_c;
+                    }
+                    rv64[(size_t) p] = pad_c;
+                    rv32[(size_t) p] = (int32_t) pad_c;
+                } else {
+                    for (int64_t k = 0; k < kpool; ++k) {
+                        iv[(size_t) (p * kpool + k)] = (int32_t) (p * kpool + k);
+                    }
+                    const int64_t rc = p * kpool + kpool - 1;
+                    rv64[(size_t) p] = rc;
+                    rv32[(size_t) p] = (int32_t) rc;
+                }
+            }
+            ggml_backend_tensor_set(flat_i, iv.data(), 0, ggml_nbytes(flat_i));
+            if (rtype == GGML_TYPE_I64) {
+                ggml_backend_tensor_set(rep, rv64.data(), 0, ggml_nbytes(rep));
+            } else {
+                ggml_backend_tensor_set(rep, rv32.data(), 0, ggml_nbytes(rep));
+            }
+
+            std::vector<int32_t> pv((size_t) ((is_multi_pos ? 4 : 1) * n_new));
+            for (int64_t p = 0; p < n_new; ++p) {
+                pv[(size_t) (0 * n_new + p)] = (int32_t) (p * 4 + 3);
+                if (is_multi_pos) {
+                    pv[(size_t) (1 * n_new + p)] = (int32_t) (p * 2 + 7);
+                    pv[(size_t) (2 * n_new + p)] = (int32_t) (p * 3 + 11);
+                    pv[(size_t) (3 * n_new + p)] = (int32_t) (p * 4 + 3);
+                }
+            }
+            ggml_backend_tensor_set(pos, pv.data(), 0, ggml_nbytes(pos));
+
+            ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+            ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+            ggml_build_forward_expand(gf, out);
+
+            if (backend == gpu) {
+                std::vector<int> ne_idxs;
+                for (int i = 0; i < gf->n_nodes; ++i) {
+                    if (!ggml_op_is_empty(gf->nodes[i]->op)) {
+                        ne_idxs.push_back(i);
+                    }
+                }
+                int n_out = 1;
+                const ggml_metal_fusion * f = ggml_metal_fusion_next(
+                        gf, ne_idxs.data(), (int) ne_idxs.size(), 0, GGML_METAL_FUSION_FULL, &n_out);
+                matched_full = f != nullptr &&
+                    ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_KPOOL_UPDATE &&
+                    n_out == (int) kpool + 6;
+            }
+
+            ggml_backend_graph_compute(backend, gf);
+
+            std::vector<uint8_t> out_raw(ggml_nbytes(k_store));
+            ggml_backend_tensor_get(k_store, out_raw.data(), 0, out_raw.size());
+
+            std::vector<float> out_f((size_t) (2 * idx_dim * n_cells));
+            if (ktype == GGML_TYPE_F32) {
+                std::memcpy(out_f.data(), out_raw.data(), out_raw.size());
+            } else {
+                ggml_get_type_traits(ktype)->to_float(out_raw.data(), out_f.data(), (int64_t) out_f.size());
+            }
+
+            ggml_free(ctx_gf);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return out_f;
+        };
+
+        bool matched_full = false, dummy = false;
+        const auto g = eval(gpu, matched_full);
+        const auto c = eval(cpu, dummy);
+
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < g.size(); ++i) {
+            const float d = std::fabs(g[i] - c[i]);
+            if (std::isnan(d) || d > max_diff) {
+                max_diff = d;
+            }
+        }
+        const bool ok = matched_full && !std::isnan(max_diff) && max_diff <= tol;
+        std::printf("KPOOL_UPDATE %-30s: fused=%d max_diff=%.6g (tol=%.6g): %s\n",
+                label, matched_full, max_diff, tol, ok ? "OK" : "FAIL");
+        failures += ok ? 0 : 1;
+    };
+
+    run_case(GGML_TYPE_F16,     GGML_TYPE_I64, 128, 4,   1, GGML_ROPE_TYPE_IMROPE, false, false, 2e-3f, "f16 i64 k4 n1 imrope");
+    run_case(GGML_TYPE_F16,     GGML_TYPE_I64, 128, 4,   1, GGML_ROPE_TYPE_IMROPE, true,  false, 2e-3f, "f16 i64 k4 n1 dummy");
+    run_case(GGML_TYPE_F16,     GGML_TYPE_I64, 128, 4, 129, GGML_ROPE_TYPE_IMROPE, true,  false, 2e-3f, "f16 i64 k4 n129 imrope");
+    run_case(GGML_TYPE_F32,     GGML_TYPE_I64, 128, 4,   4, GGML_ROPE_TYPE_IMROPE, true,  false, 1e-5f, "f32 i64 k4 n4 imrope");
+    run_case(GGML_TYPE_F32,     GGML_TYPE_I32, 128, 4,   4, GGML_ROPE_TYPE_MROPE,  false, false, 1e-5f, "f32 i32 k4 n4 mrope");
+    run_case(GGML_TYPE_F32,     GGML_TYPE_I64, 128, 4,   4, GGML_ROPE_TYPE_NEOX,   false, false, 1e-5f, "f32 i64 k4 n4 neox");
+    run_case(GGML_TYPE_F32,     GGML_TYPE_I64, 128, 4,   4, GGML_ROPE_TYPE_NORMAL, false, false, 1e-5f, "f32 i64 k4 n4 normal");
+    run_case(GGML_TYPE_F16,     GGML_TYPE_I64, 128, 2,   3, GGML_ROPE_TYPE_IMROPE, false, false, 2e-3f, "f16 i64 k2 n3 imrope");
+    run_case(GGML_TYPE_F16,     GGML_TYPE_I64, 128, 8,   3, GGML_ROPE_TYPE_IMROPE, true,  false, 2e-3f, "f16 i64 k8 n3 imrope");
+    run_case(GGML_TYPE_F32,     GGML_TYPE_I64, 128, 4,   4, GGML_ROPE_TYPE_IMROPE, false, true,  1e-5f, "f32 i64 k4 n4 ff+yarn");
+    run_case(GGML_TYPE_BF16,    GGML_TYPE_I64, 128, 4,   4, GGML_ROPE_TYPE_IMROPE, false, false, 2e-2f, "bf16 i64 k4 n4 imrope");
+    run_case(GGML_TYPE_F8_E4M3, GGML_TYPE_I64, 128, 4,   4, GGML_ROPE_TYPE_IMROPE, false, false, 2e-1f, "f8_e4m3 i64 k4 n4 imrope");
+    run_case(GGML_TYPE_Q8_0,    GGML_TYPE_I64, 128, 4,   4, GGML_ROPE_TYPE_IMROPE, false, false, 2e-2f, "q8_0 i64 k4 n4 imrope");
+    run_case(GGML_TYPE_Q4_0,    GGML_TYPE_I64, 128, 4,   4, GGML_ROPE_TYPE_IMROPE, false, false, 3e-1f, "q4_0 i64 k4 n4 imrope");
+
+    // Negative guards: overlapping columns, external output, nonzero bias, overlapping dst rows, dst/leaf overlap, negative sect
+    {
+        auto check_guard = [&](bool overlap_cols, bool ext_output, bool nonzero_bias,
+                               bool bad_dst_stride, bool overlap_rep, bool neg_sect) {
+            const int64_t idx_dim = 128, kpool = 4, n_new = 2, n_cells = 32;
+            int sections[4] = { 11, neg_sect ? -1 : 11, 10, 0 };
+            ggml_context * ctx = graph_ctx(128);
+            ggml_tensor * k_store = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 2 * idx_dim, n_cells, 1);
+            ggml_tensor * flat_i  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kpool * n_new);
+            ggml_tensor * w_norm  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, idx_dim);
+            ggml_tensor * pos     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n_new);
+            ggml_tensor * rep     = overlap_rep
+                ? ggml_view_1d(ctx, k_store, n_new, ggml_row_size(GGML_TYPE_F16, idx_dim))
+                : ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_new);
+            if (overlap_rep) {
+                rep->type = GGML_TYPE_I64;
+                rep->nb[0] = sizeof(int64_t);
+            }
+
+            ggml_tensor * key_gate = ggml_view_2d(ctx, k_store, idx_dim, n_cells, k_store->nb[1], 0);
+            const size_t pooled_off = overlap_cols ? ggml_row_size(GGML_TYPE_F16, idx_dim / 2) : ggml_row_size(GGML_TYPE_F16, idx_dim);
+            const size_t pooled_nb1 = bad_dst_stride ? ggml_row_size(GGML_TYPE_F16, idx_dim / 2) : k_store->nb[1];
+            ggml_tensor * pooled   = ggml_view_2d(ctx, k_store, idx_dim, n_cells, pooled_nb1, pooled_off);
+
+            ggml_tensor * rows = ggml_reshape_3d(ctx, ggml_get_rows(ctx, key_gate, flat_i), idx_dim, kpool, n_new);
+            ggml_tensor * pn   = nullptr;
+            for (int64_t i = 0; i < kpool; ++i) {
+                ggml_tensor * sl = ggml_view_2d(ctx, rows, idx_dim, n_new, rows->nb[2], (size_t) i * rows->nb[1]);
+                pn = pn ? ggml_add(ctx, pn, sl) : ggml_cont(ctx, sl);
+            }
+            pn = nonzero_bias ? ggml_scale_bias(ctx, pn, 0.25f, 1.0f) : ggml_scale(ctx, pn, 0.25f);
+            pn = ggml_mul(ctx, ggml_rms_norm(ctx, pn, 1e-6f), w_norm);
+            if (ext_output) {
+                ggml_set_output(pn);
+            }
+            pn = ggml_reshape_3d(ctx, pn, idx_dim, 1, n_new);
+            pn = ggml_rope_multi(ctx, pn, pos, nullptr, 64, sections,
+                    GGML_ROPE_TYPE_IMROPE, 32768, 1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            pn = ggml_reshape_2d(ctx, pn, idx_dim, n_new);
+            ggml_tensor * out = ggml_set_rows(ctx, pooled, pn, rep);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+            ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+            ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+            ggml_build_forward_expand(gf, out);
+
+            std::vector<int> ne_idxs;
+            for (int i = 0; i < gf->n_nodes; ++i) {
+                if (!ggml_op_is_empty(gf->nodes[i]->op)) {
+                    ne_idxs.push_back(i);
+                }
+            }
+            int n_out = 1;
+            const ggml_metal_fusion * f = ggml_metal_fusion_next(
+                    gf, ne_idxs.data(), (int) ne_idxs.size(), 0, GGML_METAL_FUSION_FULL, &n_out);
+            const bool fused = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_KPOOL_UPDATE;
+
+            ggml_free(ctx_gf);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return !fused;
+        };
+
+        const bool g1 = check_guard(true,  false, false, false, false, false);
+        const bool g2 = check_guard(false, true,  false, false, false, false);
+        const bool g3 = check_guard(false, false, true,  false, false, false);
+        const bool g4 = check_guard(false, false, false, true,  false, false);
+        const bool g5 = check_guard(false, false, false, false, true,  false);
+        const bool g6 = check_guard(false, false, false, false, false, true);
+        const bool ok = g1 && g2 && g3 && g4 && g5 && g6;
+        std::printf("KPOOL_UPDATE negative guards       : overlap=%d ext_out=%d bias=%d stride=%d rep=%d sect=%d: %s\n",
+                g1, g2, g3, g4, g5, g6, ok ? "OK" : "FAIL");
+        failures += ok ? 0 : 1;
+    }
+
+    ggml_backend_free(gpu);
+    ggml_backend_free(cpu);
+    return failures;
+}
+
 int main() {
     const bool fa_amd_env_before = std::getenv("TOSH_FA_AMD") != nullptr;
     const std::vector<device_case> devices = {
@@ -7556,7 +7834,8 @@ int main() {
         run_tier2b_tp2_cases() +
         run_pre4c_bugfix_cases() +
         run_pack4c1_moe_cases() +
-        run_gdn_conv_replay_cases();
+        run_gdn_conv_replay_cases() +
+        run_kpool_update_cases();
     const bool fa_amd_env_ok = (std::getenv("TOSH_FA_AMD") != nullptr) == fa_amd_env_before;
     std::printf("TOSH_FA_AMD env untouched after Metal init: %s\n", fa_amd_env_ok ? "OK" : "FAIL");
     failures += fa_amd_env_ok ? 0 : 1;

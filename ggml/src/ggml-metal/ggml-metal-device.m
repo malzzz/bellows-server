@@ -3794,8 +3794,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK) {
                 return false;
             }
-            if ((!has_simdgroup_mm && op->src[1]->type == GGML_TYPE_BF16) ||
-                op->src[0]->type != GGML_TYPE_F32 ||
+            if (op->src[0]->type != GGML_TYPE_F32 ||
                 op->src[2]->type != GGML_TYPE_F32 ||
                 op->src[3]->type != GGML_TYPE_F16 ||
                 op->type         != GGML_TYPE_F32 ||
@@ -3816,7 +3815,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_TYPE_F8_E4M3:
                     return true;
                 case GGML_TYPE_BF16:
-                    return has_bfloat;
+                    return !has_simdgroup_mm || has_bfloat;
                 default:
                     return false;
             }

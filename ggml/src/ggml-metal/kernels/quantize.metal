@@ -944,3 +944,300 @@ kernel void kernel_concat_t0_f32(
         }
     }
 }
+
+// Fused QSA k-pool update: gather kpool raw keys -> mean -> RMSNorm + weight -> RoPE -> scatter pooled key.
+// One 64-thread threadgroup per new pool; avoids wave-width-specific simd_sum so wave32 and wave64 match.
+static inline float kpool_rope_yarn_ramp(const float low, const float high, const int i0) {
+    const float y = (i0/2 - low) / max(0.001f, high - low);
+    return 1.0f - min(1.0f, max(0.0f, y));
+}
+
+static inline float kpool_rope_yarn_corr_factor(int n_dims, int n_ctx_orig, float n_rot, float base) {
+    return n_dims * log(n_ctx_orig / (n_rot * 2.0f * M_PI_F)) / (2.0f * log(base));
+}
+
+static inline void kpool_rope_yarn_corr_dims(
+        int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, thread float dims[2]) {
+    dims[0] = max(0.0f,          floor(kpool_rope_yarn_corr_factor(n_dims, n_ctx_orig, beta_fast, freq_base)));
+    dims[1] = min(n_dims - 1.0f, ceil (kpool_rope_yarn_corr_factor(n_dims, n_ctx_orig, beta_slow, freq_base)));
+}
+
+static inline void kpool_rope_yarn(
+        float theta_extrap, float freq_scale, float corr_dims[2], int i0, float ext_factor, float mscale,
+        thread float * cos_theta, thread float * sin_theta) {
+    const float theta_interp = freq_scale * theta_extrap;
+    float theta = theta_interp;
+    if (ext_factor != 0.0f) {
+        const float ramp_mix = kpool_rope_yarn_ramp(corr_dims[0], corr_dims[1], i0) * ext_factor;
+        theta = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= 1.0f + 0.1f * log(1.0f / freq_scale);
+    }
+    *cos_theta = cos(theta) * mscale;
+    *sin_theta = sin(theta) * mscale;
+}
+
+template <typename T>
+static inline float kpool_load_elem(device const char * row, int d);
+
+template <>
+inline float kpool_load_elem<half>(device const char * row, int d) {
+    return (float) ((device const half *) row)[d];
+}
+
+template <>
+inline float kpool_load_elem<float>(device const char * row, int d) {
+    return ((device const float *) row)[d];
+}
+
+template <>
+inline float kpool_load_elem<bf16e>(device const char * row, int d) {
+    return (float) ((device const bf16e *) row)[d];
+}
+
+template <>
+inline float kpool_load_elem<uint8_t>(device const char * row, int d) {
+    return f8_e4m3_to_fp32(((device const uint8_t *) row)[d]);
+}
+
+template <>
+inline float kpool_load_elem<block_q8_0>(device const char * row, int d) {
+    device const block_q8_0 * blk = (device const block_q8_0 *) row + (d >> 5);
+    return (float) blk->d * (float) blk->qs[d & 31];
+}
+
+template <>
+inline float kpool_load_elem<block_q4_0>(device const char * row, int d) {
+    device const block_q4_0 * blk = (device const block_q4_0 *) row + (d >> 5);
+    const int j = d & 31;
+    const uint8_t b = blk->qs[j & 15];
+    const int q = (j < 16 ? (int) (b & 0x0F) : (int) (b >> 4)) - 8;
+    return (float) blk->d * (float) q;
+}
+
+template <typename T>
+static inline void kpool_store_row(device char * dst_row, threadgroup const float * s_vec, int idx_dim, int tid);
+
+template <>
+inline void kpool_store_row<half>(device char * dst_row, threadgroup const float * s_vec, int idx_dim, int tid) {
+    device half * out = (device half *) dst_row;
+    for (int d = tid; d < idx_dim; d += 64) {
+        out[d] = (half) s_vec[d];
+    }
+}
+
+template <>
+inline void kpool_store_row<float>(device char * dst_row, threadgroup const float * s_vec, int idx_dim, int tid) {
+    device float * out = (device float *) dst_row;
+    for (int d = tid; d < idx_dim; d += 64) {
+        out[d] = s_vec[d];
+    }
+}
+
+template <>
+inline void kpool_store_row<bf16e>(device char * dst_row, threadgroup const float * s_vec, int idx_dim, int tid) {
+    device bf16e * out = (device bf16e *) dst_row;
+    for (int d = tid; d < idx_dim; d += 64) {
+        out[d] = bf16e(s_vec[d]);
+    }
+}
+
+template <>
+inline void kpool_store_row<uint8_t>(device char * dst_row, threadgroup const float * s_vec, int idx_dim, int tid) {
+    device uint8_t * out = (device uint8_t *) dst_row;
+    for (int d = tid; d < idx_dim; d += 64) {
+        out[d] = fp32_to_f8_e4m3(s_vec[d]);
+    }
+}
+
+template <>
+inline void kpool_store_row<block_q8_0>(device char * dst_row, threadgroup const float * s_vec, int idx_dim, int tid) {
+#pragma METAL fp math_mode(safe)
+    device block_q8_0 * out = (device block_q8_0 *) dst_row;
+    for (int ib = tid; ib < idx_dim/32; ib += 64) {
+        threadgroup const float * src = s_vec + ib*32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            amax = MAX(amax, fabs(src[j]));
+        }
+        const float d  = amax / 127.0f;
+        const float id = d ? 1.0f/d : 0.0f;
+        out[ib].d = d;
+        for (int j = 0; j < 32; ++j) {
+            out[ib].qs[j] = round(src[j]*id);
+        }
+    }
+}
+
+template <>
+inline void kpool_store_row<block_q4_0>(device char * dst_row, threadgroup const float * s_vec, int idx_dim, int tid) {
+#pragma METAL fp math_mode(safe)
+    device block_q4_0 * out = (device block_q4_0 *) dst_row;
+    for (int ib = tid; ib < idx_dim/32; ib += 64) {
+        threadgroup const float * src = s_vec + ib*32;
+        float amax = 0.0f;
+        float vmax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float v = src[j];
+            if (amax < fabs(v)) {
+                amax = fabs(v);
+                vmax = v;
+            }
+        }
+        const float d  = vmax / -8.0f;
+        const float id = d ? 1.0f/d : 0.0f;
+        out[ib].d = d;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t xi0 = MIN(15, (int8_t)(src[j     ]*id + 8.5f));
+            const uint8_t xi1 = MIN(15, (int8_t)(src[j + 16]*id + 8.5f));
+            out[ib].qs[j] = xi0 | (xi1 << 4);
+        }
+    }
+}
+
+template <typename T, typename TI>
+kernel void kernel_kpool_update(
+        constant ggml_metal_kargs_kpool_update & args,
+        device const char    * key_gate,
+        device const int32_t * new_pool_idxs,
+        device const float   * w_norm,
+        device const int32_t * new_pool_pos,
+        device const float   * freq_factors,
+        device const TI      * new_pool_rep,
+        device       char    * pooled,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    const int ip  = (int) tgpig.x;
+    const int tid = (int) tiitg;
+    if (ip >= args.n_new) {
+        return;
+    }
+
+    threadgroup float s_vec[256];
+    threadgroup float s_red[64];
+
+    int32_t idxs[8];
+    bool all_same = true;
+    idxs[0] = new_pool_idxs[ip*args.kpool];
+    for (int k = 1; k < args.kpool; ++k) {
+        idxs[k] = new_pool_idxs[ip*args.kpool + k];
+        if (idxs[k] != idxs[0]) {
+            all_same = false;
+        }
+    }
+
+    float ss = 0.0f;
+    for (int d = tid; d < args.idx_dim; d += 64) {
+        float sum;
+        if (all_same) {
+            const float v0 = kpool_load_elem<T>(key_gate + (uint64_t) idxs[0]*args.src_nb1, d);
+            sum = v0;
+            for (int k = 1; k < args.kpool; ++k) {
+                sum += v0;
+            }
+        } else {
+            sum = kpool_load_elem<T>(key_gate + (uint64_t) idxs[0]*args.src_nb1, d);
+            for (int k = 1; k < args.kpool; ++k) {
+                sum += kpool_load_elem<T>(key_gate + (uint64_t) idxs[k]*args.src_nb1, d);
+            }
+        }
+        const float v = sum * args.scale;
+        s_vec[d] = v;
+        ss += v * v;
+    }
+
+    s_red[tid] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int o = 32; o > 0; o >>= 1) {
+        if (tid < o) {
+            s_red[tid] += s_red[tid + o];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float rms_scale = rsqrt(s_red[0] / (float) args.idx_dim + args.eps);
+    for (int d = tid; d < args.idx_dim; d += 64) {
+        s_vec[d] = s_vec[d] * rms_scale * w_norm[d];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float corr_dims[2];
+    kpool_rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+    const float inv_ndims = -1.0f / args.n_dims;
+
+    for (int i0 = 2*tid; i0 < args.idx_dim; i0 += 128) {
+        if (i0 >= args.n_offs && i0 < args.n_offs + args.n_dims) {
+            const int iw = i0 - args.n_offs;
+            const int ic = iw / 2;
+
+            float theta_base;
+            if (args.rope_mode <= 1) {
+                theta_base = (float) new_pool_pos[ip];
+            } else {
+                const int sect_dims = args.sect_0 + args.sect_1 + args.sect_2 + args.sect_3;
+                const int sec_w01   = args.sect_0 + args.sect_1;
+                const int sec_w012  = args.sect_0 + args.sect_1 + args.sect_2;
+                const int sector    = ic % sect_dims;
+                if (args.rope_mode == 3) {
+                    if (sector % 3 == 1 && sector < 3*args.sect_1) {
+                        theta_base = (float) new_pool_pos[ip + args.n_new*1];
+                    } else if (sector % 3 == 2 && sector < 3*args.sect_2) {
+                        theta_base = (float) new_pool_pos[ip + args.n_new*2];
+                    } else if (sector % 3 == 0 && sector < 3*args.sect_0) {
+                        theta_base = (float) new_pool_pos[ip + args.n_new*0];
+                    } else {
+                        theta_base = (float) new_pool_pos[ip + args.n_new*3];
+                    }
+                } else {
+                    if (sector < args.sect_0) {
+                        theta_base = (float) new_pool_pos[ip];
+                    } else if (sector < sec_w01) {
+                        theta_base = (float) new_pool_pos[ip + args.n_new*1];
+                    } else if (sector < sec_w012) {
+                        theta_base = (float) new_pool_pos[ip + args.n_new*2];
+                    } else {
+                        theta_base = (float) new_pool_pos[ip + args.n_new*3];
+                    }
+                }
+            }
+
+            const float theta = theta_base * pow(args.freq_base, inv_ndims*iw);
+            const float ff    = args.has_ff ? freq_factors[ic] : 1.0f;
+            float cos_theta;
+            float sin_theta;
+            kpool_rope_yarn(theta/ff, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
+
+            if (args.rope_mode == 0) {
+                const float x0 = s_vec[i0 + 0];
+                const float x1 = s_vec[i0 + 1];
+                s_vec[i0 + 0] = x0*cos_theta - x1*sin_theta;
+                s_vec[i0 + 1] = x0*sin_theta + x1*cos_theta;
+            } else {
+                const int p0 = args.n_offs + ic;
+                const int p1 = p0 + args.n_dims/2;
+                const float x0 = s_vec[p0];
+                const float x1 = s_vec[p1];
+                s_vec[p0] = x0*cos_theta - x1*sin_theta;
+                s_vec[p1] = x0*sin_theta + x1*cos_theta;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const TI rep = new_pool_rep[ip];
+    kpool_store_row<T>(pooled + (uint64_t) rep*args.dst_nb1, s_vec, args.idx_dim, tid);
+}
+
+typedef decltype(kernel_kpool_update<half, int64_t>) kernel_kpool_update_i64_t;
+typedef decltype(kernel_kpool_update<half, int32_t>) kernel_kpool_update_i32_t;
+
+#define KPOOL_UPDATE_INST(nm, T) \
+template [[host_name("kernel_kpool_update_" nm "_i64")]] kernel kernel_kpool_update_i64_t kernel_kpool_update<T, int64_t>; \
+template [[host_name("kernel_kpool_update_" nm "_i32")]] kernel kernel_kpool_update_i32_t kernel_kpool_update<T, int32_t>;
+
+KPOOL_UPDATE_INST("f16",     half)
+KPOOL_UPDATE_INST("f32",     float)
+KPOOL_UPDATE_INST("bf16e",   bf16e)
+KPOOL_UPDATE_INST("f8_e4m3", uint8_t)
+KPOOL_UPDATE_INST("q8_0",    block_q8_0)
+KPOOL_UPDATE_INST("q4_0",    block_q4_0)
+#undef KPOOL_UPDATE_INST

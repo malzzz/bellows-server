@@ -2399,6 +2399,80 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
 
             return n;
         }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_KPOOL_UPDATE) {
+            ctx->count_fusions(fusion);
+
+            const int kpool = n - 6;
+            const ggml_tensor * sc   = ctx->node(idx + kpool + 1);
+            const ggml_tensor * rms  = ctx->node(idx + kpool + 2);
+            const ggml_tensor * mul  = ctx->node(idx + kpool + 3);
+            const ggml_tensor * rope = ctx->node(idx + kpool + 4);
+            const ggml_tensor * sr   = ctx->node(idx + kpool + 5);
+
+            const ggml_tensor * key_gate  = op->src[0];
+            const ggml_tensor * flat_idxs = op->src[1];
+            const ggml_tensor * w_norm    = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+            const ggml_tensor * pos       = rope->src[1];
+            const ggml_tensor * ff        = rope->src[2];
+            const ggml_tensor * rep       = sr->src[1];
+
+            const int32_t rmode     = ggml_get_op_params_i32(rope, 2);
+            const bool    is_neox   = (rmode & GGML_ROPE_TYPE_NEOX) != 0;
+            const bool    is_mrope  = (rmode & GGML_ROPE_TYPE_MROPE) != 0;
+            const bool    is_imrope = rmode == GGML_ROPE_TYPE_IMROPE;
+            const int32_t rope_mode = is_neox ? 1 : (is_imrope ? 3 : (is_mrope ? 2 : 0));
+
+            const int32_t n_new = (int32_t) (flat_idxs->ne[0] / kpool);
+
+            ggml_metal_kargs_kpool_update kargs = {
+                /*.idx_dim     =*/ (int32_t) key_gate->ne[0],
+                /*.kpool       =*/ kpool,
+                /*.n_new       =*/ n_new,
+                /*.rope_mode   =*/ rope_mode,
+                /*.src_nb1     =*/ key_gate->nb[1],
+                /*.dst_nb1     =*/ sr->nb[1],
+                /*.scale       =*/ ggml_get_op_params_f32(sc, 0),
+                /*.eps         =*/ ggml_get_op_params_f32(rms, 0),
+                /*.n_dims      =*/ ggml_get_op_params_i32(rope, 1),
+                /*.n_offs      =*/ ggml_get_op_params_i32(rope, 15),
+                /*.n_ctx_orig  =*/ ggml_get_op_params_i32(rope, 4),
+                /*.has_ff      =*/ ff != nullptr ? 1 : 0,
+                /*.freq_base   =*/ ggml_get_op_params_f32(rope, 5),
+                /*.freq_scale  =*/ ggml_get_op_params_f32(rope, 6),
+                /*.ext_factor  =*/ ggml_get_op_params_f32(rope, 7),
+                /*.attn_factor =*/ ggml_get_op_params_f32(rope, 8),
+                /*.beta_fast   =*/ ggml_get_op_params_f32(rope, 9),
+                /*.beta_slow   =*/ ggml_get_op_params_f32(rope, 10),
+                /*.sect_0      =*/ ggml_get_op_params_i32(rope, 11),
+                /*.sect_1      =*/ ggml_get_op_params_i32(rope, 12),
+                /*.sect_2      =*/ ggml_get_op_params_i32(rope, 13),
+                /*.sect_3      =*/ ggml_get_op_params_i32(rope, 14),
+            };
+
+            const char * tname = key_gate->type == GGML_TYPE_BF16 ? "bf16e" : ggml_type_name(key_gate->type);
+            const char * iname = rep->type == GGML_TYPE_I64 ? "i64" : "i32";
+            char kname[64];
+            snprintf(kname, sizeof(kname), "kernel_kpool_update_%s_%s", tname, iname);
+
+            auto pipeline = ggml_metal_library_get_pipeline(lib, kname);
+            if (!pipeline.pipeline) {
+                pipeline = ggml_metal_library_compile_pipeline(lib, kname, kname, nullptr);
+            }
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &kargs, sizeof(kargs), 0);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(key_gate),  1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(flat_idxs), 2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w_norm),    3);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pos),       4);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ff ? ff : w_norm), 5);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rep),       6);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sr),        7);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, n_new, 1, 1, 64, 1, 1);
+
+            return n;
+        }
     }
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
@@ -2604,18 +2678,33 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
 
-    // without simdgroup matrices (AMD) a scalar kernel keeps the indexer on the GPU
+    // without simdgroup matrices (AMD) use cooperative vec for small batches and 2D register-tiled mm for large batches
     if (!ggml_metal_device_get_props(ctx->dev)->has_simdgroup_mm) {
-        const int nk = OP_LIGHTNING_INDEXER_AMD_NK;
-        const int nb = OP_LIGHTNING_INDEXER_AMD_NB;
+        if (q->ne[2] <= 8) {
+            const int nk = OP_LIGHTNING_INDEXER_AMD_VEC_NK;
+            const int nb = OP_LIGHTNING_INDEXER_AMD_VEC_NB;
 
-        auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer_amd(ctx->lib, op);
-        ggml_metal_encoder_set_pipeline(enc, pipeline);
-        ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
-        ggml_metal_encoder_dispatch_threadgroups(enc,
-                (k->ne[2] + nk - 1)/nk,
-                (q->ne[2] + nb - 1)/nb,
-                q->ne[3], nk*nb, 1, 1);
+            auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer_amd(ctx->lib, op, 0);
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc,
+                    (k->ne[2] + nk - 1)/nk,
+                    (q->ne[2] + nb - 1)/nb,
+                    q->ne[3], nk*8, 1, 1);
+        } else {
+            const int nk = OP_LIGHTNING_INDEXER_AMD_NK;
+            const int64_t ntg_mm64 = ((k->ne[2] + nk - 1)/nk) * ((q->ne[2] + OP_LIGHTNING_INDEXER_AMD_NB64 - 1)/OP_LIGHTNING_INDEXER_AMD_NB64) * q->ne[3];
+            const bool use_mm32 = q->ne[2] <= OP_LIGHTNING_INDEXER_AMD_NB32 || ntg_mm64 < 64;
+            const int nb = use_mm32 ? OP_LIGHTNING_INDEXER_AMD_NB32 : OP_LIGHTNING_INDEXER_AMD_NB64;
+
+            auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer_amd(ctx->lib, op, use_mm32 ? 1 : 2);
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc,
+                    (k->ne[2] + nk - 1)/nk,
+                    (q->ne[2] + nb - 1)/nb,
+                    q->ne[3], (nk/4)*(nb/4), 1, 1);
+        }
 
         return 1;
     }

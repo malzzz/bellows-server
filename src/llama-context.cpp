@@ -14,6 +14,7 @@ static inline size_t tosh_dmoe_private_bytes(void) { return 0; }
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-kv-cache.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -969,6 +970,52 @@ void llama_context::sched_reserve() {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
         ggml_cgraph * gf = nullptr;
+        // pre-reserve below-bound tg and pp topologies so crossing top_pools never triggers reallocs;
+        // reserve tg before pp so when both share a topology (e.g. rs_replay), pp's larger size_max wins
+        bool qsa_below_grew_bufs = false;
+        if (model.arch == LLM_ARCH_QWEN4EXP && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+            !model.no_alloc() && model.hparams.indexer_kpool > 0) {
+            const char * qsa_eager_env = getenv("TOSH_QSA_EAGER");
+            const bool qsa_eager = qsa_eager_env != nullptr && atoi(qsa_eager_env) != 0;
+            if (!qsa_eager) {
+                if (auto * hyb = dynamic_cast<llama_memory_hybrid_idx_context *>(mctx.get())) {
+                    if (hyb->get_idx() != nullptr) {
+                        const uint32_t top_pools     = model.hparams.indexer_top_k / model.hparams.indexer_kpool;
+                        const uint32_t saved_seq_max = hyb->get_n_kpool_seq_max();
+                        if (saved_seq_max > top_pools) {
+                            std::vector<size_t> buf_sizes(backend_ptrs.size(), 0);
+                            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                                buf_sizes[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+                            }
+                            hyb->set_n_kpool_seq_max(0);
+                            auto * gf_below_tg = cparams.training ? nullptr : graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false);
+                            auto * gf_below_pp = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false);
+                            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                                if (ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) > buf_sizes[i]) {
+                                    qsa_below_grew_bufs = true;
+                                    break;
+                                }
+                            }
+                            if (qsa_below_grew_bufs && !cparams.training && gf_below_tg && gf_below_pp) {
+                                // buffer growth invalidated prior plans; re-cache below_tg then below_pp
+                                gf_below_tg = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false);
+                                gf_below_pp = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false);
+                            }
+                            hyb->set_n_kpool_seq_max(saved_seq_max);
+                            if ((!cparams.training && !gf_below_tg) || !gf_below_pp) {
+                                throw std::runtime_error("failed to allocate compute below-bound buffers");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (qsa_below_grew_bufs && !cparams.training) {
+            if (!graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false)) {
+                throw std::runtime_error("failed to allocate compute tg buffers");
+            }
+        }
+
         switch (model.arch) {
             case LLM_ARCH_KIMI_LINEAR:
             case LLM_ARCH_MINIMAX_01:

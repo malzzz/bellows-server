@@ -1135,13 +1135,74 @@ FA_AMD_PF_INST_DV(320, 256, 16, 32, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_
 
 constant short FC_lightning_indexer_amd_nh [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
 
-// Lightning indexer for GPUs without simdgroup matrices: one thread per key and query row, with
-// the key tile and a few heads of the queries in threadgroup memory. It stays under 32 KB of it.
+// Small-batch lightning indexer for GPUs without simdgroup matrices: 8 lanes cooperate on one key
+// (16 elements per lane, coalesced K read), keeping K in registers across up to NB queries and all NH heads.
 template<
     typename kd4x4_t,
     short nl_k,
+    void (*deq_k)(device const kd4x4_t *, short, thread float4x4 &)>
+kernel void kernel_lightning_indexer_amd_vec(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    constexpr short NK = OP_LIGHTNING_INDEXER_AMD_VEC_NK;
+    constexpr short NB = OP_LIGHTNING_INDEXER_AMD_VEC_NB;
+    const short NH = FC_lightning_indexer_amd_nh;
+
+    const short lane8 = tiitg & 7;
+    const short grp   = tiitg >> 3;
+
+    const int i_stream = tgpig.z;
+    const int i_kv     = tgpig.x*NK + grp;
+    const int i_b_0    = tgpig.y*NB;
+
+    if (i_kv >= args.n_kv) {
+        return;
+    }
+
+    float4x4 kv;
+    device const kd4x4_t * kr = (device const kd4x4_t *) (k + (uint64_t) i_kv*args.nbk2 + (uint64_t) i_stream*args.nbk3);
+    deq_k(kr + lane8/nl_k, lane8%nl_k, kv);
+
+    const int nb_cur = min((int) NB, args.n_batch - i_b_0);
+    for (int b = 0; b < nb_cur; ++b) {
+        const int i_batch = i_b_0 + b;
+        device const char  * pq_b = q + (uint64_t) i_batch*args.nbq2 + (uint64_t) i_stream*args.nbq3;
+        device const float * pw_b = (device const float *) (w + (uint64_t) i_batch*args.nbw1 + (uint64_t) i_stream*args.nbw3);
+
+        float score = 0.0f;
+        for (short h = 0; h < NH; ++h) {
+            device const float4 * q4 = (device const float4 *) (pq_b + (uint64_t) h*args.nbq1) + lane8*4;
+            float acc = dot(q4[0], kv[0]) + dot(q4[1], kv[1]) + dot(q4[2], kv[2]) + dot(q4[3], kv[3]);
+            acc += simd_shuffle_xor(acc, 1);
+            acc += simd_shuffle_xor(acc, 2);
+            acc += simd_shuffle_xor(acc, 4);
+            if (lane8 == 0) {
+                score += max(acc, 0.0f)*pw_b[h];
+            }
+        }
+
+        if (lane8 == 0) {
+            device const half  * pm = (device const half  *) (m   + (uint64_t) i_batch*args.nbm1 + (uint64_t) (i_stream % args.mask_ne3)*args.nbm3);
+            device       float * pd = (device       float *) (dst + (uint64_t) i_batch*args.nb1  + (uint64_t) i_stream*args.nb3);
+            pd[i_kv] = score + (float) pm[i_kv];
+        }
+    }
+}
+
+// 2D register-tiled lightning indexer for GPUs without simdgroup matrices: each thread owns a 4x4
+// (query, key) tile over DK=128 with conflict-free [DK/2, NK] and [DK/2, NB] half2 LDS staging.
+template<
+    short NB,
+    typename kd4x4_t,
+    short nl_k,
     void (*deq_k)(device const kd4x4_t *, short, thread half4x4 &)>
-kernel void kernel_lightning_indexer_amd(
+kernel void kernel_lightning_indexer_amd_mm(
         constant ggml_metal_kargs_lightning_indexer & args,
         device const char * q,
         device const char * k,
@@ -1151,105 +1212,208 @@ kernel void kernel_lightning_indexer_amd(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]]) {
     constexpr short DK   = OP_LIGHTNING_INDEXER_DK;
+    constexpr short DK2  = DK/2;
     constexpr short DK4  = DK/4;
     constexpr short DK16 = DK/16;
     constexpr short NK   = OP_LIGHTNING_INDEXER_AMD_NK;
-    constexpr short NB   = OP_LIGHTNING_INDEXER_AMD_NB;
-    constexpr short NT   = NK*NB;
-    constexpr short NHC  = 8;
-    // a padded row puts the keys a simdgroup reads at the same step in different banks
-    constexpr short SKS  = DK4 + 1;
+    constexpr short TK   = NK/4;
+    constexpr short TB   = NB/4;
+    constexpr short NT   = TK*TB;
 
     const short NH = FC_lightning_indexer_amd_nh;
 
-    threadgroup half4 sk[NK*SKS];
-    threadgroup half4 sq[NB*NHC*DK4];
-    threadgroup float sw[NB*NHC];
+    // 16-byte aligned uint4 backing guarantees aligned 128-bit LDS reads in the inner loop
+    threadgroup uint4 sk_u4[DK2*TK];
+    threadgroup uint4 sq_u4[DK2*TB];
+    threadgroup half2 * sk = (threadgroup half2 *) sk_u4;
+    threadgroup half2 * sq = (threadgroup half2 *) sq_u4;
 
     const int i_stream = tgpig.z;
     const int i_kv_0   = tgpig.x*NK;
     const int i_b_0    = tgpig.y*NB;
 
     for (short i = tiitg; i < NK*DK16; i += NT) {
-        const short ik  = i/DK16;
-        const short i16 = i%DK16;
+        const short c2  = i & 1;
+        const short grp = i >> 1;
+        const short ik  = grp%NK;
+        const short i16 = (grp/NK)*2 + c2;
 
         half4x4 tmp;
         if (i_kv_0 + ik < args.n_kv) {
             device const kd4x4_t * kr = (device const kd4x4_t *) (k + (uint64_t) (i_kv_0 + ik)*args.nbk2 + (uint64_t) i_stream*args.nbk3);
             deq_k(kr + i16/nl_k, i16%nl_k, tmp);
         } else {
-            for (short j = 0; j < 4; ++j) {
-                tmp[j] = half4(0.0h);
-            }
+            tmp[0] = half4(0.0h);
+            tmp[1] = half4(0.0h);
+            tmp[2] = half4(0.0h);
+            tmp[3] = half4(0.0h);
         }
-        for (short j = 0; j < 4; ++j) {
-            sk[ik*SKS + i16*4 + j] = tmp[j];
+        const short d2 = i16*8;
+        sk[(d2 + 0)*NK + ik] = tmp[0].xy;
+        sk[(d2 + 1)*NK + ik] = tmp[0].zw;
+        sk[(d2 + 2)*NK + ik] = tmp[1].xy;
+        sk[(d2 + 3)*NK + ik] = tmp[1].zw;
+        sk[(d2 + 4)*NK + ik] = tmp[2].xy;
+        sk[(d2 + 5)*NK + ik] = tmp[2].zw;
+        sk[(d2 + 6)*NK + ik] = tmp[3].xy;
+        sk[(d2 + 7)*NK + ik] = tmp[3].zw;
+    }
+
+    const short tk = tiitg%TK;
+    const short tb = tiitg/TK;
+
+    float score[4][4];
+    FOR_UNROLL (short b = 0; b < 4; ++b) {
+        FOR_UNROLL (short kk = 0; kk < 4; ++kk) {
+            score[b][kk] = 0.0f;
         }
     }
 
-    const short ik = tiitg%NK;
-    const short ib = tiitg/NK;
+    for (short h = 0; h < NH; ++h) {
+        if (h > 0) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
 
-    float score = 0.0f;
-
-    for (short h0 = 0; h0 < NH; h0 += NHC) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (short i = tiitg; i < NB*NHC*DK4; i += NT) {
-            const short b  = i/(NHC*DK4);
-            const short h  = (i/DK4)%NHC;
-            const short i4 = i%DK4;
-            const int   bb = i_b_0 + b;
+        for (short i = tiitg; i < NB*DK4; i += NT) {
+            const short c4  = i & 3;
+            const short grp = i >> 2;
+            const short ib  = grp%NB;
+            const short i4  = (grp/NB)*4 + c4;
+            const int   bb  = i_b_0 + ib;
 
             half4 v = half4(0.0h);
-            if (bb < args.n_batch && h0 + h < NH) {
-                device const float4 * q4 = (device const float4 *) (q + (uint64_t) bb*args.nbq2 + (uint64_t) i_stream*args.nbq3 + (uint64_t) (h0 + h)*args.nbq1);
+            if (bb < args.n_batch) {
+                device const float4 * q4 = (device const float4 *) (q + (uint64_t) bb*args.nbq2 + (uint64_t) i_stream*args.nbq3 + (uint64_t) h*args.nbq1);
                 v = half4(q4[i4]);
             }
-            sq[i] = v;
+            sq[(2*i4 + 0)*NB + ib] = v.xy;
+            sq[(2*i4 + 1)*NB + ib] = v.zw;
         }
-        for (short i = tiitg; i < NB*NHC; i += NT) {
-            const short b  = i/NHC;
-            const short h  = i%NHC;
-            const int   bb = i_b_0 + b;
 
-            sw[i] = bb < args.n_batch && h0 + h < NH
-                ? ((device const float *) (w + (uint64_t) bb*args.nbw1 + (uint64_t) i_stream*args.nbw3))[h0 + h]
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float wv[4];
+        FOR_UNROLL (short b = 0; b < 4; ++b) {
+            const int bb = i_b_0 + 4*tb + b;
+            wv[b] = bb < args.n_batch
+                ? ((device const float *) (w + (uint64_t) bb*args.nbw1 + (uint64_t) i_stream*args.nbw3))[h]
                 : 0.0f;
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        threadgroup const half4 * kr = sk + ik*SKS;
-        for (short h = 0; h < NHC; ++h) {
-            threadgroup const half4 * qr = sq + (ib*NHC + h)*DK4;
-
-            float4 acc = 0.0f;
-            for (short i4 = 0; i4 < DK4; ++i4) {
-                acc += float4(kr[i4])*float4(qr[i4]);
+        float acc[4][4];
+        FOR_UNROLL (short b = 0; b < 4; ++b) {
+            FOR_UNROLL (short kk = 0; kk < 4; ++kk) {
+                acc[b][kk] = 0.0f;
             }
-            score += max(acc[0] + acc[1] + acc[2] + acc[3], 0.0f)*sw[ib*NHC + h];
+        }
+
+        for (short d2 = 0; d2 < DK2; d2 += 2) {
+            const uint4 qraw0 = sq_u4[(d2 + 0)*TB + tb];
+            const uint4 kraw0 = sk_u4[(d2 + 0)*TK + tk];
+            const uint4 qraw1 = sq_u4[(d2 + 1)*TB + tb];
+            const uint4 kraw1 = sk_u4[(d2 + 1)*TK + tk];
+
+            {
+                const float2 q0 = float2(as_type<half2>(qraw0.x));
+                const float2 q1 = float2(as_type<half2>(qraw0.y));
+                const float2 q2 = float2(as_type<half2>(qraw0.z));
+                const float2 q3 = float2(as_type<half2>(qraw0.w));
+
+                const float2 k0 = float2(as_type<half2>(kraw0.x));
+                const float2 k1 = float2(as_type<half2>(kraw0.y));
+                const float2 k2 = float2(as_type<half2>(kraw0.z));
+                const float2 k3 = float2(as_type<half2>(kraw0.w));
+
+                acc[0][0] = fma(q0.x, k0.x, fma(q0.y, k0.y, acc[0][0]));
+                acc[0][1] = fma(q0.x, k1.x, fma(q0.y, k1.y, acc[0][1]));
+                acc[0][2] = fma(q0.x, k2.x, fma(q0.y, k2.y, acc[0][2]));
+                acc[0][3] = fma(q0.x, k3.x, fma(q0.y, k3.y, acc[0][3]));
+
+                acc[1][0] = fma(q1.x, k0.x, fma(q1.y, k0.y, acc[1][0]));
+                acc[1][1] = fma(q1.x, k1.x, fma(q1.y, k1.y, acc[1][1]));
+                acc[1][2] = fma(q1.x, k2.x, fma(q1.y, k2.y, acc[1][2]));
+                acc[1][3] = fma(q1.x, k3.x, fma(q1.y, k3.y, acc[1][3]));
+
+                acc[2][0] = fma(q2.x, k0.x, fma(q2.y, k0.y, acc[2][0]));
+                acc[2][1] = fma(q2.x, k1.x, fma(q2.y, k1.y, acc[2][1]));
+                acc[2][2] = fma(q2.x, k2.x, fma(q2.y, k2.y, acc[2][2]));
+                acc[2][3] = fma(q2.x, k3.x, fma(q2.y, k3.y, acc[2][3]));
+
+                acc[3][0] = fma(q3.x, k0.x, fma(q3.y, k0.y, acc[3][0]));
+                acc[3][1] = fma(q3.x, k1.x, fma(q3.y, k1.y, acc[3][1]));
+                acc[3][2] = fma(q3.x, k2.x, fma(q3.y, k2.y, acc[3][2]));
+                acc[3][3] = fma(q3.x, k3.x, fma(q3.y, k3.y, acc[3][3]));
+            }
+            {
+                const float2 q0 = float2(as_type<half2>(qraw1.x));
+                const float2 q1 = float2(as_type<half2>(qraw1.y));
+                const float2 q2 = float2(as_type<half2>(qraw1.z));
+                const float2 q3 = float2(as_type<half2>(qraw1.w));
+
+                const float2 k0 = float2(as_type<half2>(kraw1.x));
+                const float2 k1 = float2(as_type<half2>(kraw1.y));
+                const float2 k2 = float2(as_type<half2>(kraw1.z));
+                const float2 k3 = float2(as_type<half2>(kraw1.w));
+
+                acc[0][0] = fma(q0.x, k0.x, fma(q0.y, k0.y, acc[0][0]));
+                acc[0][1] = fma(q0.x, k1.x, fma(q0.y, k1.y, acc[0][1]));
+                acc[0][2] = fma(q0.x, k2.x, fma(q0.y, k2.y, acc[0][2]));
+                acc[0][3] = fma(q0.x, k3.x, fma(q0.y, k3.y, acc[0][3]));
+
+                acc[1][0] = fma(q1.x, k0.x, fma(q1.y, k0.y, acc[1][0]));
+                acc[1][1] = fma(q1.x, k1.x, fma(q1.y, k1.y, acc[1][1]));
+                acc[1][2] = fma(q1.x, k2.x, fma(q1.y, k2.y, acc[1][2]));
+                acc[1][3] = fma(q1.x, k3.x, fma(q1.y, k3.y, acc[1][3]));
+
+                acc[2][0] = fma(q2.x, k0.x, fma(q2.y, k0.y, acc[2][0]));
+                acc[2][1] = fma(q2.x, k1.x, fma(q2.y, k1.y, acc[2][1]));
+                acc[2][2] = fma(q2.x, k2.x, fma(q2.y, k2.y, acc[2][2]));
+                acc[2][3] = fma(q2.x, k3.x, fma(q2.y, k3.y, acc[2][3]));
+
+                acc[3][0] = fma(q3.x, k0.x, fma(q3.y, k0.y, acc[3][0]));
+                acc[3][1] = fma(q3.x, k1.x, fma(q3.y, k1.y, acc[3][1]));
+                acc[3][2] = fma(q3.x, k2.x, fma(q3.y, k2.y, acc[3][2]));
+                acc[3][3] = fma(q3.x, k3.x, fma(q3.y, k3.y, acc[3][3]));
+            }
+        }
+
+        FOR_UNROLL (short b = 0; b < 4; ++b) {
+            FOR_UNROLL (short kk = 0; kk < 4; ++kk) {
+                score[b][kk] += max(acc[b][kk], 0.0f)*wv[b];
+            }
         }
     }
 
-    const int i_kv    = i_kv_0 + ik;
-    const int i_batch = i_b_0 + ib;
-    if (i_kv < args.n_kv && i_batch < args.n_batch) {
-        device const half  * pm = (device const half  *) (m   + (uint64_t) i_batch*args.nbm1 + (uint64_t) (i_stream % args.mask_ne3)*args.nbm3);
-        device       float * pd = (device       float *) (dst + (uint64_t) i_batch*args.nb1  + (uint64_t) i_stream*args.nb3);
-
-        pd[i_kv] = score + (float) pm[i_kv];
+    FOR_UNROLL (short b = 0; b < 4; ++b) {
+        const int i_batch = i_b_0 + 4*tb + b;
+        if (i_batch < args.n_batch) {
+            device const half  * pm = (device const half  *) (m   + (uint64_t) i_batch*args.nbm1 + (uint64_t) (i_stream % args.mask_ne3)*args.nbm3);
+            device       float * pd = (device       float *) (dst + (uint64_t) i_batch*args.nb1  + (uint64_t) i_stream*args.nb3);
+            FOR_UNROLL (short kk = 0; kk < 4; ++kk) {
+                const int i_kv = i_kv_0 + 4*tk + kk;
+                if (i_kv < args.n_kv) {
+                    pd[i_kv] = score[b][kk] + (float) pm[i_kv];
+                }
+            }
+        }
     }
 }
 
-typedef decltype(kernel_lightning_indexer_amd<half4x4, 1, dequantize_f16>) kernel_lightning_indexer_amd_t;
+typedef decltype(kernel_lightning_indexer_amd_vec<half4x4, 1, dequantize_f16>)     kernel_lightning_indexer_amd_vec_t;
+typedef decltype(kernel_lightning_indexer_amd_mm<32, half4x4, 1, dequantize_f16>)  kernel_lightning_indexer_amd_mm_t;
 
-template [[host_name("kernel_lightning_indexer_amd_f32")]]  kernel kernel_lightning_indexer_amd_t kernel_lightning_indexer_amd<float4x4,   1, dequantize_f32>;
-template [[host_name("kernel_lightning_indexer_amd_f16")]]  kernel kernel_lightning_indexer_amd_t kernel_lightning_indexer_amd<half4x4,    1, dequantize_f16>;
-template [[host_name("kernel_lightning_indexer_amd_q4_0")]] kernel kernel_lightning_indexer_amd_t kernel_lightning_indexer_amd<block_q4_0, 2, dequantize_q4_0>;
-template [[host_name("kernel_lightning_indexer_amd_q4_1")]] kernel kernel_lightning_indexer_amd_t kernel_lightning_indexer_amd<block_q4_1, 2, dequantize_q4_1>;
-template [[host_name("kernel_lightning_indexer_amd_q5_0")]] kernel kernel_lightning_indexer_amd_t kernel_lightning_indexer_amd<block_q5_0, 2, dequantize_q5_0>;
-template [[host_name("kernel_lightning_indexer_amd_q5_1")]] kernel kernel_lightning_indexer_amd_t kernel_lightning_indexer_amd<block_q5_1, 2, dequantize_q5_1>;
-template [[host_name("kernel_lightning_indexer_amd_q8_0")]] kernel kernel_lightning_indexer_amd_t kernel_lightning_indexer_amd<block_q8_0, 2, dequantize_q8_0>;
-template [[host_name("kernel_lightning_indexer_amd_f8_e4m3")]] kernel kernel_lightning_indexer_amd_t kernel_lightning_indexer_amd<block_f8_e4m3, 2, dequantize_f8_e4m3>;
+#define LI_AMD_INST(nm, kt, nlk, deqf) \
+template [[host_name("kernel_lightning_indexer_amd_vec_"  nm)]] kernel kernel_lightning_indexer_amd_vec_t kernel_lightning_indexer_amd_vec<kt, nlk, deqf>; \
+template [[host_name("kernel_lightning_indexer_amd_mm32_" nm)]] kernel kernel_lightning_indexer_amd_mm_t  kernel_lightning_indexer_amd_mm<OP_LIGHTNING_INDEXER_AMD_NB32, kt, nlk, deqf>; \
+template [[host_name("kernel_lightning_indexer_amd_mm64_" nm)]] kernel kernel_lightning_indexer_amd_mm_t  kernel_lightning_indexer_amd_mm<OP_LIGHTNING_INDEXER_AMD_NB64, kt, nlk, deqf>;
+
+LI_AMD_INST("f32",     float4x4,      1, dequantize_f32)
+LI_AMD_INST("f16",     half4x4,       1, dequantize_f16)
+LI_AMD_INST("bf16e",   bf16e4x4,      1, dequantize_bf16e)
+LI_AMD_INST("q4_0",    block_q4_0,    2, dequantize_q4_0)
+LI_AMD_INST("q4_1",    block_q4_1,    2, dequantize_q4_1)
+LI_AMD_INST("q5_0",    block_q5_0,    2, dequantize_q5_0)
+LI_AMD_INST("q5_1",    block_q5_1,    2, dequantize_q5_1)
+LI_AMD_INST("q8_0",    block_q8_0,    2, dequantize_q8_0)
+LI_AMD_INST("f8_e4m3", block_f8_e4m3, 2, dequantize_f8_e4m3)
+#undef LI_AMD_INST

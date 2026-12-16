@@ -63,6 +63,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MUL_MAT_MULTI,// 2..4 adjacent decode MUL_MAT sharing src1
     GGML_METAL_FUSION_SCALE_UNARY,   // SCALE + UNARY (silu/sigmoid) [+ SCALE]
     GGML_METAL_FUSION_CONV1D_DW_SILU,// IM2COL + MUL_MAT + CONT(PERMUTE) + UNARY(silu)
+    GGML_METAL_FUSION_KPOOL_UPDATE,  // GET_ROWS + CONT + ADD*(kpool-1) + SCALE + RMS_NORM + MUL + ROPE + SET_ROWS
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

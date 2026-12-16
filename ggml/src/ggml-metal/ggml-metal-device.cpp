@@ -600,15 +600,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer_amd(
         ggml_metal_library_t lib,
-        const ggml_tensor * op) {
+        const ggml_tensor * op,
+        int variant) {
     GGML_ASSERT(op->op == GGML_OP_LIGHTNING_INDEXER);
 
     char base[256];
     char name[256];
 
     const int16_t nh = op->src[0]->ne[1];
+    const char * tname = op->src[1]->type == GGML_TYPE_BF16 ? "bf16e" : ggml_type_name(op->src[1]->type);
+    const char * vname = variant == 0 ? "vec" : (variant == 1 ? "mm32" : "mm64");
 
-    snprintf(base, 256, "kernel_lightning_indexer_amd_%s", ggml_type_name(op->src[1]->type));
+    snprintf(base, 256, "kernel_lightning_indexer_amd_%s_%s", vname, tname);
     snprintf(name, 256, "%s_nh=%d", base, nh);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);

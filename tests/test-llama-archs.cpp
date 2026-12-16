@@ -1188,6 +1188,232 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// verify QSA below-bound selection reuse matches eager mode across boundary, multi-ubatch, rollback, multi-seq, and duplicate-pos
+static double check_qwen4exp_qsa_bound(
+        const size_t seed, const float stdev,
+        const std::vector<ggml_backend_dev_t> & devs,
+        const llama_split_mode split_mode,
+        const llama_model_tensor_buft_override * overrides) {
+    // 4 layers with full_attention_interval=2 gives 2 QSA layers (layers 1 and 3)
+    // kpool=4 and top_k=16 gives top_pools=4, where kpool_pad(4) == kpool_pad(5) == 64
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true, 4);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 16);
+
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs, split_mode, overrides);
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+    const char * prev_env_c = std::getenv("TOSH_QSA_EAGER");
+    const bool had_env = prev_env_c != nullptr;
+    const std::string prev_env = had_env ? std::string(prev_env_c) : std::string();
+    struct env_guard {
+        bool had;
+        std::string val;
+        ~env_guard() {
+            if (had) {
+                setenv("TOSH_QSA_EAGER", val.c_str(), 1);
+            } else {
+                unsetenv("TOSH_QSA_EAGER");
+            }
+        }
+    } guard{ had_env, prev_env };
+
+    auto run_scenarios = [&](bool eager) {
+        setenv("TOSH_QSA_EAGER", eager ? "1" : "0", 1);
+        std::vector<float> all_logits;
+
+        auto append_logits = [&](llama_context * lctx, int32_t idx) {
+            const float * lg = llama_get_logits_ith(lctx, idx);
+            all_logits.insert(all_logits.end(), lg, lg + n_vocab);
+        };
+
+        auto make_ctx = [&](uint32_t n_seq_max, uint32_t n_rs_seq, llama_flash_attn_type fa_type = LLAMA_FLASH_ATTN_TYPE_AUTO) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 96;
+            cp.n_batch         = 64;
+            cp.n_ubatch        = 8;
+            cp.n_seq_max       = n_seq_max;
+            cp.n_rs_seq        = n_rs_seq;
+            cp.flash_attn_type = fa_type;
+            cp.n_threads       = 4;
+            cp.n_threads_batch = 4;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            if (!ctx) {
+                throw std::runtime_error("failed to create qwen4exp qsa bound context");
+            }
+            return ctx;
+        };
+
+        // 1. single-seq token-by-token crossing pools 3 -> 4 -> 5 with partial tail cells
+        {
+            auto lctx = make_ctx(1, 0);
+            common_batch batch(lctx.get());
+            for (int32_t pos = 0; pos < 26; ++pos) {
+                batch.clear();
+                batch.add((pos * 7 + 3) % n_vocab, pos, 0, true);
+                if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("qsa bound scenario 1 failed");
+                }
+                append_logits(lctx.get(), 0);
+            }
+        }
+
+        // 2. multi-ubatch prefill crossing top_pools (3 ubatches of 8 = 24 tokens = 6 pools)
+        {
+            auto lctx = make_ctx(1, 0);
+            common_batch batch(lctx.get());
+            for (int32_t pos = 0; pos < 24; ++pos) {
+                batch.add((pos * 11 + 5) % n_vocab, pos, 0, true);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("qsa bound scenario 2 failed");
+            }
+            for (int32_t i = 0; i < 24; ++i) {
+                append_logits(lctx.get(), i);
+            }
+        }
+
+        // 3. speculative draft verify + rollback crossing 5 -> 4 -> 5 pools
+        {
+            auto lctx = make_ctx(1, 3);
+            common_batch batch(lctx.get());
+            for (int32_t pos = 0; pos < 17; ++pos) {
+                batch.add((pos * 13 + 1) % n_vocab, pos, 0, false);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("qsa bound scenario 3 prefill failed");
+            }
+            for (int32_t pos = 17; pos < 23; ++pos) {
+                batch.clear();
+                batch.add((pos * 13 + 1) % n_vocab, pos, 0, true);
+                for (int32_t d = 1; d <= 3; ++d) {
+                    batch.add(((pos + d) * 17 + 2) % n_vocab, pos + d, 0, true);
+                }
+                if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("qsa bound scenario 3 verify failed");
+                }
+                append_logits(lctx.get(), 0);
+                if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1, -1)) {
+                    throw std::runtime_error("qsa bound scenario 3 rollback failed");
+                }
+            }
+        }
+
+        // 4. multi-sequence: sum_s pools > top_pools with max_s <= top_pools, then seq 1 crosses bound
+        {
+            auto lctx = make_ctx(2, 0);
+            common_batch batch(lctx.get());
+            for (int32_t pos = 0; pos < 12; ++pos) {
+                batch.add((pos * 5 + 1) % n_vocab, pos, 0, false);
+                batch.add((pos * 9 + 2) % n_vocab, pos, 1, false);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("qsa bound scenario 4 prefill failed");
+            }
+            // sum = 6 > 4, max = 3 <= 4 (below_bound = true)
+            batch.clear();
+            batch.add(41 % n_vocab, 12, 0, true);
+            batch.add(42 % n_vocab, 12, 1, true);
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("qsa bound scenario 4 joint below failed");
+            }
+            append_logits(lctx.get(), 0);
+            append_logits(lctx.get(), 1);
+
+            // push seq 0 to 16 tokens (4 pools) and seq 1 to 21 tokens (5 pools)
+            batch.clear();
+            for (int32_t pos = 13; pos < 16; ++pos) {
+                batch.add((pos * 5 + 1) % n_vocab, pos, 0, false);
+            }
+            for (int32_t pos = 13; pos < 21; ++pos) {
+                batch.add((pos * 9 + 2) % n_vocab, pos, 1, false);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("qsa bound scenario 4 extend failed");
+            }
+
+            // seq 0 alone (4 pools <= 4, below_bound = true)
+            batch.clear();
+            batch.add(43 % n_vocab, 16, 0, true);
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("qsa bound scenario 4 seq0 failed");
+            }
+            append_logits(lctx.get(), 0);
+
+            // seq 1 alone (5 pools > 4, below_bound = false)
+            batch.clear();
+            batch.add(44 % n_vocab, 21, 1, true);
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("qsa bound scenario 4 seq1 failed");
+            }
+            append_logits(lctx.get(), 0);
+
+            // joint seq 0 + seq 1 (max = 5 > 4, below_bound = false)
+            batch.clear();
+            batch.add(45 % n_vocab, 17, 0, true);
+            batch.add(46 % n_vocab, 22, 1, true);
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("qsa bound scenario 4 joint above failed");
+            }
+            append_logits(lctx.get(), 0);
+            append_logits(lctx.get(), 1);
+        }
+
+        // 5. duplicate-pos (M-RoPE by_order): two 12-token image chunks at pos=0 and pos=1, then text at pos=2
+        // max(pos)+1 = 3 <= 19, yet pools.size() = 6 > top_pools = 4
+        {
+            auto lctx = make_ctx(1, 0);
+            common_batch batch(lctx.get());
+            for (int32_t i = 0; i < 12; ++i) {
+                batch.add((i * 19 + 7) % n_vocab, 0, 0, true);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("qsa bound scenario 5 dup-pos chunk0 failed");
+            }
+            for (int32_t i = 0; i < 12; ++i) {
+                append_logits(lctx.get(), i);
+            }
+
+            batch.clear();
+            for (int32_t i = 0; i < 12; ++i) {
+                batch.add(((12 + i) * 19 + 7) % n_vocab, 1, 0, true);
+            }
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("qsa bound scenario 5 dup-pos chunk1 failed");
+            }
+            for (int32_t i = 0; i < 12; ++i) {
+                append_logits(lctx.get(), i);
+            }
+
+            batch.clear();
+            batch.add(97 % n_vocab, 2, 0, true);
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("qsa bound scenario 5 dup-pos tail failed");
+            }
+            append_logits(lctx.get(), 0);
+        }
+
+        // 6. non-FA (F32 mask) path crossing pools 3 -> 4 -> 5
+        {
+            auto lctx = make_ctx(1, 0, LLAMA_FLASH_ATTN_TYPE_DISABLED);
+            common_batch batch(lctx.get());
+            for (int32_t pos = 0; pos < 22; ++pos) {
+                batch.clear();
+                batch.add((pos * 23 + 11) % n_vocab, pos, 0, true);
+                if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("qsa bound scenario 6 non-fa failed");
+                }
+                append_logits(lctx.get(), 0);
+            }
+        }
+
+        return all_logits;
+    };
+
+    const std::vector<float> logits_default = run_scenarios(false);
+    const std::vector<float> logits_eager   = run_scenarios(true);
+    return nmse(logits_eager, logits_default);
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1636,6 +1862,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
+                        }
+                        if (arch == LLM_ARCH_QWEN4EXP && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const double nmse_qsa = check_qwen4exp_qsa_bound(seed, stdev, dc.devs, dc.split_mode, overrides);
+                            if (!(nmse_qsa <= 1e-10)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (qsa-bound)";
                                 }
                                 test_ok = false;
                             }

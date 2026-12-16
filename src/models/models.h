@@ -3221,7 +3221,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
-        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool allow_sel_reuse);
 
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
         ggml_tensor * build_qsa_sel(
@@ -3250,10 +3250,11 @@ struct llama_model_qwen4exp : public llama_model_base {
         // build_rs writes the state tensor in place, so one gather per cache tensor is reused
         std::map<ggml_tensor *, ggml_tensor *> rs_rows;
 
-        // constant QSA fill tensors shared across QSA layers
-        ggml_tensor * qsa_pzero   = nullptr;
-        ggml_tensor * qsa_weights = nullptr;
-        ggml_tensor * qsa_keep    = nullptr;
+        // constant QSA fill tensors and below-bound shared selection across QSA layers
+        ggml_tensor * qsa_pzero      = nullptr;
+        ggml_tensor * qsa_weights    = nullptr;
+        ggml_tensor * qsa_keep       = nullptr;
+        ggml_tensor * qsa_sel_shared = nullptr;
 
         // one conv history per cache tensor: delta-net and PLE each have their own
         ggml_tensor * build_conv_state_at(

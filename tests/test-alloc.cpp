@@ -24,6 +24,8 @@ struct dummy_backend_context {
 
     bool custom_alloc_buffer_n_called   = false;
     bool custom_get_alloc_size_n_called = false;
+    int  reset_count                    = 0;
+    int  init_tensor_count              = 0;
 
     size_t allocated_total() const {
         size_t n = 0;
@@ -100,8 +102,15 @@ static void * dummy_backend_buffer_get_base(ggml_backend_buffer_t /*buft*/) {
     return alloc_base;
 }
 
-static ggml_status dummy_backend_buffer_init_tensor(ggml_backend_buffer_t /*buft*/, ggml_tensor * /*x*/) {
+static ggml_status dummy_backend_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * /*x*/) {
+    dummy_backend_context * ctx = (dummy_backend_context *) buffer->context;
+    ctx->init_tensor_count++;
     return GGML_STATUS_SUCCESS;
+}
+
+static void dummy_backend_buffer_reset(ggml_backend_buffer_t buffer) {
+    dummy_backend_context * ctx = (dummy_backend_context *) buffer->context;
+    ctx->reset_count++;
 }
 
 static void dummy_backend_buffer_memset_tensor(ggml_backend_buffer_t /*buft*/, ggml_tensor * /*x*/, uint8_t, size_t, size_t) {}
@@ -154,6 +163,7 @@ static dummy_backend dummy_backend_init(size_t max_buffer_size, size_t alignment
     b.context->buffer_interface.set_tensor    = dummy_backend_buffer_set_tensor;
     b.context->buffer_interface.get_tensor    = dummy_backend_buffer_get_tensor;
     b.context->buffer_interface.clear         = dummy_backend_buffer_clear;
+    b.context->buffer_interface.reset         = dummy_backend_buffer_reset;
 
     b.context->device.context             = b.context.get();
     b.context->device.iface.get_type      = dummy_backend_device_get_type;
@@ -1191,6 +1201,202 @@ static void test_view_init_after_max_size_split() {
     GGML_ASSERT(view1->view_src == parent);
 }
 
+// Multi-plan cache: alternating topologies, LRU eviction, invalidation on buffer growth,
+// plan-switch sync before buffer reset/init, structural wiring isolation, view vs non-view guard,
+// and shared-buffer failure preserving existing plans.
+static void test_gallocr_multi_plan_cache() {
+    auto build_chain = [](int depth, int64_t ne) {
+        auto cg = make_context();
+        ggml_tensor * x = make_input_1d(cg.ctx, ne);
+        ggml_tensor * cur = x;
+        for (int i = 0; i < depth; ++i) {
+            cur = ggml_scale(cg.ctx, cur, 1.0f);
+        }
+        ggml_set_output(cur);
+        ggml_build_forward_expand(cg.graph, cur);
+        assign_names(cg.ctx);
+        return cg;
+    };
+
+    // 1. 4 alternating topologies + sync-before-reset ordering + 5th topology LRU eviction
+    {
+        dummy_backend b0 = dummy_backend_init(SIZE_MAX);
+        dummy_backend b1 = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[2] = { &b0.buffer_type, &b1.buffer_type };
+        ggml_gallocr_ptr galloc(ggml_gallocr_new_n(bufts, 2));
+
+        // reserve largest first so later reserves do not grow the vbuffer
+        auto r1 = build_chain(1, 32);
+        auto r2 = build_chain(2, 32);
+        auto r3 = build_chain(3, 32);
+        auto r4 = build_chain(4, 32);
+        std::vector<int> nb4(r4.graph->n_nodes, 0), lb4(r4.graph->n_leafs, 0);
+        std::vector<int> nb3(r3.graph->n_nodes, 0), lb3(r3.graph->n_leafs, 0);
+        std::vector<int> nb2(r2.graph->n_nodes, 0), lb2(r2.graph->n_leafs, 0);
+        std::vector<int> nb1(r1.graph->n_nodes, 0), lb1(r1.graph->n_leafs, 0);
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), r4.graph, nb4.data(), lb4.data()));
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), r3.graph, nb3.data(), lb3.data()));
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), r2.graph, nb2.data(), lb2.data()));
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), r1.graph, nb1.data(), lb1.data()));
+
+        struct switch_state {
+            dummy_backend_context * ctx;
+            int switch_count = 0;
+            int reset_at_switch = -1;
+            int init_at_switch = -1;
+        } sw { b0.context.get() };
+
+        auto on_switch = [](void * ud) {
+            auto * s = (switch_state *) ud;
+            s->switch_count++;
+            s->reset_at_switch = s->ctx->reset_count;
+            s->init_at_switch  = s->ctx->init_tensor_count;
+        };
+
+        // current plan is r1: allocating depth=1 must NOT switch
+        auto g1 = build_chain(1, 16);
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), g1.graph, nb1.data(), lb1.data(), on_switch, &sw));
+        GGML_ASSERT(sw.switch_count == 0);
+
+        // switching to depth=4 must fire callback BEFORE reset/init_tensor
+        const int resets_before = b0.context->reset_count;
+        const int inits_before  = b0.context->init_tensor_count;
+        auto g4 = build_chain(4, 16);
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), g4.graph, nb4.data(), lb4.data(), on_switch, &sw));
+        GGML_ASSERT(sw.switch_count == 1);
+        GGML_ASSERT(sw.reset_at_switch == resets_before);
+        GGML_ASSERT(sw.init_at_switch  == inits_before);
+        GGML_ASSERT(b0.context->reset_count == resets_before + 1);
+        GGML_ASSERT(b0.context->init_tensor_count > inits_before);
+
+        // touch depth=2 and depth=3 so depth=1 becomes the LRU slot
+        auto g2 = build_chain(2, 16);
+        auto g3 = build_chain(3, 16);
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), g2.graph, nb2.data(), lb2.data(), on_switch, &sw));
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), g3.graph, nb3.data(), lb3.data(), on_switch, &sw));
+        GGML_ASSERT(sw.switch_count == 3);
+
+        // 5th topology evicts LRU (depth=1), preserving depth=2,3,4
+        auto r5 = build_chain(5, 16);
+        std::vector<int> nb5(r5.graph->n_nodes, 0), lb5(r5.graph->n_leafs, 0);
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), r5.graph, nb5.data(), lb5.data()));
+
+        auto g1_evicted = build_chain(1, 16);
+        GGML_ASSERT(!ggml_gallocr_alloc_graph_n(galloc.get(), g1_evicted.graph, nb1.data(), lb1.data(), on_switch, &sw));
+        auto g4_kept = build_chain(4, 16);
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), g4_kept.graph, nb4.data(), lb4.data(), on_switch, &sw));
+
+        // growing buffer invalidates older cached plans
+        auto r_big = build_chain(2, 256);
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), r_big.graph, nb2.data(), lb2.data()));
+        auto g4_stale = build_chain(4, 16);
+        GGML_ASSERT(!ggml_gallocr_alloc_graph_n(galloc.get(), g4_stale.graph, nb4.data(), lb4.data(), on_switch, &sw));
+    }
+
+    // 2. Same (n_nodes, n_leafs) with different src wiring must NOT alias live tensors
+    {
+        dummy_backend b0 = dummy_backend_init(SIZE_MAX);
+        dummy_backend b1 = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[2] = { &b0.buffer_type, &b1.buffer_type };
+        ggml_gallocr_ptr galloc(ggml_gallocr_new_n(bufts, 2));
+
+        // Graph A: a dies after b, so c can reuse a's offset
+        auto ga = make_context();
+        ggml_tensor * ax = make_input_1d(ga.ctx, 8);
+        ggml_tensor * ay = make_input_1d(ga.ctx, 8);
+        ggml_tensor * aa = ggml_add(ga.ctx, ax, ay);
+        ggml_tensor * ab = ggml_add(ga.ctx, aa, ax);
+        ggml_tensor * ac = ggml_add(ga.ctx, ab, ay);
+        ggml_tensor * ad = ggml_add(ga.ctx, ac, ab);
+        ggml_set_output(ad);
+        ggml_build_forward_expand(ga.graph, ad);
+        assign_names(ga.ctx);
+
+        // Graph B: exact same (n_nodes, n_leafs, ops, sizes), but d reads both c and a
+        auto gb = make_context();
+        ggml_tensor * bx = make_input_1d(gb.ctx, 8);
+        ggml_tensor * by = make_input_1d(gb.ctx, 8);
+        ggml_tensor * ba = ggml_add(gb.ctx, bx, by);
+        ggml_tensor * bb = ggml_add(gb.ctx, ba, bx);
+        ggml_tensor * bc = ggml_add(gb.ctx, bb, by);
+        ggml_tensor * bd = ggml_add(gb.ctx, bc, ba);
+        ggml_set_output(bd);
+        ggml_build_forward_expand(gb.graph, bd);
+        assign_names(gb.ctx);
+
+        GGML_ASSERT(ga.graph->n_nodes == gb.graph->n_nodes);
+        GGML_ASSERT(ga.graph->n_leafs == gb.graph->n_leafs);
+        std::vector<int> nb(ga.graph->n_nodes, 0), lb(ga.graph->n_leafs, 0);
+
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), ga.graph, nb.data(), lb.data()));
+        // Graph B MUST NOT falsely match Graph A's plan
+        GGML_ASSERT(!ggml_gallocr_alloc_graph_n(galloc.get(), gb.graph, nb.data(), lb.data(), nullptr, nullptr));
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), gb.graph, nb.data(), lb.data()));
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), gb.graph, nb.data(), lb.data(), nullptr, nullptr));
+        GGML_ASSERT(ba->data != bc->data);
+    }
+
+    // 3. Same (n_nodes, n_leafs) with view vs non-view mismatch must NOT crash or falsely match
+    {
+        dummy_backend b0 = dummy_backend_init(SIZE_MAX);
+        dummy_backend b1 = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[2] = { &b0.buffer_type, &b1.buffer_type };
+        ggml_gallocr_ptr galloc(ggml_gallocr_new_n(bufts, 2));
+
+        auto ga = make_context();
+        ggml_tensor * ax = make_input_1d(ga.ctx, 8);
+        ggml_tensor * ay = make_input_1d(ga.ctx, 8);
+        ggml_tensor * a0 = ggml_add(ga.ctx, ax, ay);
+        ggml_tensor * a1 = ggml_add(ga.ctx, a0, ay);
+        ggml_set_output(a1);
+        ggml_build_forward_expand(ga.graph, a1);
+        assign_names(ga.ctx);
+
+        auto gb = make_context();
+        ggml_tensor * bx = make_input_1d(gb.ctx, 8);
+        ggml_tensor * by = make_input_1d(gb.ctx, 8);
+        ggml_tensor * b0_n = ggml_add(gb.ctx, bx, by);
+        ggml_tensor * b1_v = ggml_view_1d(gb.ctx, b0_n, 4, 0);
+        ggml_set_output(b1_v);
+        ggml_build_forward_expand(gb.graph, b1_v);
+        assign_names(gb.ctx);
+
+        GGML_ASSERT(ga.graph->n_nodes == gb.graph->n_nodes);
+        GGML_ASSERT(ga.graph->n_leafs == gb.graph->n_leafs);
+        std::vector<int> nb(ga.graph->n_nodes, 0), lb(ga.graph->n_leafs, 0);
+
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), ga.graph, nb.data(), lb.data()));
+        GGML_ASSERT(!ggml_gallocr_alloc_graph_n(galloc.get(), gb.graph, nb.data(), lb.data(), nullptr, nullptr));
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), gb.graph, nb.data(), lb.data()));
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), gb.graph, nb.data(), lb.data(), nullptr, nullptr));
+    }
+
+    // 4. Shared allocator: failed reserve (would grow buffer) must preserve existing cached plan
+    {
+        dummy_backend b0 = dummy_backend_init(SIZE_MAX);
+        dummy_backend b1 = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[2] = { &b0.buffer_type, &b1.buffer_type };
+        ggml_gallocr_ptr owner(ggml_gallocr_new_n(bufts, 2));
+        ggml_gallocr_ptr shared(ggml_gallocr_new_n(bufts, 2));
+
+        auto r_owner = build_chain(2, 16);
+        std::vector<int> nb2(r_owner.graph->n_nodes, 0), lb2(r_owner.graph->n_leafs, 0);
+        GGML_ASSERT(ggml_gallocr_reserve_n(owner.get(), r_owner.graph, nb2.data(), lb2.data()));
+
+        ggml_gallocr_share_buffers(shared.get(), owner.get());
+        auto r_ok = build_chain(2, 16);
+        GGML_ASSERT(ggml_gallocr_reserve_n(shared.get(), r_ok.graph, nb2.data(), lb2.data()));
+
+        // attempt to reserve a too-large graph with the SAME topology on shared allocator: must fail
+        auto r_too_big = build_chain(2, 128);
+        GGML_ASSERT(!ggml_gallocr_reserve_n(shared.get(), r_too_big.graph, nb2.data(), lb2.data()));
+
+        // prior valid plan on shared allocator must remain intact
+        auto g_ok = build_chain(2, 16);
+        GGML_ASSERT(ggml_gallocr_alloc_graph_n(shared.get(), g_ok.graph, nb2.data(), lb2.data(), nullptr, nullptr));
+    }
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1233,5 +1439,6 @@ int main() {
     run("test_buft_get_alloc_size_n_custom_override_ctx_size", test_buft_get_alloc_size_n_custom_override_ctx_size);
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
     run("test_view_init_after_max_size_split", test_view_init_after_max_size_split);
+    run("test_gallocr_multi_plan_cache", test_gallocr_multi_plan_cache);
     return 0;
 }
