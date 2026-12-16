@@ -46,6 +46,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_CONVOLVE_DEC,  // CONCAT + CPY(state) + SSM_CONV + ADD + SCALE [+ ADD]
     GGML_METAL_FUSION_CONVOLVE_DYN_DEC,  // CONCAT + CPY(state) + SSM_CONV + dynamic taps + ADD + SCALE
     GGML_METAL_FUSION_CONVOLVE_SILU_DEC, // CONCAT + CPY(state) + SSM_CONV + SILU
+    GGML_METAL_FUSION_CONVOLVE_SILU_REPLAY, // GET_ROWS + CONCAT + CPY(state) + CONT(TRANSPOSE) + SSM_CONV + SILU
     GGML_METAL_FUSION_ATTN_RES_MIX,      // [RMS_NORM +] CONCAT + [REPEAT +] MUL_MAT + SOFT_MAX + CONT + MUL_MAT
     GGML_METAL_FUSION_SITU,              // beta*tanh(g/beta)*sigmoid(g) * [lb*tanh(u/lb) | u]
     GGML_METAL_FUSION_UNARY_MUL,         // [CONT +] UNARY(sigmoid/silu) + MUL
@@ -61,6 +62,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
     GGML_METAL_FUSION_MUL_MAT_MULTI,// 2..4 adjacent decode MUL_MAT sharing src1
     GGML_METAL_FUSION_SCALE_UNARY,   // SCALE + UNARY (silu/sigmoid) [+ SCALE]
+    GGML_METAL_FUSION_CONV1D_DW_SILU,// IM2COL + MUL_MAT + CONT(PERMUTE) + UNARY(silu)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
@@ -75,6 +77,50 @@ void ggml_metal_fusion_add_alloc_deps(
         void * user_data,
         void (*add_alloc_dep)(void *, struct ggml_tensor *, struct ggml_tensor *),
         struct ggml_cgraph * gf);
+
+// unified analysis for gated_delta_net state/l2/raw/replay fusions; shared by alloc-deps, skip, and dispatch
+typedef struct ggml_metal_gdn_plan {
+    const struct ggml_tensor * rows_src;
+    const struct ggml_tensor * fold_dst;
+
+    const struct ggml_tensor * pk_gr;
+    const struct ggml_tensor * pv_gr;
+    const struct ggml_tensor * pgb_gr;
+    const struct ggml_tensor * prows;
+    bool                       use_prows;
+
+    const struct ggml_tensor * cpy_k;
+    const struct ggml_tensor * cpy_v;
+    const struct ggml_tensor * cpy_g;
+    const struct ggml_tensor * cpy_b;
+    bool                       has_store_pend;
+
+    const struct ggml_tensor * l2q_norm;
+    const struct ggml_tensor * l2q_scale;
+    const struct ggml_tensor * l2q_x;
+    float                      eps_q;
+    bool                       use_l2q;
+
+    const struct ggml_tensor * l2k_norm;
+    const struct ggml_tensor * l2k_scale;
+    const struct ggml_tensor * l2k_x;
+    float                      eps_k;
+    bool                       use_l2k;
+
+    const struct ggml_tensor * raw_sig;
+    const struct ggml_tensor * raw_add;
+    const struct ggml_tensor * raw_sp;
+    const struct ggml_tensor * raw_mul;
+    const struct ggml_tensor * raw_alpha;
+    const struct ggml_tensor * raw_beta;
+    const struct ggml_tensor * raw_dt;
+    const struct ggml_tensor * raw_a;
+    bool                       use_raw_fuse;
+
+    int                        last_idx;
+} ggml_metal_gdn_plan;
+
+struct ggml_metal_gdn_plan ggml_metal_gdn_analyze(const struct ggml_cgraph * gf, int gidx, bool check_mem);
 
 // ---- shared fusion info ---------------------------------------------------
 

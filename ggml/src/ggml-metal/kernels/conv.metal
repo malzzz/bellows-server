@@ -64,6 +64,147 @@ kernel void kernel_im2col(
 template [[host_name("kernel_im2col_f32")]] kernel im2col_t kernel_im2col<float>;
 template [[host_name("kernel_im2col_f16")]] kernel im2col_t kernel_im2col<half>;
 
+// Coalesced 1D im2col for IC == 1, KH == 1, OH == 1: output [KW, OW, N] is written stride-1 across lanes.
+template <typename T>
+kernel void kernel_im2col_1d(
+        constant ggml_metal_kargs_im2col & args,
+        device const float * x,
+        device        char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const uint32_t ow_kw = (uint32_t) args.OW * (uint32_t) args.KW;
+    const uint32_t e     = tgpig.x * ntg.x + tpitg.x;
+    if (e >= ow_kw) {
+        return;
+    }
+
+    const int64_t in  = tgpig.y;
+    const int32_t iow = (int32_t) (e / (uint32_t) args.KW);
+    const int32_t ikw = (int32_t) (e % (uint32_t) args.KW);
+    const int32_t iiw = iow * args.s0 + ikw * args.d0 - args.p0;
+
+    device T * pdst = (device T *) dst;
+    pdst[in * (int64_t) ow_kw + (int64_t) e] = (iiw < 0 || iiw >= args.IW) ? (T) 0.0f : (T) x[in * args.ofs0 + iiw];
+}
+
+template [[host_name("kernel_im2col_1d_f32")]] kernel void kernel_im2col_1d<float>(constant ggml_metal_kargs_im2col &, device const float *, device char *, uint3, uint3, uint3);
+template [[host_name("kernel_im2col_1d_f16")]] kernel void kernel_im2col_1d<half>(constant ggml_metal_kargs_im2col &, device const float *, device char *, uint3, uint3, uint3);
+
+template <typename T>
+kernel void kernel_im2col_1d_flat(
+        constant ggml_metal_kargs_im2col & args,
+        device const float * x,
+        device        char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t ow_kw = (int64_t) args.OW * args.KW;
+    const int64_t total = (int64_t) args.N * ow_kw;
+    const int64_t idx   = (int64_t) tgpig.x * ntg.x + tpitg.x;
+    if (idx >= total) {
+        return;
+    }
+
+    const int64_t in  = idx / ow_kw;
+    const int64_t e   = idx % ow_kw;
+    const int64_t iow = e / args.KW;
+    const int64_t ikw = e % args.KW;
+    const int64_t iiw = iow * args.s0 + ikw * args.d0 - args.p0;
+
+    device T * pdst = (device T *) dst;
+    pdst[idx] = (iiw < 0 || iiw >= args.IW) ? (T) 0.0f : (T) x[in * args.ofs0 + iiw];
+}
+
+template [[host_name("kernel_im2col_1d_flat_f32")]] kernel void kernel_im2col_1d_flat<float>(constant ggml_metal_kargs_im2col &, device const float *, device char *, uint3, uint3, uint3);
+template [[host_name("kernel_im2col_1d_flat_f16")]] kernel void kernel_im2col_1d_flat<half>(constant ggml_metal_kargs_im2col &, device const float *, device char *, uint3, uint3, uint3);
+
+// Fused dilated 1D depthwise conv + permute([1, OW, C, B] -> [C, OW, B]) + SiLU (IM2COL + MUL_MAT + CONT + SILU).
+template <typename TW>
+kernel void kernel_conv1d_dw_silu_decode(
+        constant ggml_metal_kargs_conv1d_dw_silu & args,
+        device const float * x,
+        device const  char * w,
+        device       float * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int ic = (int) tgpig.x * (int) ntg.x + (int) tpitg.x;
+    if (ic >= args.C) {
+        return;
+    }
+    const int ib = (int) tgpig.y;
+
+    device const float * xp = x + ((ulong) ib * args.C + ic) * (ulong) args.IW;
+    device const TW    * wp = (device const TW *) (w + (ulong) ic * args.nb_w2);
+
+    float s = 0.0f;
+    for (int k = 0; k < args.KW; ++k) {
+        s += xp[k * args.d0] * (float) wp[k];
+    }
+
+    dst[(ulong) ib * args.C + ic] = s / (1.0f + exp(-s));
+}
+
+template [[host_name("kernel_conv1d_dw_silu_decode_f32")]] kernel void kernel_conv1d_dw_silu_decode<float>(constant ggml_metal_kargs_conv1d_dw_silu &, device const float *, device const char *, device float *, uint3, uint3, uint3);
+template [[host_name("kernel_conv1d_dw_silu_decode_f16")]] kernel void kernel_conv1d_dw_silu_decode<half>(constant ggml_metal_kargs_conv1d_dw_silu &, device const float *, device const char *, device float *, uint3, uint3, uint3);
+
+// Tiled 64 channels x 32 tokens: coalesced reads along time into threadgroup memory, coalesced writes along channels.
+template <typename TW>
+kernel void kernel_conv1d_dw_silu_tiled(
+        constant ggml_metal_kargs_conv1d_dw_silu & args,
+        device const float * x,
+        device const  char * w,
+        device       float * dst,
+        threadgroup  float * sm [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    const int c0    = (int) tgpig.x * 64;
+    const int t0    = (int) tgpig.y * 32;
+    const int ib    = (int) tgpig.z;
+    const int W     = 32 + (args.KW - 1) * args.d0;
+    const int W_pad = W | 1;
+
+    for (int e = tiitg; e < 64 * W; e += 256) {
+        const int r  = e / W;
+        const int j  = e % W;
+        const int ic = c0 + r;
+        const int it = t0 + j;
+        sm[r * W_pad + j] = (ic < args.C && it < args.IW)
+            ? x[((ulong) ib * args.C + ic) * (ulong) args.IW + it]
+            : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int r  = tiitg & 63;
+    const int ic = c0 + r;
+    if (ic >= args.C) {
+        return;
+    }
+
+    float cw[16];
+    device const TW * wp = (device const TW *) (w + (ulong) ic * args.nb_w2);
+    for (int k = 0; k < args.KW; ++k) {
+        cw[k] = (float) wp[k];
+    }
+
+    const int jb = (tiitg >> 6) * 8;
+    for (int j = 0; j < 8; ++j) {
+        const int t = t0 + jb + j;
+        if (t >= args.OW) {
+            break;
+        }
+        float s = 0.0f;
+        for (int k = 0; k < args.KW; ++k) {
+            s += sm[r * W_pad + jb + j + k * args.d0] * cw[k];
+        }
+        dst[((ulong) ib * args.OW + t) * (ulong) args.C + ic] = s / (1.0f + exp(-s));
+    }
+}
+
+template [[host_name("kernel_conv1d_dw_silu_tiled_f32")]] kernel void kernel_conv1d_dw_silu_tiled<float>(constant ggml_metal_kargs_conv1d_dw_silu &, device const float *, device const char *, device float *, threadgroup float *, uint3, ushort);
+template [[host_name("kernel_conv1d_dw_silu_tiled_f16")]] kernel void kernel_conv1d_dw_silu_tiled<half>(constant ggml_metal_kargs_conv1d_dw_silu &, device const float *, device const char *, device float *, threadgroup float *, uint3, ushort);
+
 // TODO: optimize
 typedef void (im2col_ext_t)(
         constant ggml_metal_kargs_im2col & args,

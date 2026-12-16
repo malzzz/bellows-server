@@ -207,6 +207,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
     ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs, hist_all->nb[1], hist_all->nb[2],
             kv_head*hist_all->nb[2] + blk*n_hist*hist_all->nb[1]);
+    // expand x before get_rows(hist, win_cols) so get_rows+concat+cpy+cont+ssm_conv+silu stay contiguous for fusion
+    ggml_build_forward_expand(gf, x);
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, hist_dst));
 
     return conv_input;

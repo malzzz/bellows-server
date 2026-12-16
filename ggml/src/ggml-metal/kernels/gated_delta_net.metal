@@ -14,6 +14,8 @@ constant bool  FC_gated_delta_net_l2q  [[function_constant(FC_GATED_DELTA_NET + 
 constant bool  FC_gated_delta_net_l2k  [[function_constant(FC_GATED_DELTA_NET + 7)]];
 // replay of the pending tokens of each sequence before the new ones (see ggml_gated_delta_net_ext)
 constant bool  FC_gated_delta_net_rep  [[function_constant(FC_GATED_DELTA_NET + 8)]];
+// read pending replay inputs straight from the cache rows indexed by prows instead of gathered copies
+constant bool  FC_gated_delta_net_prows [[function_constant(FC_GATED_DELTA_NET + 9)]];
 static inline float gdn_sum32(float v) {
     v += simd_shuffle_xor(v, 16);
     v += simd_shuffle_xor(v,  8);
@@ -21,6 +23,13 @@ static inline float gdn_sum32(float v) {
     v += simd_shuffle_xor(v,  2);
     v += simd_shuffle_xor(v,  1);
     return v;
+}
+
+// branchless softplus avoiding log(1 + exp(x)) cancellation for x << 0 without extra VGPRs
+static inline float gdn_softplus(float x) {
+    const float ex = exp(x);
+    const float lo = fma(-0.5f * ex, ex, ex);
+    return select(select(log(1.0f + ex), lo, x < -8.0f), x, x > 20.0f);
 }
 
 
@@ -43,6 +52,7 @@ kernel void kernel_gated_delta_net_impl(
         device const char * pv,
         device const char * pgb,
         device const char * n_rep,
+        device const char * prows,
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]])  {
@@ -106,10 +116,11 @@ kernel void kernel_gated_delta_net_impl(
     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
     if (FC_gated_delta_net_rep) {
         const int n_r = ((device const int32_t *) n_rep)[i23];
+        const ulong pr = FC_gated_delta_net_prows ? (ulong) ((device const int32_t *) prows)[i23] : (ulong) i23;
 
-        device const char * pk_ptr  = pk  + i23*args.nb63 + i11*args.nb61;
-        device const char * pv_ptr  = pv  + i23*args.nb73 + i21*args.nb71;
-        device const char * pgb_ptr = pgb + i23*args.nb83 + i21*args.nb81;
+        device const char * pk_ptr  = pk  + pr*args.nb63 + i11*args.nb61;
+        device const char * pv_ptr  = pv  + pr*args.nb73 + i21*args.nb71;
+        device const char * pgb_ptr = pgb + pr*args.nb83 + i21*args.nb81;
 
         for (int t = 0; t < n_r; t++) {
             device const float * k_t = (device const float *) (pk_ptr  + t*args.nb62);
@@ -188,8 +199,7 @@ kernel void kernel_gated_delta_net_impl(
         if (G == 1) {
             float g_val = g_ptr[0];
             if (FC_gated_delta_net_raw) {
-                const float x = g_val + g_dt;
-                g_val = g_a*select(log(1 + exp(x)), x, x > 20);
+                g_val = g_a * gdn_softplus(g_val + g_dt);
             }
             const float g_exp = exp(g_val);
 
@@ -291,6 +301,7 @@ kernel void kernel_gated_delta_net_lpr(
         device const char * pv,
         device const char * pgb,
         device const char * n_rep,
+        device const char * prows,
         uint3 tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]])  {
 #define S_v FC_gated_delta_net_ne20
@@ -342,10 +353,11 @@ kernel void kernel_gated_delta_net_lpr(
     // replay: the same update as below for the pending tokens, without the attention output
     if (FC_gated_delta_net_rep) {
         const int n_r = ((device const int32_t *) n_rep)[i23];
+        const ulong pr = FC_gated_delta_net_prows ? (ulong) ((device const int32_t *) prows)[i23] : (ulong) i23;
 
-        device const char * pk_ptr  = pk  + i23*args.nb63 + i11*args.nb61;
-        device const char * pv_ptr  = pv  + i23*args.nb73 + i21*args.nb71;
-        device const char * pgb_ptr = pgb + i23*args.nb83 + i21*args.nb81;
+        device const char * pk_ptr  = pk  + pr*args.nb63 + i11*args.nb61;
+        device const char * pv_ptr  = pv  + pr*args.nb73 + i21*args.nb71;
+        device const char * pgb_ptr = pgb + pr*args.nb83 + i21*args.nb81;
 
         for (int t = 0; t < n_r; t++) {
             device const float4 * k4  = (device const float4 *) (pk_ptr + t*args.nb62) + sub*(EPL/4);
@@ -424,8 +436,7 @@ kernel void kernel_gated_delta_net_lpr(
         if (G == 1) {
             float g_val = g_ptr[0];
             if (FC_gated_delta_net_raw) {
-                const float x = g_val + g_dt;
-                g_val = g_a*select(log(1 + exp(x)), x, x > 20);
+                g_val = g_a * gdn_softplus(g_val + g_dt);
             }
             const float g_exp = exp(g_val);
             FOR_UNROLL (short j = 0; j < EPL/4; j++) {
@@ -498,6 +509,794 @@ typedef decltype(kernel_gated_delta_net_impl<4>) kernel_gated_delta_net_t;
 template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<1>;
 template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<2>;
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<4>;
+
+// Fused store of pending replay inputs (k, v, g, b) after gated_delta_net completes.
+// Applies L2 norm to k when use_l2k != 0 and raw gate/beta activations when use_raw != 0.
+// Grid: (max(H_k, H_v), n_st, n_seqs), block: 128 threads.
+kernel void kernel_gdn_store_pending(
+        constant ggml_metal_kargs_gdn_store_pend & args,
+        device const char * src_k,
+        device const char * src_v,
+        device const char * src_g,
+        device const char * src_b,
+        device const char * gdt,
+        device const char * ga,
+        device       char * dst_k,
+        device       char * dst_v,
+        device       char * dst_g,
+        device       char * dst_b,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        uint3    ntg[[threads_per_threadgroup]]) {
+    const int h  = (int) tgpig.x;
+    const int t  = (int) tgpig.y;
+    const int ib = (int) tgpig.z;
+    const ushort nt = (ushort) ntg.x;
+
+    threadgroup float red[128];
+
+    if (h < args.H_k) {
+        device const float * sk = (device const float *) (src_k + (ulong) ib*args.nb_k3 + (ulong) t*args.nb_k2 + (ulong) h*args.nb_k1);
+        device       float * dk = (device       float *) (dst_k + (ulong) ib*args.nb_dk3 + (ulong) t*args.nb_dk2 + (ulong) h*args.nb_dk1);
+
+        if (args.use_l2k) {
+            float kk = 0.0f;
+            for (int i = tiitg; i < args.S_k; i += nt) {
+                const float kv = sk[i];
+                kk += kv * kv;
+            }
+            red[tiitg] = kk;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (ushort d = nt >> 1; d > 0; d >>= 1) {
+                if (tiitg < d) {
+                    red[tiitg] += red[tiitg + d];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const float k_n = 1.0f / sqrt(red[0] + args.eps_k);
+            for (int i = tiitg; i < args.S_k; i += nt) {
+                dk[i] = sk[i] * k_n;
+            }
+        } else {
+            for (int i = tiitg; i < args.S_k; i += nt) {
+                dk[i] = sk[i];
+            }
+        }
+    }
+
+    if (h < args.H_v) {
+        device const float * sv = (device const float *) (src_v + (ulong) ib*args.nb_v3 + (ulong) t*args.nb_v2 + (ulong) h*args.nb_v1);
+        device       float * dv = (device       float *) (dst_v + (ulong) ib*args.nb_dv3 + (ulong) t*args.nb_dv2 + (ulong) h*args.nb_dv1);
+        for (int i = tiitg; i < args.S_v; i += nt) {
+            dv[i] = sv[i];
+        }
+
+        device const float * sg = (device const float *) (src_g + (ulong) ib*args.nb_g3 + (ulong) t*args.nb_g2 + (ulong) h*args.nb_g1);
+        device       float * dg = (device       float *) (dst_g + (ulong) ib*args.nb_dg3 + (ulong) t*args.nb_dg2 + (ulong) h*args.nb_dg1);
+        if (args.use_raw) {
+            if (tiitg == 0) {
+                dg[0] = ((device const float *) ga)[h] * gdn_softplus(sg[0] + ((device const float *) gdt)[h]);
+            }
+        } else {
+            for (int i = tiitg; i < args.g0; i += nt) {
+                dg[i] = sg[i];
+            }
+        }
+
+        if (tiitg == 0) {
+            const float bv = *(device const float *) (src_b + (ulong) ib*args.nb_b3 + (ulong) t*args.nb_b2 + (ulong) h*args.nb_b1);
+            *(device float *) (dst_b + (ulong) ib*args.nb_db3 + (ulong) t*args.nb_db2 + (ulong) h*args.nb_db1) =
+                args.use_raw ? 1.0f / (1.0f + exp(-bv)) : bv;
+        }
+    }
+}
+
+// ---- chunk-64 WY forward prefill (S = 128, G = 1, K = 1, T >= 64) ----------
+
+struct gdn_chunk_scratch {
+    device float * gc; // [B, H, NT, 64]
+    device float * w;  // [B, H, NT, 64, 128]  A @ (beta * exp(gc) * K)
+    device float * u;  // [B, H, NT, 64, 128]  A @ (beta * V), overwritten in-place by v_new
+};
+
+// Chunk stride padded by 64 floats (256 B) to avoid 4 KiB L2/HBM2 channel aliasing across chunks/heads.
+constant ulong GDN_CHUNK_STRIDE  = 8256UL;
+constant ulong GDN_CHUNK_STRIDE4 = 2064UL;
+
+static inline gdn_chunk_scratch gdn_chunk_scratch_init(
+        device char * dst, constant ggml_metal_kargs_gated_delta_net_chunk & args) {
+    const ulong bh = (ulong) args.B * (ulong) args.H;
+    const ulong nt = (ulong) args.NT;
+    device float * p = (device float *) (dst + args.offs);
+    gdn_chunk_scratch s;
+    s.gc = p;
+    s.w  = s.gc + bh * nt * 64UL;
+    s.u  = s.w  + bh * nt * GDN_CHUNK_STRIDE;
+    return s;
+}
+
+// Stage 1: per (chunk, K-head, seq) compute strict-lower K@K^T once, then for every V-head
+// h with h % Hq == hq solve A = (I + L)^-1 in exact FP32 (kept in LDS, never written to global)
+// and emit WY factors w = A @ (beta * exp(gc) * K) and u = A @ (beta * V).
+// Grid: (Hq, NT, B), block: 256, LDS: 30,336 B (<= 32 KiB for 2 WGs/CU on Vega 20).
+kernel void kernel_gated_delta_net_chunk_prep(
+        constant ggml_metal_kargs_gated_delta_net_chunk & args,
+        device const char * k,
+        device const char * v,
+        device const char * g,
+        device const char * b,
+        device const char * gdt,
+        device const char * ga,
+        device       char * dst,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    const int hq = (int) tgpig.x;
+    const int c  = (int) tgpig.y;
+    const int ib = (int) tgpig.z;
+
+    const int t0 = c * 64;
+    const short nt = (short) min(64, args.T - t0);
+
+    threadgroup float  * Ks     = shmem;               // [32][68] = 2176 floats (aliases A_s)
+    threadgroup float  * A_s    = shmem;               // [64][68] = 4352 floats (16B aligned, end 4352)
+    threadgroup float  * P_kk   = shmem + 4352;        // [2016]   = 2016 floats (end 6368)
+    threadgroup float  * TMP    = shmem + 6368;        // [32][33] = 1056 floats (aliases X_slab)
+    threadgroup float  * X_slab = shmem + 6368;        // [16][68] = 1088 floats (16B aligned, end 7456)
+    threadgroup float4 * X_s4   = (threadgroup float4 *) X_slab;
+    threadgroup float  * gc_s   = shmem + 7456;        // [64]     (end 7520)
+    threadgroup float  * b_s    = shmem + 7520;        // [64]     (end 7584 = 30,336 B)
+
+    device const char * k_base = k + (ulong) ib * args.nb13 + (ulong) hq * args.nb11;
+
+    const short r4 = tiitg & 15;
+    const short c4 = tiitg >> 4;
+    const short r0 = r4 * 4;
+    const short c0 = c4 * 4;
+
+    const short ld_col4 = (tiitg & 7) * 4;
+    const short ld_row  = tiitg >> 3; // 0..31
+
+    float4 kk0 = float4(0.0f), kk1 = float4(0.0f), kk2 = float4(0.0f), kk3 = float4(0.0f);
+
+    for (short d0 = 0; d0 < 128; d0 += 32) {
+        float4 k_lo = float4(0.0f), k_hi = float4(0.0f);
+        if (ld_row < nt) {
+            k_lo = float4(*(device const packed_float4 *) ((device const float *) (k_base + (ulong) (t0 + ld_row) * args.nb12) + d0 + ld_col4));
+        }
+        if (ld_row + 32 < nt) {
+            k_hi = float4(*(device const packed_float4 *) ((device const float *) (k_base + (ulong) (t0 + ld_row + 32) * args.nb12) + d0 + ld_col4));
+        }
+        Ks[(ld_col4 + 0) * 68 + ld_row]      = k_lo.x; Ks[(ld_col4 + 1) * 68 + ld_row]      = k_lo.y;
+        Ks[(ld_col4 + 2) * 68 + ld_row]      = k_lo.z; Ks[(ld_col4 + 3) * 68 + ld_row]      = k_lo.w;
+        Ks[(ld_col4 + 0) * 68 + ld_row + 32] = k_hi.x; Ks[(ld_col4 + 1) * 68 + ld_row + 32] = k_hi.y;
+        Ks[(ld_col4 + 2) * 68 + ld_row + 32] = k_hi.z; Ks[(ld_col4 + 3) * 68 + ld_row + 32] = k_hi.w;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma clang loop unroll_count(2)
+        for (short d = 0; d < 32; ++d) {
+            const float4 kr = *(threadgroup const float4 *) (Ks + d * 68 + r0);
+            const float4 kc = *(threadgroup const float4 *) (Ks + d * 68 + c0);
+            kk0 += kr * kc.x; kk1 += kr * kc.y; kk2 += kr * kc.z; kk3 += kr * kc.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float4 kk_arr[4] = { kk0, kk1, kk2, kk3 };
+    FOR_UNROLL (short e = 0; e < 4; ++e) {
+        const short s = c0 + e;
+        if (s < r0 + 0) P_kk[((r0 + 0) * (r0 - 1)) / 2 + s] = kk_arr[e].x;
+        if (s < r0 + 1) P_kk[((r0 + 1) * (r0 + 0)) / 2 + s] = kk_arr[e].y;
+        if (s < r0 + 2) P_kk[((r0 + 2) * (r0 + 1)) / 2 + s] = kk_arr[e].z;
+        if (s < r0 + 3) P_kk[((r0 + 3) * (r0 + 2)) / 2 + s] = kk_arr[e].w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const gdn_chunk_scratch sc = gdn_chunk_scratch_init(dst, args);
+    const short tr = tiitg >> 4;
+    const short tc = tiitg & 15;
+    const short w_r0 = tr * 4;
+    const short w_c0 = tc * 4;
+
+    for (int h = hq; h < args.H; h += args.Hq) {
+        device const char * g_base = g + (ulong) ib * args.nb33 + (ulong) h * args.nb31;
+        device const char * b_base = b + (ulong) ib * args.nb43 + (ulong) h * args.nb41;
+        device const char * v_base = v + (ulong) ib * args.nb23 + (ulong) h * args.nb21;
+        const float g_dt = FC_gated_delta_net_raw ? ((device const float *) gdt)[h] : 0.0f;
+        const float g_a  = FC_gated_delta_net_raw ? ((device const float *) ga)[h]  : 0.0f;
+
+        if (tiitg < 64) {
+            if ((short) tiitg < nt) {
+                float gv = *(device const float *) (g_base + (ulong) (t0 + tiitg) * args.nb32);
+                if (FC_gated_delta_net_raw) {
+                    gv = g_a * gdn_softplus(gv + g_dt);
+                }
+                float bv = *(device const float *) (b_base + (ulong) (t0 + tiitg) * args.nb42);
+                if (FC_gated_delta_net_raw) {
+                    bv = 1.0f / (1.0f + exp(-bv));
+                }
+                gc_s[tiitg] = gv;
+                b_s[tiitg]  = bv;
+            } else {
+                gc_s[tiitg] = 0.0f;
+                b_s[tiitg]  = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tiitg == 0) {
+            float acc = 0.0f;
+            for (short r = 0; r < nt; ++r) {
+                acc += gc_s[r];
+                gc_s[r] = acc;
+            }
+            for (short r = nt; r < 64; ++r) {
+                gc_s[r] = acc;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const ulong bhc = ((ulong) ib * (ulong) args.H + (ulong) h) * (ulong) args.NT + (ulong) c;
+        if (tiitg < 64) {
+            sc.gc[bhc * 64UL + tiitg] = gc_s[tiitg];
+        }
+
+        // build I + L in A_s[64][68]
+        for (int i = tiitg; i < 4096; i += 256) {
+            const short r = i >> 6;
+            const short s = i & 63;
+            float val = 0.0f;
+            if (r < nt && s < r) {
+                val = b_s[r] * exp(gc_s[r] - gc_s[s]) * P_kk[(r * (r - 1)) / 2 + s];
+            } else if (r == s) {
+                val = 1.0f;
+            }
+            A_s[r * 68 + s] = val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Step 1: invert four 16x16 diagonal blocks via forward substitution
+        {
+            float d16[16];
+            const short blk = tiitg >> 6;
+            const short col = tiitg & 63;
+            const short b0  = blk * 16;
+            if (col < 16) {
+                FOR_UNROLL (short r = 0; r < 16; ++r) {
+                    float sum = 0.0f;
+                    FOR_UNROLL (short m = 0; m < 16; ++m) {
+                        if (m < r) {
+                            sum += A_s[(b0 + r) * 68 + (b0 + m)] * d16[m];
+                        }
+                    }
+                    d16[r] = ((r == col) ? 1.0f : 0.0f) - sum;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (col < 16) {
+                FOR_UNROLL (short r = 0; r < 16; ++r) {
+                    if (r > col) {
+                        A_s[(b0 + r) * 68 + (b0 + col)] = d16[r];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Step 2: two 16x16 off-diagonal blocks (1,0) and (3,2) = -D_cur * L * D_prev
+        {
+            float t10 = 0.0f;
+            float t32 = 0.0f;
+            for (short m = tc; m < 16; ++m) {
+                t10 += A_s[(16 + tr) * 68 + m]      * A_s[m * 68 + tc];
+                t32 += A_s[(48 + tr) * 68 + 32 + m] * A_s[(32 + m) * 68 + 32 + tc];
+            }
+            TMP[tr * 33 + tc]        = t10;
+            TMP[(16 + tr) * 33 + tc] = t32;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            float b10 = 0.0f;
+            float b32 = 0.0f;
+            for (short m = 0; m <= tr; ++m) {
+                b10 -= A_s[(16 + tr) * 68 + 16 + m] * TMP[m * 33 + tc];
+                b32 -= A_s[(48 + tr) * 68 + 48 + m] * TMP[(16 + m) * 33 + tc];
+            }
+            A_s[(16 + tr) * 68 + tc]      = b10;
+            A_s[(48 + tr) * 68 + 32 + tc] = b32;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Step 3: 32x32 off-diagonal block (2..3, 0..1) = -D_23 * L_2301 * D_01
+        FOR_UNROLL (short a = 0; a < 2; ++a) {
+            const short r3 = tr + 16 * a;
+            FOR_UNROLL (short e = 0; e < 2; ++e) {
+                const short c3 = tc + 16 * e;
+                float sum = 0.0f;
+                for (short m = c3; m < 32; ++m) {
+                    sum += A_s[(32 + r3) * 68 + m] * A_s[m * 68 + c3];
+                }
+                TMP[r3 * 33 + c3] = sum;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FOR_UNROLL (short a = 0; a < 2; ++a) {
+            const short r3 = tr + 16 * a;
+            FOR_UNROLL (short e = 0; e < 2; ++e) {
+                const short c3 = tc + 16 * e;
+                float sum = 0.0f;
+                for (short m = 0; m <= r3; ++m) {
+                    sum -= A_s[(32 + r3) * 68 + 32 + m] * TMP[m * 33 + c3];
+                }
+                A_s[(32 + r3) * 68 + c3] = sum;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // In-place transpose of lower-triangular A_s into A_T[m][r] (disjoint triangles) for float4 LDS reads
+        for (int i = tiitg; i < 4096; i += 256) {
+            const short r = i >> 6;
+            const short s = i & 63;
+            if (s < r) {
+                const float v_rs = A_s[r * 68 + s];
+                A_s[s * 68 + r] = v_rs;
+                A_s[r * 68 + s] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Step 4: compute w = A @ (beta * exp(gc) * K) and u = A @ (beta * V) in 2 x 64-col slabs (4x4 float4 tile)
+        device float4 * w4_out = (device float4 *) (sc.w + bhc * GDN_CHUNK_STRIDE);
+        device float4 * u4_out = (device float4 *) (sc.u + bhc * GDN_CHUNK_STRIDE);
+
+#pragma clang loop unroll(disable)
+        for (short wu = 0; wu < 2; ++wu) {
+            device const char * src_base = (wu == 0) ? k_base : v_base;
+            const ulong src_nb2 = (wu == 0) ? args.nb12 : args.nb22;
+            device float4 * dst4 = (wu == 0) ? w4_out : u4_out;
+
+#pragma clang loop unroll(disable)
+            for (short slab = 0; slab < 2; ++slab) {
+                const short col_off = slab * 64 + w_c0;
+                float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+
+#pragma clang loop unroll(disable)
+                for (short mb = 0; mb < 4; ++mb) {
+                    const short m0 = mb * 16;
+                    const short mr = m0 + tr;
+                    float4 xv_in = float4(0.0f);
+                    if (mr < nt) {
+                        const float f = (wu == 0) ? (b_s[mr] * exp(gc_s[mr])) : b_s[mr];
+                        xv_in = float4(*(device const packed_float4 *) ((device const float *) (src_base + (ulong) (t0 + mr) * src_nb2) + col_off)) * f;
+                    }
+                    X_s4[tr * 17 + tc] = xv_in;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    if (w_r0 + 3 >= m0 && w_r0 < nt) {
+                        const short dlim = min((short) 16, (short) (w_r0 + 4 - m0));
+#pragma clang loop unroll(disable)
+                        for (short dm = 0; dm < dlim; ++dm) {
+                            const float4 av = *(threadgroup const float4 *) (A_s + (m0 + dm) * 68 + w_r0);
+                            const float4 xv = X_s4[dm * 17 + tc];
+                            a0 += av.x * xv; a1 += av.y * xv; a2 += av.z * xv; a3 += av.w * xv;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                dst4[(w_r0 + 0) * 32 + slab * 16 + tc] = (w_r0 + 0 < nt) ? a0 : float4(0.0f);
+                dst4[(w_r0 + 1) * 32 + slab * 16 + tc] = (w_r0 + 1 < nt) ? a1 : float4(0.0f);
+                dst4[(w_r0 + 2) * 32 + slab * 16 + tc] = (w_r0 + 2 < nt) ? a2 : float4(0.0f);
+                dst4[(w_r0 + 3) * 32 + slab * 16 + tc] = (w_r0 + 3 < nt) ? a3 : float4(0.0f);
+            }
+        }
+    }
+}
+
+// Stage 2: inter-chunk state recurrence (the only serial-over-chunks stage).
+// Computes v_new = u - w @ H (overwriting sc.u in-place), writes inter-chunk output
+// o_inter = scale * exp(gc) * (Q @ H) directly to dst, and updates H = exp(g_last)*H + K^T @ (gs * v_new).
+// No A^-1, M_qk, V, or beta traffic; <= 52 VGPRs -> 2 WGs/CU on Vega 20.
+// Grid: (H, 128/BV, B), block: 256, LDS: 27,136 B (BV=32) or 23,040 B (BV=16).
+template<short BV>
+kernel void kernel_gated_delta_net_chunk_fwd_h_impl(
+        constant ggml_metal_kargs_gated_delta_net_chunk & args,
+        device const char * q,
+        device const char * k,
+        device const char * s,
+        device       char * dst,
+        device const char * rows,
+        device       char * sdst,
+        device const char * pk,
+        device const char * pv,
+        device const char * pgb,
+        device const char * n_rep,
+        device const char * prows,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    const int   h  = (int) tgpig.x;
+    const short v0 = (short) (tgpig.y * BV);
+    const int   ib = (int) tgpig.z;
+    const int   hq = h % args.Hq;
+
+    // State ownership: ti in 0..31 (K-quad ti*4..ti*4+3 across 32 consecutive lanes for wave replay),
+    //                  tj in 0..7  (V-quad tj*4..tj*4+3 for BV=32, or V-pair tj*2..tj*2+1 for BV=16).
+    const short ti = tiitg & 31;
+    const short tj = tiitg >> 5;
+    const short k4_off = ti * 4;
+
+    // Phase A tile ownership across 64 x BV (256 threads):
+    //   m0 = (tiitg >> 3) * 2 in 0..62 (2 token rows)
+    //   n0 = (tiitg & 7) * (BV/8)      (4 V-cols for BV=32, 2 V-cols for BV=16)
+    const short m0 = (tiitg >> 3) * 2;
+    const short n_idx = tiitg & 7;
+    const short n0 = n_idx * (BV / 8);
+
+    constexpr short H_STRIDE  = BV + 4; // 36 (BV=32) or 20 (BV=16), 16B aligned
+    constexpr int   H_FLOATS  = 32 * H_STRIDE;
+    constexpr int   VD_FLOATS = 64 * H_STRIDE;
+
+    threadgroup float  * ge    = shmem + 0;
+    threadgroup float  * gs    = shmem + 64;
+
+    threadgroup float  * Hb    = shmem + 256;
+    threadgroup float  * p1_W  = Hb + H_FLOATS;
+    threadgroup float  * p1_Q  = p1_W + 2176;
+
+    threadgroup float  * Vd    = shmem + 256;
+    threadgroup float4 * Kraw4 = (threadgroup float4 *) (Vd + VD_FLOATS);
+
+    const ulong head_stride = 128UL * 128UL;
+    device const float * s_head = FC_gated_delta_net_rows
+        ? (device const float *) (s + (ulong) ((device const int32_t *) rows)[ib] * args.s_nb1) + (ulong) h * head_stride
+        : (device const float *) s + ((ulong) ib * (ulong) args.H + (ulong) h) * head_stride;
+
+    const ulong attn_size = (ulong) args.T * (ulong) args.H * 128UL * (ulong) args.B;
+    device float * ds_head = FC_gated_delta_net_fold
+        ? (device float *) (sdst + (ulong) ib * args.sd_nb1) + (ulong) h * head_stride
+        : (device float *) dst + attn_size + ((ulong) ib * (ulong) args.H + (ulong) h) * head_stride;
+
+    using st_vec_t = typename conditional<BV == 32, float4, float2>::type;
+    constexpr short VEC_N = BV / 8; // 4 or 2
+
+    st_vec_t hr0 = st_vec_t(0.0f), hr1 = st_vec_t(0.0f), hr2 = st_vec_t(0.0f), hr3 = st_vec_t(0.0f);
+    FOR_UNROLL (short j = 0; j < VEC_N; ++j) {
+        const float4 sv = float4(*(device const packed_float4 *) (s_head + (ulong) (v0 + tj * VEC_N + j) * 128UL + (ulong) k4_off));
+        hr0[j] = sv.x; hr1[j] = sv.y; hr2[j] = sv.z; hr3[j] = sv.w;
+    }
+
+    // replay pending tokens in registers before chunk scan (32-lane sub-warp dot across K=128)
+    if (FC_gated_delta_net_rep) {
+        const int n_r = ((device const int32_t *) n_rep)[ib];
+        const ulong pr = FC_gated_delta_net_prows ? (ulong) ((device const int32_t *) prows)[ib] : (ulong) ib;
+
+        device const char * pk_ptr  = pk  + pr * args.nb63 + (ulong) hq * args.nb61;
+        device const char * pv_ptr  = pv  + pr * args.nb73 + (ulong) h  * args.nb71;
+        device const char * pgb_ptr = pgb + pr * args.nb83 + (ulong) h  * args.nb81;
+
+        for (int t = 0; t < n_r; ++t) {
+            device const float * k_t = (device const float *) (pk_ptr + (ulong) t * args.nb62);
+            device const float * v_t = (device const float *) (pv_ptr + (ulong) t * args.nb72);
+            const float g_exp  = exp(*(device const float *) (pgb_ptr + (ulong) t * args.nb82));
+            const float beta_t = *(device const float *) (pgb_ptr + (ulong) (args.n_pend + t) * args.nb82);
+
+            const float4 kv = float4(*(device const packed_float4 *) (k_t + k4_off));
+            hr0 *= g_exp; hr1 *= g_exp; hr2 *= g_exp; hr3 *= g_exp;
+
+            st_vec_t sk = kv.x * hr0 + kv.y * hr1 + kv.z * hr2 + kv.w * hr3;
+            FOR_UNROLL (short j = 0; j < VEC_N; ++j) {
+                sk[j] = gdn_sum_lpr<32>(sk[j]);
+            }
+            st_vec_t vt;
+            FOR_UNROLL (short j = 0; j < VEC_N; ++j) {
+                vt[j] = v_t[v0 + tj * VEC_N + j];
+            }
+            const st_vec_t d = (vt - sk) * beta_t;
+            hr0 += kv.x * d; hr1 += kv.y * d; hr2 += kv.z * d; hr3 += kv.w * d;
+        }
+
+        if (args.keep) {
+            FOR_UNROLL (short j = 0; j < VEC_N; ++j) {
+                *(device packed_float4 *) (ds_head + (ulong) (v0 + tj * VEC_N + j) * 128UL + (ulong) k4_off) =
+                    packed_float4(hr0[j], hr1[j], hr2[j], hr3[j]);
+            }
+        }
+    }
+
+    const gdn_chunk_scratch sc = gdn_chunk_scratch_init(dst, args);
+    device const char * q_base = q + (ulong) ib * args.nb03 + (ulong) hq * args.nb01;
+    device const char * k_base = k + (ulong) ib * args.nb13 + (ulong) hq * args.nb11;
+
+    device char * dst_base = dst + (((ulong) ib * (ulong) args.T * (ulong) args.H + (ulong) h) * 128UL) * sizeof(float);
+    const ulong dst_t_stride = (ulong) args.H * 128UL * sizeof(float);
+    const ulong bh_off = ((ulong) ib * (ulong) args.H + (ulong) h) * (ulong) args.NT;
+
+    const short ld_col4 = (tiitg & 7) * 4;
+    const short ld_row  = tiitg >> 3; // 0..31
+    const short kr_c4   = (tiitg & 31) * 4;
+    const short kr_r0   = tiitg >> 5; // 0..7
+    const short kc4_idx = tiitg & 31;
+
+    for (int c = 0; c < args.NT; ++c) {
+        const int   t0 = c * 64;
+        const short nt = (short) min(64, args.T - t0);
+        const ulong bhc = bh_off + (ulong) c;
+
+        device const float  * gc_ptr = sc.gc + bhc * 64UL;
+        device const float4 * w4_ptr = (device const float4 *) (sc.w + bhc * GDN_CHUNK_STRIDE);
+        device       char   * u_ptr  = (device char *) (sc.u + bhc * GDN_CHUNK_STRIDE);
+
+        const float g_last = gc_ptr[nt - 1];
+        if (tiitg < 64) {
+            const bool live = (short) tiitg < nt;
+            const float gv = live ? gc_ptr[tiitg] : g_last;
+            ge[tiitg] = live ? exp(gv) : 0.0f;
+            gs[tiitg] = live ? exp(g_last - gv) : 0.0f;
+        }
+
+        // Phase A: wh = w @ H and qh = Q @ H across 4 x 32-wide K-slabs
+        st_vec_t wh0 = st_vec_t(0.0f), wh1 = st_vec_t(0.0f);
+        st_vec_t qh0 = st_vec_t(0.0f), qh1 = st_vec_t(0.0f);
+
+#pragma clang loop unroll(disable)
+        for (short ks_i = 0; ks_i < 4; ++ks_i) {
+            const short ks = ks_i * 32;
+            if ((ti >> 3) == ks_i) {
+                const short d4 = (ti & 7) * 4;
+                *(threadgroup st_vec_t *) (Hb + (d4 + 0) * H_STRIDE + tj * VEC_N) = hr0;
+                *(threadgroup st_vec_t *) (Hb + (d4 + 1) * H_STRIDE + tj * VEC_N) = hr1;
+                *(threadgroup st_vec_t *) (Hb + (d4 + 2) * H_STRIDE + tj * VEC_N) = hr2;
+                *(threadgroup st_vec_t *) (Hb + (d4 + 3) * H_STRIDE + tj * VEC_N) = hr3;
+            }
+
+            const short w_c4 = (ks + ld_col4) >> 2;
+#pragma clang loop unroll(disable)
+            for (short half_t = 0; half_t < 2; ++half_t) {
+                const short rr = ld_row + half_t * 32;
+                const float4 wv = w4_ptr[rr * 32 + w_c4];
+                float4 qv = float4(0.0f);
+                if (rr < nt) {
+                    qv = float4(*(device const packed_float4 *) ((device const float *) (q_base + (ulong) (t0 + rr) * args.nb02) + ks + ld_col4));
+                }
+                p1_W[(ld_col4 + 0) * 68 + rr] = wv.x; p1_W[(ld_col4 + 1) * 68 + rr] = wv.y;
+                p1_W[(ld_col4 + 2) * 68 + rr] = wv.z; p1_W[(ld_col4 + 3) * 68 + rr] = wv.w;
+                p1_Q[(ld_col4 + 0) * 68 + rr] = qv.x; p1_Q[(ld_col4 + 1) * 68 + rr] = qv.y;
+                p1_Q[(ld_col4 + 2) * 68 + rr] = qv.z; p1_Q[(ld_col4 + 3) * 68 + rr] = qv.w;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma clang loop unroll_count(4)
+            for (short d = 0; d < 32; ++d) {
+                const st_vec_t hv = *(threadgroup const st_vec_t *) (Hb + d * H_STRIDE + n0);
+                const float2   w2 = *(threadgroup const float2   *) (p1_W + d * 68 + m0);
+                const float2   q2 = *(threadgroup const float2   *) (p1_Q + d * 68 + m0);
+                wh0 += w2.x * hv; wh1 += w2.y * hv;
+                qh0 += q2.x * hv; qh1 += q2.y * hv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Write v_new = u - w @ H back to sc.u, write o_inter to dst, stage Vd = gs * v_new in LDS
+        {
+            const ulong u_off0 = ((ulong) (m0 + 0) * 128UL + (ulong) (v0 + n0)) * sizeof(float);
+            const st_vec_t vn0 = (m0 + 0 < nt) ? (*(device const st_vec_t *) (u_ptr + u_off0) - wh0) : st_vec_t(0.0f);
+            *(device st_vec_t *) (u_ptr + u_off0) = vn0;
+            if (m0 + 0 < nt) {
+                *(device st_vec_t *) (dst_base + (ulong) (t0 + m0 + 0) * dst_t_stride + (ulong) (v0 + n0) * sizeof(float)) =
+                    (args.scale * ge[m0 + 0]) * qh0;
+            }
+            *(threadgroup st_vec_t *) (Vd + (m0 + 0) * H_STRIDE + n0) = vn0 * gs[m0 + 0];
+
+            const ulong u_off1 = ((ulong) (m0 + 1) * 128UL + (ulong) (v0 + n0)) * sizeof(float);
+            const st_vec_t vn1 = (m0 + 1 < nt) ? (*(device const st_vec_t *) (u_ptr + u_off1) - wh1) : st_vec_t(0.0f);
+            *(device st_vec_t *) (u_ptr + u_off1) = vn1;
+            if (m0 + 1 < nt) {
+                *(device st_vec_t *) (dst_base + (ulong) (t0 + m0 + 1) * dst_t_stride + (ulong) (v0 + n0) * sizeof(float)) =
+                    (args.scale * ge[m0 + 1]) * qh1;
+            }
+            *(threadgroup st_vec_t *) (Vd + (m0 + 1) * H_STRIDE + n0) = vn1 * gs[m0 + 1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase B: H = exp(g_last) * H + K^T @ Vd in 2 slabs of 32 tokens (2 vector LDS reads per 16 FMAs)
+        const float el = exp(g_last);
+        hr0 *= el; hr1 *= el; hr2 *= el; hr3 *= el;
+
+#pragma clang loop unroll(disable)
+        for (short slab = 0; slab < 2; ++slab) {
+            const short r0 = slab * 32;
+            const short ns = (short) min(32, max(0, (int) nt - (int) r0));
+            if (ns > 0) {
+#pragma clang loop unroll(disable)
+                for (short u = 0; u < 4; u += 2) {
+                    const short rr0 = kr_r0 + (u + 0) * 8;
+                    const short rr1 = kr_r0 + (u + 1) * 8;
+                    float4 kv0 = float4(0.0f), kv1 = float4(0.0f);
+                    if (rr0 < ns) kv0 = float4(*(device const packed_float4 *) ((device const float *) (k_base + (ulong) (t0 + r0 + rr0) * args.nb12) + kr_c4));
+                    if (rr1 < ns) kv1 = float4(*(device const packed_float4 *) ((device const float *) (k_base + (ulong) (t0 + r0 + rr1) * args.nb12) + kr_c4));
+                    Kraw4[rr0 * 33 + kc4_idx] = kv0;
+                    Kraw4[rr1 * 33 + kc4_idx] = kv1;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (ns == 32) {
+#pragma clang loop unroll_count(4)
+                    for (short r = 0; r < 32; ++r) {
+                        const float4   kv = Kraw4[r * 33 + ti];
+                        const st_vec_t vv = *(threadgroup const st_vec_t *) (Vd + (r0 + r) * H_STRIDE + tj * VEC_N);
+                        hr0 += kv.x * vv;
+                        hr1 += kv.y * vv;
+                        hr2 += kv.z * vv;
+                        hr3 += kv.w * vv;
+                    }
+                } else {
+                    for (short r = 0; r < ns; ++r) {
+                        const float4   kv = Kraw4[r * 33 + ti];
+                        const st_vec_t vv = *(threadgroup const st_vec_t *) (Vd + (r0 + r) * H_STRIDE + tj * VEC_N);
+                        hr0 += kv.x * vv;
+                        hr1 += kv.y * vv;
+                        hr2 += kv.z * vv;
+                        hr3 += kv.w * vv;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    if (!(FC_gated_delta_net_rep && args.keep)) {
+        FOR_UNROLL (short j = 0; j < VEC_N; ++j) {
+            *(device packed_float4 *) (ds_head + (ulong) (v0 + tj * VEC_N + j) * 128UL + (ulong) k4_off) =
+                packed_float4(hr0[j], hr1[j], hr2[j], hr3[j]);
+        }
+    }
+}
+
+typedef decltype(kernel_gated_delta_net_chunk_fwd_h_impl<16>) kernel_gated_delta_net_chunk_fwd_h_t;
+
+template [[host_name("kernel_gated_delta_net_chunk_fwd_h_16")]] kernel kernel_gated_delta_net_chunk_fwd_h_t kernel_gated_delta_net_chunk_fwd_h_impl<16>;
+template [[host_name("kernel_gated_delta_net_chunk_fwd_h_32")]] kernel kernel_gated_delta_net_chunk_fwd_h_t kernel_gated_delta_net_chunk_fwd_h_impl<32>;
+
+// Stage 3: intra-chunk output accumulation O += tril(scale * exp(gc_r - gc_s) * (Q @ K^T)) @ v_new.
+// 100% parallel across all (chunk, K-head, seq); shares Q @ K^T across all G = H / Hq V-heads.
+// Grid: (Hq, NT, B), block: 256, LDS: 30,336 B (<= 32 KiB for 2 WGs/CU on Vega 20).
+kernel void kernel_gated_delta_net_chunk_fwd_o(
+        constant ggml_metal_kargs_gated_delta_net_chunk & args,
+        device const char * q,
+        device const char * k,
+        device       char * dst,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    const int hq = (int) tgpig.x;
+    const int c  = (int) tgpig.y;
+    const int ib = (int) tgpig.z;
+
+    const int t0 = c * 64;
+    const short nt = (short) min(64, args.T - t0);
+
+    threadgroup float  * Ks       = shmem;               // [32][68] = 2176 floats
+    threadgroup float  * Qs       = shmem + 2176;        // [32][68] = 2176 floats (end 4352)
+    threadgroup float  * P_s      = shmem;               // [64][68] = 4352 floats (aliases Ks+Qs)
+    threadgroup float  * P_qk_tri = shmem + 4352;        // [2080]   = 2080 floats (end 6432)
+    threadgroup float  * V_s      = shmem + 6432;        // [16][68] = 1088 floats (16B aligned, end 7520)
+    threadgroup float4 * V_s4     = (threadgroup float4 *) V_s;
+    threadgroup float  * gc_s     = shmem + 7520;        // [64]     (end 7584 = 30,336 B)
+
+    device const char * q_base = q + (ulong) ib * args.nb03 + (ulong) hq * args.nb01;
+    device const char * k_base = k + (ulong) ib * args.nb13 + (ulong) hq * args.nb11;
+
+    const short r4 = tiitg & 15;
+    const short c4 = tiitg >> 4;
+    const short r0 = r4 * 4;
+    const short c0 = c4 * 4;
+
+    const short ld_col4 = (tiitg & 7) * 4;
+    const short ld_row  = tiitg >> 3;
+
+    float4 qk0 = float4(0.0f), qk1 = float4(0.0f), qk2 = float4(0.0f), qk3 = float4(0.0f);
+
+    for (short d0 = 0; d0 < 128; d0 += 32) {
+        float4 k_lo = float4(0.0f), k_hi = float4(0.0f);
+        float4 q_lo = float4(0.0f), q_hi = float4(0.0f);
+        if (ld_row < nt) {
+            k_lo = float4(*(device const packed_float4 *) ((device const float *) (k_base + (ulong) (t0 + ld_row) * args.nb12) + d0 + ld_col4));
+            q_lo = float4(*(device const packed_float4 *) ((device const float *) (q_base + (ulong) (t0 + ld_row) * args.nb02) + d0 + ld_col4));
+        }
+        if (ld_row + 32 < nt) {
+            k_hi = float4(*(device const packed_float4 *) ((device const float *) (k_base + (ulong) (t0 + ld_row + 32) * args.nb12) + d0 + ld_col4));
+            q_hi = float4(*(device const packed_float4 *) ((device const float *) (q_base + (ulong) (t0 + ld_row + 32) * args.nb02) + d0 + ld_col4));
+        }
+        Ks[(ld_col4 + 0) * 68 + ld_row]      = k_lo.x; Ks[(ld_col4 + 1) * 68 + ld_row]      = k_lo.y;
+        Ks[(ld_col4 + 2) * 68 + ld_row]      = k_lo.z; Ks[(ld_col4 + 3) * 68 + ld_row]      = k_lo.w;
+        Qs[(ld_col4 + 0) * 68 + ld_row]      = q_lo.x; Qs[(ld_col4 + 1) * 68 + ld_row]      = q_lo.y;
+        Qs[(ld_col4 + 2) * 68 + ld_row]      = q_lo.z; Qs[(ld_col4 + 3) * 68 + ld_row]      = q_lo.w;
+        Ks[(ld_col4 + 0) * 68 + ld_row + 32] = k_hi.x; Ks[(ld_col4 + 1) * 68 + ld_row + 32] = k_hi.y;
+        Ks[(ld_col4 + 2) * 68 + ld_row + 32] = k_hi.z; Ks[(ld_col4 + 3) * 68 + ld_row + 32] = k_hi.w;
+        Qs[(ld_col4 + 0) * 68 + ld_row + 32] = q_hi.x; Qs[(ld_col4 + 1) * 68 + ld_row + 32] = q_hi.y;
+        Qs[(ld_col4 + 2) * 68 + ld_row + 32] = q_hi.z; Qs[(ld_col4 + 3) * 68 + ld_row + 32] = q_hi.w;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma clang loop unroll_count(2)
+        for (short d = 0; d < 32; ++d) {
+            const float4 kc = *(threadgroup const float4 *) (Ks + d * 68 + c0);
+            const float4 qr = *(threadgroup const float4 *) (Qs + d * 68 + r0);
+            qk0 += qr * kc.x; qk1 += qr * kc.y; qk2 += qr * kc.z; qk3 += qr * kc.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float4 qk_arr[4] = { qk0, qk1, qk2, qk3 };
+    FOR_UNROLL (short e = 0; e < 4; ++e) {
+        const short s = c0 + e;
+        if (s <= r0 + 0) P_qk_tri[((r0 + 0) * (r0 + 1)) / 2 + s] = qk_arr[e].x;
+        if (s <= r0 + 1) P_qk_tri[((r0 + 1) * (r0 + 2)) / 2 + s] = qk_arr[e].y;
+        if (s <= r0 + 2) P_qk_tri[((r0 + 2) * (r0 + 3)) / 2 + s] = qk_arr[e].z;
+        if (s <= r0 + 3) P_qk_tri[((r0 + 3) * (r0 + 4)) / 2 + s] = qk_arr[e].w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const gdn_chunk_scratch sc = gdn_chunk_scratch_init(dst, args);
+    const ulong dst_t_stride = (ulong) args.H * 128UL * sizeof(float);
+    const short tr  = tiitg >> 4;
+    const short tc  = tiitg & 15;
+    const short or0 = tr * 4;
+
+    for (int h = hq; h < args.H; h += args.Hq) {
+        const ulong bhc = ((ulong) ib * (ulong) args.H + (ulong) h) * (ulong) args.NT + (ulong) c;
+        if (tiitg < 64) {
+            gc_s[tiitg] = sc.gc[bhc * 64UL + tiitg];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // build transposed P_s[s][r] = M_qk[r, s] in [64][68] for coalesced float4 LDS reads
+        for (int i = tiitg; i < 4096; i += 256) {
+            const short r = i >> 6;
+            const short s = i & 63;
+            P_s[s * 68 + r] = (r < nt && s <= r)
+                ? (args.scale * exp(gc_s[r] - gc_s[s]) * P_qk_tri[(r * (r + 1)) / 2 + s])
+                : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        device const float4 * vn4 = (device const float4 *) (sc.u + bhc * GDN_CHUNK_STRIDE);
+        device char * dst_base = dst + (((ulong) ib * (ulong) args.T * (ulong) args.H + (ulong) h) * 128UL) * sizeof(float);
+
+#pragma clang loop unroll(disable)
+        for (short slab = 0; slab < 2; ++slab) {
+            float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f), o3 = float4(0.0f);
+
+#pragma clang loop unroll(disable)
+            for (short mb = 0; mb < 4; ++mb) {
+                const short m0 = mb * 16;
+                const short mr = m0 + tr;
+                V_s4[tr * 17 + tc] = (mr < nt) ? vn4[mr * 32 + slab * 16 + tc] : float4(0.0f);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (or0 >= m0 + 16 && or0 < nt) {
+#pragma clang loop unroll_count(4)
+                    for (short dm = 0; dm < 16; ++dm) {
+                        const float4 pv = *(threadgroup const float4 *) (P_s + (m0 + dm) * 68 + or0);
+                        const float4 vv = V_s4[dm * 17 + tc];
+                        o0 += pv.x * vv; o1 += pv.y * vv; o2 += pv.z * vv; o3 += pv.w * vv;
+                    }
+                } else if (or0 + 3 >= m0 && or0 < nt) {
+                    const short dlim = min((short) 16, (short) (or0 + 4 - m0));
+                    for (short dm = 0; dm < dlim; ++dm) {
+                        const float4 pv = *(threadgroup const float4 *) (P_s + (m0 + dm) * 68 + or0);
+                        const float4 vv = V_s4[dm * 17 + tc];
+                        o0 += pv.x * vv; o1 += pv.y * vv; o2 += pv.z * vv; o3 += pv.w * vv;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (or0 + 0 < nt) *((device float4 *) (dst_base + (ulong) (t0 + or0 + 0) * dst_t_stride) + slab * 16 + tc) += o0;
+            if (or0 + 1 < nt) *((device float4 *) (dst_base + (ulong) (t0 + or0 + 1) * dst_t_stride) + slab * 16 + tc) += o1;
+            if (or0 + 2 < nt) *((device float4 *) (dst_base + (ulong) (t0 + or0 + 2) * dst_t_stride) + slab * 16 + tc) += o2;
+            if (or0 + 3 < nt) *((device float4 *) (dst_base + (ulong) (t0 + or0 + 3) * dst_t_stride) + slab * 16 + tc) += o3;
+        }
+    }
+}
 
 #else
 // a simplified version of the above

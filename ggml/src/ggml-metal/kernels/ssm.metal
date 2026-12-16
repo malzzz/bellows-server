@@ -290,6 +290,68 @@ kernel void kernel_convolve_silu_decode_f32(
     *(device float *) ((device char *) dst + off) = sumf / (1.0f + exp(-sumf));
 }
 
+// fused replay short-conv + state update + silu for small T (1..16):
+// gathers n_conv columns from channel-major history using win_cols, appends x, writes tail back to hist_dst,
+// and computes silu(ssm_conv) directly in registers with coalesced channel-major reads and writes.
+kernel void kernel_convolve_silu_replay_f32(
+        constant ggml_metal_kargs_conv_silu_replay & args,
+        device const void * hist,
+        device const void * win_cols,
+        device const void * x,
+        device const void * weight,
+        device       void * hist_dst,
+        device       void * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t ic = (int64_t) tgpig.x * ntg.x + tpitg.x;
+    if (ic >= args.channels) {
+        return;
+    }
+    const int64_t ib     = tgpig.z;
+    const int32_t n_conv = args.n_conv;
+    const int32_t n_tok  = args.n_tok;
+    const int32_t n_dst  = args.n_dst;
+    const int32_t nc     = n_conv + 1;
+
+    device const char    * h_base = (device const char    *) hist     + (uint64_t) ib * args.hist_nb2;
+    device const int32_t * cols   = (device const int32_t *) ((device const char *) win_cols + (uint64_t) ib * args.cols_nb1);
+    device const char    * x_base = (device const char    *) x        + (uint64_t) ib * args.x_nb2;
+
+    float sv[24];
+    for (int32_t k = 0; k < n_conv; ++k) {
+        const int32_t col = cols[k];
+        sv[k] = (col >= 0 && col < args.n_hist)
+            ? ((device const float *) (h_base + (uint64_t) col * args.hist_nb1))[ic]
+            : 0.0f;
+    }
+    for (int32_t t = 0; t < n_tok; ++t) {
+        sv[n_conv + t] = ((device const float *) (x_base + (uint64_t) t * args.x_nb1))[ic];
+    }
+
+    // write updated history after all hist reads finish, so in-place hist_dst == hist is race-free
+    device char * dh_base = (device char *) hist_dst + (uint64_t) ib * args.dst_h_nb2;
+    const int32_t off_dst = n_conv + n_tok - n_dst;
+    for (int32_t j = 0; j < n_dst; ++j) {
+        ((device float *) (dh_base + (uint64_t) j * args.dst_h_nb1))[ic] = sv[off_dst + j];
+    }
+
+    device const float * w = (device const float *) ((device const char *) weight + (uint64_t) ic * args.w_nb1);
+    float cw[16];
+    for (int32_t k = 0; k < nc; ++k) {
+        cw[k] = w[k];
+    }
+
+    for (int32_t t = 0; t < n_tok; ++t) {
+        float sumf = 0.0f;
+        for (int32_t k = 0; k < nc; ++k) {
+            sumf += sv[t + k] * cw[k];
+        }
+        const uint64_t off = (uint64_t) ((ib * n_tok + t) * args.channels + ic) * sizeof(float);
+        *(device float *) ((device char *) dst + off) = sumf / (1.0f + exp(-sumf));
+    }
+}
+
 // fused decode dynamic-tap short-conv: static conv + per-head dynamic taps + residual + scale
 kernel void kernel_convolve_dyn_decode_f32(
         constant ggml_metal_kargs_conv_dyn_decode & args,

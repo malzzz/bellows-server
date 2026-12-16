@@ -898,7 +898,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rwkv(ggml_metal_
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(ggml_metal_library_t lib, const ggml_tensor * op, bool rows, bool fold, bool raw, bool l2q, bool l2k) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(ggml_metal_library_t lib, const ggml_tensor * op, bool rows, bool fold, bool raw, bool l2q, bool l2k, bool prows, bool aligned16) {
     char base[256];
     char name[256];
 
@@ -920,14 +920,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
     // rows of 128 split over 16 lanes instead of 32: the per-token reductions get shorter and each
     // lane reads q and k as whole vectors. TOSH_GDN_LPR picks another split, 0 the 32-lane kernel
     static const int lpr_env = []() { const char * e = TOSH_ENV("TOSH_GDN_LPR"); return e ? atoi(e) : 16; }();
-    const int lpr = (ne20 == 128 && ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1])) ? lpr_env : 0;
+    const int lpr = (ne20 == 128 && aligned16 && ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1])) ? lpr_env : 0;
 
     if (lpr) {
         snprintf(base, 256, "kernel_gated_delta_net_%s_lpr%d", ggml_type_name(op->src[0]->type), lpr);
     } else {
         snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
     }
-    snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rows=%d_fold=%d_raw=%d_l2=%d%d_rep=%d", base, ne20, ne30, K, rows, fold, raw, l2q, l2k, replay ? 1 : 0);
+    snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rows=%d_fold=%d_raw=%d_l2=%d%d_rep=%d_pr=%d", base, ne20, ne30, K, rows, fold, raw, l2q, l2k, replay ? 1 : 0, prows ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -942,6 +942,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
         ggml_metal_cv_set_bool (cv, l2q,  FC_GATED_DELTA_NET + 6);
         ggml_metal_cv_set_bool (cv, l2k,  FC_GATED_DELTA_NET + 7);
         ggml_metal_cv_set_bool (cv, replay, FC_GATED_DELTA_NET + 8);
+        ggml_metal_cv_set_bool (cv, prows,  FC_GATED_DELTA_NET + 9);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1004,6 +1005,54 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_ta(ggml_m
     res.nr1  = 64;
     res.nsg  = 8;
     res.smem = double_buffer ? 16384 : 8192;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_chunk_prep(ggml_metal_library_t lib, bool raw) {
+    char name[128];
+    snprintf(name, sizeof(name), "kernel_gated_delta_net_chunk_prep_raw=%d", raw ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_bool(cv, raw, FC_GATED_DELTA_NET + 5);
+        res = ggml_metal_library_compile_pipeline(lib, "kernel_gated_delta_net_chunk_prep", name, cv);
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_chunk_fwd_h(
+        ggml_metal_library_t lib, int32_t bv, bool rows, bool fold, bool rep, bool prows) {
+    char base[64];
+    char name[160];
+    snprintf(base, sizeof(base), "kernel_gated_delta_net_chunk_fwd_h_%d", bv);
+    snprintf(name, sizeof(name), "%s_rows=%d_fold=%d_rep=%d_pr=%d",
+            base, rows ? 1 : 0, fold ? 1 : 0, rep ? 1 : 0, prows ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_bool(cv, rows,  FC_GATED_DELTA_NET + 3);
+        ggml_metal_cv_set_bool(cv, fold,  FC_GATED_DELTA_NET + 4);
+        ggml_metal_cv_set_bool(cv, rep,   FC_GATED_DELTA_NET + 8);
+        ggml_metal_cv_set_bool(cv, prows, FC_GATED_DELTA_NET + 9);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net_chunk_fwd_o(ggml_metal_library_t lib) {
+    const char * name = "kernel_gated_delta_net_chunk_fwd_o";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
 
     return res;
 }

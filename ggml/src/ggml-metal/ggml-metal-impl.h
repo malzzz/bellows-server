@@ -957,7 +957,18 @@ typedef struct {
     int32_t  KH;
     int32_t  KW;
     int32_t  KHW; // KH * KW, pre-computed on CPU to save GPU resources
+    int32_t  OW;
 } ggml_metal_kargs_im2col;
+
+typedef struct {
+    int32_t  IW;
+    int32_t  OW;
+    int32_t  C;
+    int32_t  B;
+    int32_t  KW;
+    int32_t  d0;
+    uint64_t nb_w2;
+} ggml_metal_kargs_conv1d_dw_silu;
 
 typedef struct {
     int32_t  IW;
@@ -1268,6 +1279,49 @@ typedef struct {
     uint64_t offs;             // the scratch, in bytes after the start of dst
     float    scale;
 } ggml_metal_kargs_gated_delta_net_back;
+
+typedef struct {
+    int32_t  H;      // value heads
+    int32_t  Hq;     // q/k heads, each shared by H/Hq value heads
+    int32_t  T;      // tokens per sequence
+    int32_t  B;      // sequences
+    int32_t  NT;     // chunks of 64 tokens per sequence
+    int32_t  n_pend; // replay: pending tokens per seq
+    int32_t  keep;   // replay: write state after replay, not final
+    float    scale;  // 1 / sqrt(128)
+    uint64_t nb01, nb02, nb03; // q
+    uint64_t nb11, nb12, nb13; // k
+    uint64_t nb21, nb22, nb23; // v
+    uint64_t nb31, nb32, nb33; // g (or raw alpha)
+    uint64_t nb41, nb42, nb43; // beta (or raw beta)
+    uint64_t s_nb1;            // cache row stride when reading state from cache
+    uint64_t sd_nb1;           // cache row stride when writing state to cache
+    uint64_t nb61, nb62, nb63; // pend_k
+    uint64_t nb71, nb72, nb73; // pend_v
+    uint64_t nb81, nb82, nb83; // pend_gb
+    uint64_t offs;             // scratch byte offset after start of dst
+} ggml_metal_kargs_gated_delta_net_chunk;
+
+typedef struct {
+    int32_t  S_k;
+    int32_t  H_k;
+    int32_t  S_v;
+    int32_t  H_v;
+    int32_t  g0;
+    int32_t  n_st;
+    int32_t  n_seqs;
+    int32_t  use_l2k;
+    int32_t  use_raw;
+    float    eps_k;
+    uint64_t nb_k1, nb_k2, nb_k3;
+    uint64_t nb_v1, nb_v2, nb_v3;
+    uint64_t nb_g1, nb_g2, nb_g3;
+    uint64_t nb_b1, nb_b2, nb_b3;
+    uint64_t nb_dk1, nb_dk2, nb_dk3;
+    uint64_t nb_dv1, nb_dv2, nb_dv3;
+    uint64_t nb_dg1, nb_dg2, nb_dg3;
+    uint64_t nb_db1, nb_db2, nb_db3;
+} ggml_metal_kargs_gdn_store_pend;
 
 typedef struct {
     int64_t  n_elements;
@@ -1795,6 +1849,23 @@ typedef struct {
     float    scale;
     int32_t  has_res2;
 } ggml_metal_kargs_conv_decode;
+
+typedef struct {
+    int32_t  channels;
+    int32_t  n_conv;
+    int32_t  n_tok;
+    int32_t  n_dst;
+    int32_t  n_hist;
+    int32_t  _pad;
+    uint64_t hist_nb1;
+    uint64_t hist_nb2;
+    uint64_t cols_nb1;
+    uint64_t x_nb1;
+    uint64_t x_nb2;
+    uint64_t w_nb1;
+    uint64_t dst_h_nb1;
+    uint64_t dst_h_nb2;
+} ggml_metal_kargs_conv_silu_replay;
 
 typedef struct {
     int32_t  ne00;

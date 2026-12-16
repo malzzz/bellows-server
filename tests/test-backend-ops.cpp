@@ -8453,6 +8453,50 @@ struct test_conv_1d_dw : public test_case {
     }
 };
 
+// GGML_OP_IM2COL + GGML_OP_MUL_MAT + GGML_OP_CONT(PERMUTE) + GGML_OP_UNARY(SILU) (dilated depthwise 1D conv + SiLU)
+struct test_conv_1d_dw_silu : public test_case {
+    const int64_t C;
+    const int64_t T;
+    const int64_t B;
+    const int     K;
+    const int     dil;
+    const ggml_type type_kernel;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONV_1D_DW_SILU";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(C, T, B, K, dil, type_kernel);
+    }
+
+    test_conv_1d_dw_silu(int64_t C = 64, int64_t T = 33, int64_t B = 1, int K = 4, int dil = 3, ggml_type type_kernel = GGML_TYPE_F32)
+        : C(C), T(T), B(B), K(K), dil(dil), type_kernel(type_kernel) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hist = (int64_t) (K - 1) * dil;
+        ggml_tensor * padded = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hist + T, C, B);
+        ggml_set_name(padded, "padded");
+
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, type_kernel, K, 1, C);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * padded2 = ggml_reshape_3d(ctx, padded, padded->ne[0], 1, C * B);
+        ggml_tensor * kshape  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+        ggml_tensor * im      = ggml_im2col(ctx, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+        ggml_tensor * x       = ggml_reshape_4d(ctx, im, K, T, C, B);
+        ggml_tensor * y       = ggml_mul_mat(ctx, w, x);
+        y = ggml_cont(ctx, ggml_permute(ctx, y, 2, 1, 0, 3));
+        ggml_tensor * conv_out = ggml_reshape_3d(ctx, y, C, T, B);
+        ggml_tensor * out      = ggml_silu(ctx, conv_out);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    bool run_whole_graph() override { return true; }
+};
+
 // GGML_OP_CONV_2D_DW
 struct test_conv_2d_dw : public test_case {
     const std::array<int64_t, 4> ne_input;
@@ -13181,6 +13225,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_conv_1d_dw({64, 16, 1, 1}, {7, 1, 16, 1}, kernel_type, 1, 3, 1));
         test_cases.emplace_back(new test_conv_1d_dw({97, 33, 1, 1}, {5, 1, 33, 1}, kernel_type, 2, 2, 2));
     }
+    for (ggml_type kernel_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_conv_1d_dw_silu(64,   1, 1, 4, 3, kernel_type));
+        test_cases.emplace_back(new test_conv_1d_dw_silu(97,   1, 2, 4, 3, kernel_type));
+        test_cases.emplace_back(new test_conv_1d_dw_silu(64,   4, 1, 4, 3, kernel_type));
+        test_cases.emplace_back(new test_conv_1d_dw_silu(131, 65, 2, 4, 3, kernel_type));
+        test_cases.emplace_back(new test_conv_1d_dw_silu(256, 512, 1, 4, 3, kernel_type));
+    }
 
     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_F32, 1, 0, 1, false));
     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_F32, 1, 0, 1, true));
@@ -16261,8 +16312,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  1, 2, 2, false, 3, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  3, 2, 1, true,  4, keep));
     }
-    // Prefill sized to exercise chunked kernels that support replay.
+    // Prefill sized to exercise chunked kernels that support replay and raw gates.
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 257, 1, 2, false, false, false, false, false, false, -20.0f, true));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   65, 1, 1, false, 4, false));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 2, false, 4, true));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 3, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  513, 2, 2, false, 8, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2048, 1, 3, false, 4, false));
@@ -16839,8 +16892,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
-    // qwen4exp PLE depthwise conv at ubatch 2048: 4 dilated taps over 8192 channels
+    // qwen4exp PLE depthwise conv at ubatch 512 and 2048: 4 dilated taps over 8192 channels
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {2057, 1, 8192, 1}, {4, 1, 1, 1}, 1, 0, 0, 0, 3, 0, false));
+    test_cases.emplace_back(new test_conv_1d_dw_silu(8192,  512, 1, 4, 3, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_conv_1d_dw_silu(8192, 2048, 1, 4, 3, GGML_TYPE_F32));
 
     // Qwen3-VL-8B https://github.com/ggml-org/llama.cpp/issues/17012
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 16, {1, 1}, 5776, 5776, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
