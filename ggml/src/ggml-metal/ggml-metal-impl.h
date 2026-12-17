@@ -1843,11 +1843,16 @@ typedef struct {
 typedef struct {
     int64_t  ne01;
     int64_t  nc;
+    int32_t  n_tok;
+    int32_t  n_slots;
     uint64_t past_nb1;
     uint64_t past_nb2;
+    uint64_t cur_nb0;
     uint64_t cur_nb1;
     uint64_t cur_nb2;
-    uint64_t cell_nb1;
+    uint64_t cell_nb_slot;
+    uint64_t cell_nb_ch;
+    uint64_t cell_nb_seq;
     uint64_t w_nb1;
     float    scale;
     int32_t  has_res2;
@@ -1900,16 +1905,22 @@ typedef struct {
     int64_t  ne01;
     int64_t  nc;
     int32_t  head_dim;
+    int32_t  n_tok;
+    int32_t  n_slots;
     int32_t  pad0;
     uint64_t past_nb1;
     uint64_t past_nb2;
+    uint64_t cur_nb0;
     uint64_t cur_nb1;
     uint64_t cur_nb2;
-    uint64_t cell_nb1;
+    uint64_t cell_nb_slot;
+    uint64_t cell_nb_ch;
+    uint64_t cell_nb_seq;
     uint64_t w_nb1;
     uint64_t dyn_nb1;
     uint64_t dyn_nb2;
     float    scale;
+    int32_t  pad1;
 } ggml_metal_kargs_conv_dyn_decode;
 
 typedef struct {

@@ -586,15 +586,19 @@ static bool check_convolve_dyn_dec_guards() {
         ggml_free(ctx);
         return std::pair<int, int>{ matched ? len : 0, deps };
     };
-    const auto ok1 = run(1, 1, false);
-    const auto ok4 = run(1, 4, false);
-    const auto bad_t = run(2, 1, false);
+    const auto ok1   = run(1, 1, false);
+    const auto ok4   = run(1, 4, false);
+    const auto ok_t4 = run(4, 1, false);
+    const auto ok_t8 = run(8, 1, false);
+    const auto bad_t = run(9, 1, false);
     const auto bad_l = run(1, 1, true);
     const bool ok = ok1.first == 17 && ok1.second > 0 &&
                     ok4.first == 17 && ok4.second > 0 &&
+                    ok_t4.first == 17 && ok_t4.second > 0 &&
+                    ok_t8.first == 17 && ok_t8.second > 0 &&
                     bad_t.first == 0 && bad_l.first == 0;
-    std::printf("CONVOLVE_DYN_DEC s1=%d s4=%d ntok2=%d badlag=%d (expected 17,17,0,0): %s\n",
-        ok1.first, ok4.first, bad_t.first, bad_l.first, ok ? "OK" : "FAIL");
+    std::printf("CONVOLVE_DYN_DEC s1=%d s4=%d t4=%d t8=%d t9=%d badlag=%d (expected 17,17,17,17,0,0): %s\n",
+        ok1.first, ok4.first, ok_t4.first, ok_t8.first, bad_t.first, bad_l.first, ok ? "OK" : "FAIL");
     return ok;
 }
 
@@ -7807,6 +7811,254 @@ static int run_kpool_update_cases() {
     return failures;
 }
 
+static int run_conv_dec_rollback_cases() {
+    ggml_backend_dev_t dev_gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!dev_gpu || !dev_cpu) {
+        return 0;
+    }
+    ggml_backend_t gpu = ggml_backend_dev_init(dev_gpu, nullptr);
+    ggml_backend_t cpu = ggml_backend_dev_init(dev_cpu, nullptr);
+    if (!gpu || !cpu) {
+        if (gpu) ggml_backend_free(gpu);
+        if (cpu) ggml_backend_free(cpu);
+        return 1;
+    }
+    int failures = 0;
+
+    auto build_rb_store = [](ggml_context * ctx, ggml_tensor * state, ggml_tensor * cat,
+            int64_t n_cols, int64_t n_tok, int64_t C, int64_t S, int64_t K, int64_t Kw,
+            int64_t n_cells, int64_t head, bool bad_arange, bool bad_scale, bool bad_slot_stride,
+            bool direct_slot_order = false, bool kw1_alt_nb1 = false, ggml_tensor ** cast_out = nullptr) {
+        const size_t row_size  = state->nb[1];
+        const size_t cell_offs = (size_t) head * row_size;
+        ggml_tensor * rev = bad_arange
+                ? ggml_arange(ctx, 1.0f, (float) (K + 1), 1.0f)
+                : ggml_arange(ctx, 0.0f, (float) K, 1.0f);
+        rev = ggml_scale_bias(ctx, rev, -1.0f, bad_scale ? (float) K : (float) (K - 1));
+        rev = ggml_cast(ctx, rev, GGML_TYPE_I32);
+        if (cast_out) {
+            *cast_out = rev;
+        }
+        ggml_tensor * slot_order = (direct_slot_order && Kw == K)
+                ? rev
+                : ggml_view_1d(ctx, rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+        const size_t win_nb1 = (kw1_alt_nb1 && Kw == 1) ? (size_t) n_cols * sizeof(float) : sizeof(float);
+        ggml_tensor * windows = ggml_view_4d(ctx, cat,
+                n_cols, Kw, C, S,
+                win_nb1, cat->nb[1], cat->nb[2],
+                (size_t) (n_tok - (Kw - 1)) * sizeof(float));
+        const size_t slot_stride = bad_slot_stride ? (size_t) n_cols * sizeof(float) : (size_t) n_cells * row_size;
+        const size_t seq_stride  = bad_slot_stride ? 0 : row_size;
+        ggml_tensor * slots = ggml_view_4d(ctx, state,
+                n_cols, K, C, S,
+                slot_stride, (size_t) n_cols * sizeof(float), seq_stride,
+                cell_offs);
+        return ggml_set_rows(ctx, slots, windows, slot_order);
+    };
+
+    // 1. CONVOLVE_DEC numerical cases (CPY and rollback SET_ROWS, nc=2/4/6/16, T=2/4/6/8, S=1/2, Kw<=K, Kw<=T)
+    struct conv_dec_cfg {
+        const char * name;
+        int64_t nc, T, S, K, Kw, head;
+        bool use_rb, has_res2, direct_order, kw1_alt, sep_slots;
+    };
+    const conv_dec_cfg dec_cfgs[] = {
+        { "CONVOLVE_DEC cpy T4 S1",       4, 4, 1, 1, 1, 0, false, false, false, false, false },
+        { "CONVOLVE_DEC cpy T4 S2 r2",    4, 4, 2, 1, 1, 1, false, true,  false, false, false },
+        { "CONVOLVE_DEC rb T4 S1 h1",     4, 4, 1, 4, 4, 1, true,  false, false, false, false },
+        { "CONVOLVE_DEC rb T4 S2 r2 h1",  4, 4, 2, 4, 4, 1, true,  true,  false, false, false },
+        { "CONVOLVE_DEC rb T2 Kw2 K4",    4, 2, 1, 4, 2, 0, true,  true,  false, false, false },
+        { "CONVOLVE_DEC rb T6 Kw4 K4",    4, 6, 1, 4, 4, 0, true,  false, false, false, false },
+        { "CONVOLVE_DEC rb T4 Kw2 K2 dir",4, 4, 1, 2, 2, 0, true,  true,  true,  false, false },
+        { "CONVOLVE_DEC rb T4 Kw1 K4",    4, 4, 1, 4, 1, 0, true,  false, false, true,  false },
+        { "CONVOLVE_DEC rb T4 nc6",       6, 4, 1, 4, 4, 0, true,  false, false, false, false },
+        { "CONVOLVE_DEC rb T8 nc2",       2, 8, 1, 4, 4, 0, true,  false, false, false, false },
+        { "CONVOLVE_DEC rb T8 nc16",     16, 8, 1, 4, 4, 0, true,  false, false, false, false },
+        { "CONVOLVE_DEC rb T8 S1",        4, 8, 1, 8, 8, 0, true,  false, false, false, false },
+        { "CONVOLVE_DEC rb T4 sep",       4, 4, 2, 4, 4, 0, true,  false, false, false, true  },
+    };
+    for (const auto & cfg : dec_cfgs) {
+        failures += run_metal_vs_cpu(cfg.name, gpu, cpu, GGML_METAL_FUSION_CONVOLVE_DEC, 1e-4f,
+            [&](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+                const int64_t C       = 64;
+                const int64_t n_cols  = cfg.nc - 1;
+                const int64_t n_cells = cfg.head + cfg.S + 1;
+                const int64_t TS      = cfg.T * cfg.S;
+                ggml_tensor * state     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_cols * C, n_cells * cfg.K);
+                ggml_tensor * state_dst = cfg.sep_slots ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_cols * C, n_cells * cfg.K) : state;
+                ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, TS);
+                ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cfg.nc, C);
+                ggml_tensor * r1    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, TS);
+                ggml_tensor * r2    = cfg.has_res2 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, TS) : nullptr;
+                inputs = { state, cur, w, r1 };
+                if (cfg.sep_slots) {
+                    inputs.push_back(state_dst);
+                }
+                if (r2) {
+                    inputs.push_back(r2);
+                }
+                const size_t row_size  = state->nb[1];
+                const size_t cell_offs = (size_t) cfg.head * row_size;
+                ggml_tensor * past = ggml_view_3d(ctx, state, n_cols, C, cfg.S,
+                        (size_t) n_cols * sizeof(float), row_size, cell_offs);
+                ggml_tensor * cur_t = ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, cfg.T, cfg.S));
+                ggml_tensor * cat   = ggml_concat(ctx, past, cur_t, 0);
+                ggml_tensor * st_op = nullptr;
+                if (cfg.use_rb) {
+                    st_op = build_rb_store(ctx, state_dst, cat, n_cols, cfg.T, C, cfg.S, cfg.K, cfg.Kw,
+                            n_cells, cfg.head, false, false, false, cfg.direct_order, cfg.kw1_alt);
+                } else {
+                    ggml_tensor * last = ggml_view_3d(ctx, cat, n_cols, C, cfg.S,
+                            cat->nb[1], cat->nb[2], (size_t) cfg.T * sizeof(float));
+                    ggml_tensor * cell = ggml_view_2d(ctx, state_dst, n_cols * C, cfg.S, row_size, cell_offs);
+                    st_op = ggml_cpy(ctx, last, cell);
+                }
+                ggml_tensor * conv = ggml_ssm_conv(ctx, cat, w);
+                ggml_tensor * rv   = ggml_reshape_2d(ctx, conv, C, TS);
+                ggml_tensor * out  = ggml_scale(ctx, ggml_add(ctx, rv, r1), 0.5f);
+                if (r2) {
+                    out = ggml_add(ctx, r2, out);
+                }
+                pre     = { st_op };
+                outputs = { out, state_dst };
+                fstart  = cat;
+            }) ? 0 : 1;
+    }
+
+    // 2. CONVOLVE_DYN_DEC numerical cases (CPY and rollback SET_ROWS, T=2/4/6/8, S=1/2, Kw<=K, Kw<=T)
+    struct conv_dyn_cfg {
+        const char * name;
+        int64_t T, S, K, Kw, head;
+        bool use_rb, kw1_alt;
+    };
+    const conv_dyn_cfg dyn_cfgs[] = {
+        { "CONVOLVE_DYN_DEC cpy T4 S1",  4, 1, 1, 1, 0, false, false },
+        { "CONVOLVE_DYN_DEC rb T4 S1",   4, 1, 4, 4, 1, true,  false },
+        { "CONVOLVE_DYN_DEC rb T4 S2",   4, 2, 4, 4, 1, true,  false },
+        { "CONVOLVE_DYN_DEC rb T2 Kw2",  2, 1, 4, 2, 0, true,  false },
+        { "CONVOLVE_DYN_DEC rb T6 Kw4",  6, 1, 4, 4, 0, true,  false },
+        { "CONVOLVE_DYN_DEC rb T4 Kw1",  4, 1, 4, 1, 0, true,  true  },
+        { "CONVOLVE_DYN_DEC rb T8 S1",   8, 1, 8, 8, 0, true,  false },
+    };
+    for (const auto & cfg : dyn_cfgs) {
+        failures += run_metal_vs_cpu(cfg.name, gpu, cpu, GGML_METAL_FUSION_CONVOLVE_DYN_DEC, 1e-4f,
+            [&](ggml_context * ctx, auto & inputs, auto & pre, auto & outputs, ggml_tensor * & fstart) {
+                const int64_t nc      = 4;
+                const int64_t n_cols  = nc - 1;
+                const int64_t n_heads = 4;
+                const int64_t C       = 64;
+                const int64_t n_cells = cfg.head + cfg.S + 1;
+                const int64_t TS      = cfg.T * cfg.S;
+                ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_cols * C, n_cells * cfg.K);
+                ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, TS);
+                ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, C);
+                ggml_tensor * dyn   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc * n_heads, TS);
+                inputs = { state, cur, w, dyn };
+                const size_t row_size  = state->nb[1];
+                const size_t cell_offs = (size_t) cfg.head * row_size;
+                ggml_tensor * past = ggml_view_3d(ctx, state, n_cols, C, cfg.S,
+                        (size_t) n_cols * sizeof(float), row_size, cell_offs);
+                ggml_tensor * x    = ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, cfg.T, cfg.S));
+                ggml_tensor * cat  = ggml_concat(ctx, past, x, 0);
+                ggml_tensor * st_op = nullptr;
+                if (cfg.use_rb) {
+                    st_op = build_rb_store(ctx, state, cat, n_cols, cfg.T, C, cfg.S, cfg.K, cfg.Kw,
+                            n_cells, cfg.head, false, false, false, false, cfg.kw1_alt);
+                } else {
+                    ggml_tensor * last = ggml_view_3d(ctx, cat, n_cols, C, cfg.S,
+                            cat->nb[1], cat->nb[2], (size_t) cfg.T * sizeof(float));
+                    ggml_tensor * cell = ggml_view_2d(ctx, state, n_cols * C, cfg.S, row_size, cell_offs);
+                    st_op = ggml_cpy(ctx, last, cell);
+                }
+                ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, cat, w), C, TS);
+                ggml_tensor * d3  = ggml_reshape_3d(ctx, dyn, nc, n_heads, TS);
+                for (int64_t lag = 0; lag < nc; ++lag) {
+                    ggml_tensor * tap  = ggml_view_3d(ctx, d3, 1, n_heads, TS, d3->nb[1], d3->nb[2], lag * d3->nb[0]);
+                    ggml_tensor * win  = ggml_view_3d(ctx, cat, cfg.T, C, cfg.S, cat->nb[1], cat->nb[2], (nc - 1 - lag) * cat->nb[0]);
+                    win = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, win)), C / n_heads, n_heads, TS);
+                    ggml_tensor * term = ggml_reshape_2d(ctx, ggml_mul(ctx, win, tap), C, TS);
+                    out = ggml_add(ctx, out, term);
+                }
+                ggml_tensor * sc = ggml_scale(ctx, ggml_add(ctx, cur, out), 1.0f / 3.0f);
+                pre     = { st_op };
+                outputs = { sc, state };
+                fstart  = cat;
+            }) ? 0 : 1;
+    }
+
+    // 3. Negative guards for CONVOLVE_DEC rollback
+    {
+        auto check_rb_guard = [&](int64_t T, int64_t nc, int64_t S, bool bad_arange, bool bad_scale,
+                bool shifted_past, bool bad_stride, bool s2_tight_slot, bool sep_ovlp, bool ext_cast) {
+            const int64_t C = 32, K = 4, Kw = std::min<int64_t>(T, K), n_cols = nc - 1, n_cells = S + 1;
+            const int64_t TS = T * S;
+            ggml_context * ctx = graph_ctx(128);
+            ggml_tensor * state     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_cols * C, n_cells * K);
+            ggml_tensor * state_dst = sep_ovlp ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_cols * C, n_cells * K) : state;
+            ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, TS);
+            ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, C);
+            ggml_tensor * r1    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, TS);
+            const size_t row_size  = state->nb[1];
+            const size_t past_offs = shifted_past ? (size_t) n_cells * row_size : 0;
+            ggml_tensor * past  = ggml_view_3d(ctx, state, n_cols, C, S,
+                    (size_t) n_cols * sizeof(float), row_size, past_offs);
+            ggml_tensor * cur_t = ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, T, S));
+            ggml_tensor * cat   = ggml_concat(ctx, past, cur_t, 0);
+            ggml_tensor * cast_t = nullptr;
+            ggml_tensor * st_op  = nullptr;
+            if (s2_tight_slot) {
+                // slot_stride == row_size (< S * row_size): slot 1 of seq 0 clobbers past of seq 1
+                ggml_tensor * rev = ggml_cast(ctx, ggml_scale_bias(ctx, ggml_arange(ctx, 0.0f, (float) K, 1.0f), -1.0f, (float) (K - 1)), GGML_TYPE_I32);
+                ggml_tensor * slot_order = ggml_view_1d(ctx, rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+                ggml_tensor * windows = ggml_view_4d(ctx, cat, n_cols, Kw, C, S, sizeof(float), cat->nb[1], cat->nb[2], (size_t) (T - (Kw - 1)) * sizeof(float));
+                ggml_tensor * slots = ggml_view_4d(ctx, state, n_cols, K, C, S, row_size, (size_t) n_cols * sizeof(float), row_size, 0);
+                st_op = ggml_set_rows(ctx, slots, windows, slot_order);
+            } else {
+                st_op = build_rb_store(ctx, state_dst, cat, n_cols, T, C, S, K, Kw,
+                        n_cells, 0, bad_arange, bad_scale, bad_stride || sep_ovlp, false, false, &cast_t);
+            }
+            ggml_tensor * conv  = ggml_ssm_conv(ctx, cat, w);
+            ggml_tensor * sc    = ggml_scale(ctx, ggml_add(ctx, ggml_reshape_2d(ctx, conv, C, TS), r1), 0.5f);
+            ggml_tensor * ext   = ext_cast ? ggml_scale(ctx, ggml_cast(ctx, cast_t, GGML_TYPE_F32), 2.0f) : nullptr;
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+            ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+            ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+            ggml_build_forward_expand(gf, st_op);
+            ggml_build_forward_expand(gf, sc);
+            if (ext) {
+                ggml_build_forward_expand(gf, ext);
+            }
+            const ggml_metal_fusion * f = fusion_at_mode(gf, cat, GGML_METAL_FUSION_FULL);
+            const bool fused = f != nullptr && ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_CONVOLVE_DEC;
+
+            ggml_free(ctx_gf);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return !fused;
+        };
+
+        const bool g_t9      = check_rb_guard(9,  4, 1, false, false, false, false, false, false, false);
+        const bool g_arange  = check_rb_guard(4,  4, 1, true,  false, false, false, false, false, false);
+        const bool g_scale   = check_rb_guard(4,  4, 1, false, true,  false, false, false, false, false);
+        const bool g_alias   = check_rb_guard(4,  4, 1, false, false, true,  false, false, false, false);
+        const bool g_stride  = check_rb_guard(4,  4, 1, false, false, false, true,  false, false, false);
+        const bool g_nc17    = check_rb_guard(4, 17, 1, false, false, false, false, false, false, false);
+        const bool g_s2_slot = check_rb_guard(4,  4, 2, false, false, false, false, true,  false, false);
+        const bool g_sep_ovl = check_rb_guard(4,  4, 1, false, false, false, false, false, true,  false);
+        const bool g_ext_cst = check_rb_guard(4,  4, 1, false, false, false, false, false, false, true );
+        const bool ok = g_t9 && g_arange && g_scale && g_alias && g_stride && g_nc17 && g_s2_slot && g_sep_ovl && g_ext_cst;
+        std::printf("CONVOLVE_DEC rollback guards       : t9=%d arange=%d scale=%d alias=%d stride=%d nc17=%d s2slot=%d sepovl=%d extcst=%d: %s\n",
+                g_t9, g_arange, g_scale, g_alias, g_stride, g_nc17, g_s2_slot, g_sep_ovl, g_ext_cst, ok ? "OK" : "FAIL");
+        failures += ok ? 0 : 1;
+    }
+
+    ggml_backend_free(gpu);
+    ggml_backend_free(cpu);
+    return failures;
+}
+
 int main() {
     const bool fa_amd_env_before = std::getenv("TOSH_FA_AMD") != nullptr;
     const std::vector<device_case> devices = {
@@ -7835,7 +8087,8 @@ int main() {
         run_pre4c_bugfix_cases() +
         run_pack4c1_moe_cases() +
         run_gdn_conv_replay_cases() +
-        run_kpool_update_cases();
+        run_kpool_update_cases() +
+        run_conv_dec_rollback_cases();
     const bool fa_amd_env_ok = (std::getenv("TOSH_FA_AMD") != nullptr) == fa_amd_env_before;
     std::printf("TOSH_FA_AMD env untouched after Metal init: %s\n", fa_amd_env_ok ? "OK" : "FAIL");
     failures += fa_amd_env_ok ? 0 : 1;

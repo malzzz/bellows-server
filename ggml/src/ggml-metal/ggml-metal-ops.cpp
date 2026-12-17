@@ -1096,22 +1096,32 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_CONVOLVE_DEC) {
             ctx->count_fusions(fusion);
 
-            const ggml_tensor * cpy  = ctx->node(idx + 1);
-            const ggml_tensor * conv = ctx->node(idx + 2);
-            const ggml_tensor * add1 = ctx->node(idx + 3);
-            const ggml_tensor * sc   = ctx->node(idx + 4);
-            const ggml_tensor * add2 = n == 6 ? ctx->node(idx + 5) : nullptr;
+            const bool is_rb     = ctx->node(idx + 1)->op == GGML_OP_ARANGE;
+            const int  store_idx = is_rb ? 4 : 1;
+
+            const ggml_tensor * store = ctx->node(idx + store_idx);
+            const ggml_tensor * conv  = ctx->node(idx + store_idx + 1);
+            const ggml_tensor * add1  = ctx->node(idx + store_idx + 2);
+            const ggml_tensor * sc    = ctx->node(idx + store_idx + 3);
+            const ggml_tensor * add2  = n == store_idx + 5 ? ctx->node(idx + store_idx + 4) : nullptr;
 
             auto is_conv_out = [conv](const ggml_tensor * t) {
                 return t == conv || (t->op == GGML_OP_RESHAPE && t->view_src == conv);
             };
             const ggml_tensor * past  = op->src[0];
             const ggml_tensor * cur_v = op->src[1];
-            const ggml_tensor * cell  = cpy->src[1];
+            const ggml_tensor * cell  = is_rb ? store : store->src[1];
             const ggml_tensor * w     = conv->src[1];
             const ggml_tensor * r1    = is_conv_out(add1->src[0]) ? add1->src[1] : add1->src[0];
             const ggml_tensor * r2    = add2 ? (add2->src[0] == sc ? add2->src[1] : add2->src[0]) : r1;
             const ggml_tensor * dst   = add2 ? add2 : sc;
+
+            const int64_t  nc           = w->ne[0];
+            const int32_t  n_tok        = (int32_t) cur_v->ne[0];
+            const int32_t  n_slots      = is_rb ? (int32_t) store->src[1]->ne[0] : 1;
+            const uint64_t cell_nb_slot = is_rb ? cell->nb[1] : 0;
+            const uint64_t cell_nb_ch   = is_rb ? cell->nb[2] : (uint64_t) (nc - 1) * sizeof(float);
+            const uint64_t cell_nb_seq  = is_rb ? cell->nb[3] : cell->nb[1];
 
             const char * kname = "kernel_convolve_decode_f32";
             auto pipeline = ggml_metal_library_get_pipeline(lib, kname);
@@ -1120,16 +1130,21 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
             }
 
             ggml_metal_kargs_conv_decode dargs = {
-                /*.ne01     =*/ op->ne[1],
-                /*.nc       =*/ op->ne[0],
-                /*.past_nb1 =*/ past->nb[1],
-                /*.past_nb2 =*/ past->nb[2],
-                /*.cur_nb1  =*/ cur_v->nb[1],
-                /*.cur_nb2  =*/ cur_v->nb[2],
-                /*.cell_nb1 =*/ cell->nb[1],
-                /*.w_nb1    =*/ w->nb[1],
-                /*.scale    =*/ ggml_get_op_params_f32(sc, 0),
-                /*.has_res2 =*/ add2 != nullptr ? 1 : 0,
+                /*.ne01         =*/ op->ne[1],
+                /*.nc           =*/ nc,
+                /*.n_tok        =*/ n_tok,
+                /*.n_slots      =*/ n_slots,
+                /*.past_nb1     =*/ past->nb[1],
+                /*.past_nb2     =*/ past->nb[2],
+                /*.cur_nb0      =*/ cur_v->nb[0],
+                /*.cur_nb1      =*/ cur_v->nb[1],
+                /*.cur_nb2      =*/ cur_v->nb[2],
+                /*.cell_nb_slot =*/ cell_nb_slot,
+                /*.cell_nb_ch   =*/ cell_nb_ch,
+                /*.cell_nb_seq  =*/ cell_nb_seq,
+                /*.w_nb1        =*/ w->nb[1],
+                /*.scale        =*/ ggml_get_op_params_f32(sc, 0),
+                /*.has_res2     =*/ add2 != nullptr ? 1 : 0,
             };
 
             ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -1166,16 +1181,21 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
             }
 
             ggml_metal_kargs_conv_decode dargs = {
-                /*.ne01     =*/ op->ne[1],
-                /*.nc       =*/ op->ne[0],
-                /*.past_nb1 =*/ past->nb[1],
-                /*.past_nb2 =*/ past->nb[2],
-                /*.cur_nb1  =*/ cur_v->nb[1],
-                /*.cur_nb2  =*/ cur_v->nb[2],
-                /*.cell_nb1 =*/ cell->nb[1],
-                /*.w_nb1    =*/ w->nb[1],
-                /*.scale    =*/ 1.0f,
-                /*.has_res2 =*/ 0,
+                /*.ne01         =*/ op->ne[1],
+                /*.nc           =*/ w->ne[0],
+                /*.n_tok        =*/ 1,
+                /*.n_slots      =*/ 1,
+                /*.past_nb1     =*/ past->nb[1],
+                /*.past_nb2     =*/ past->nb[2],
+                /*.cur_nb0      =*/ cur_v->nb[0],
+                /*.cur_nb1      =*/ cur_v->nb[1],
+                /*.cur_nb2      =*/ cur_v->nb[2],
+                /*.cell_nb_slot =*/ 0,
+                /*.cell_nb_ch   =*/ (uint64_t) (w->ne[0] - 1) * sizeof(float),
+                /*.cell_nb_seq  =*/ cell->nb[1],
+                /*.w_nb1        =*/ w->nb[1],
+                /*.scale        =*/ 1.0f,
+                /*.has_res2     =*/ 0,
             };
 
             ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -1194,23 +1214,33 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
         } else if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_CONVOLVE_DYN_DEC) {
             ctx->count_fusions(fusion);
 
-            const ggml_tensor * cpy     = ctx->node(idx + 1);
-            const ggml_tensor * conv    = ctx->node(idx + 2);
-            const ggml_tensor * cont0   = ctx->node(idx + 3);
-            const ggml_tensor * mul0    = ctx->node(idx + 4);
-            const ggml_tensor * acc_end = ctx->node(idx + 14);
-            const ggml_tensor * add_res = ctx->node(idx + 15);
-            const ggml_tensor * sc      = ctx->node(idx + 16);
+            const bool is_rb     = ctx->node(idx + 1)->op == GGML_OP_ARANGE;
+            const int  store_idx = is_rb ? 4 : 1;
+
+            const ggml_tensor * store   = ctx->node(idx + store_idx);
+            const ggml_tensor * conv    = ctx->node(idx + store_idx + 1);
+            const ggml_tensor * cont0   = ctx->node(idx + store_idx + 2);
+            const ggml_tensor * mul0    = ctx->node(idx + store_idx + 3);
+            const ggml_tensor * acc_end = ctx->node(idx + store_idx + 13);
+            const ggml_tensor * add_res = ctx->node(idx + store_idx + 14);
+            const ggml_tensor * sc      = ctx->node(idx + store_idx + 15);
 
             const ggml_tensor * past  = op->src[0];
             const ggml_tensor * cur_v = op->src[1];
-            const ggml_tensor * cell  = cpy->src[1];
+            const ggml_tensor * cell  = is_rb ? store : store->src[1];
             const ggml_tensor * w     = conv->src[1];
             const bool m0_is_win = mul0->src[0] == cont0 ||
                 (mul0->src[0]->op == GGML_OP_RESHAPE && mul0->src[0]->view_src == cont0);
             const ggml_tensor * tap0   = m0_is_win ? mul0->src[1] : mul0->src[0];
             const ggml_tensor * dyn_3d = tap0->src[0];
             const ggml_tensor * r1     = add_res->src[0] == acc_end ? add_res->src[1] : add_res->src[0];
+
+            const int64_t  nc           = w->ne[0];
+            const int32_t  n_tok        = (int32_t) cur_v->ne[0];
+            const int32_t  n_slots      = is_rb ? (int32_t) store->src[1]->ne[0] : 1;
+            const uint64_t cell_nb_slot = is_rb ? cell->nb[1] : 0;
+            const uint64_t cell_nb_ch   = is_rb ? cell->nb[2] : (uint64_t) (nc - 1) * sizeof(float);
+            const uint64_t cell_nb_seq  = is_rb ? cell->nb[3] : cell->nb[1];
 
             const char * kname = "kernel_convolve_dyn_decode_f32";
             auto pipeline = ggml_metal_library_get_pipeline(lib, kname);
@@ -1219,19 +1249,25 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
             }
 
             ggml_metal_kargs_conv_dyn_decode dargs = {
-                /*.ne01     =*/ op->ne[1],
-                /*.nc       =*/ op->ne[0],
-                /*.head_dim =*/ (int32_t) (op->ne[1] / dyn_3d->ne[1]),
-                /*.pad0     =*/ 0,
-                /*.past_nb1 =*/ past->nb[1],
-                /*.past_nb2 =*/ past->nb[2],
-                /*.cur_nb1  =*/ cur_v->nb[1],
-                /*.cur_nb2  =*/ cur_v->nb[2],
-                /*.cell_nb1 =*/ cell->nb[1],
-                /*.w_nb1    =*/ w->nb[1],
-                /*.dyn_nb1  =*/ dyn_3d->nb[1],
-                /*.dyn_nb2  =*/ dyn_3d->nb[2],
-                /*.scale    =*/ ggml_get_op_params_f32(sc, 0),
+                /*.ne01         =*/ op->ne[1],
+                /*.nc           =*/ nc,
+                /*.head_dim     =*/ (int32_t) (op->ne[1] / dyn_3d->ne[1]),
+                /*.n_tok        =*/ n_tok,
+                /*.n_slots      =*/ n_slots,
+                /*.pad0         =*/ 0,
+                /*.past_nb1     =*/ past->nb[1],
+                /*.past_nb2     =*/ past->nb[2],
+                /*.cur_nb0      =*/ cur_v->nb[0],
+                /*.cur_nb1      =*/ cur_v->nb[1],
+                /*.cur_nb2      =*/ cur_v->nb[2],
+                /*.cell_nb_slot =*/ cell_nb_slot,
+                /*.cell_nb_ch   =*/ cell_nb_ch,
+                /*.cell_nb_seq  =*/ cell_nb_seq,
+                /*.w_nb1        =*/ w->nb[1],
+                /*.dyn_nb1      =*/ dyn_3d->nb[1],
+                /*.dyn_nb2      =*/ dyn_3d->nb[2],
+                /*.scale        =*/ ggml_get_op_params_f32(sc, 0),
+                /*.pad1         =*/ 0,
             };
 
             ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -5871,11 +5907,119 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     const int16_t r2 = ne12/ne02;
     const int16_t r3 = ne13/ne03;
 
+    // wave64 1-pass multi-row x multi-column path for Q6_K/Q4_K/Q8_0/BF16 (M=2..8 in 1 pass)
+    static const bool ext_disabled    = TOSH_ENV("TOSH_EXT_DISABLE") != nullptr;
+    static const bool ext_w64_disable = TOSH_ENV("TOSH_EXT_W64_DISABLE") != nullptr;
+    if (!ext_disabled && !ext_w64_disable &&
+        props_dev->simd_width == 64 && props_dev->wave64_decode &&
+        op->src[1]->type == GGML_TYPE_F32 && ne11 >= 2) {
+        const ggml_type tsrc0 = op->src[0]->type;
+        const bool src1_al16 =
+            nb10 == sizeof(float) &&
+            nb11 % 16 == 0 &&
+            (ne12 == 1 || nb12 % 16 == 0) &&
+            (ne13 == 1 || nb13 % 16 == 0) &&
+            ((uintptr_t) op->src[1]->data % 16 == 0);
+        bool stream_ok = false;
+        if (src1_al16 && nb00 == ggml_type_size(tsrc0)) {
+            if (tsrc0 == GGML_TYPE_Q6_K) {
+                stream_ok = ne00 >= 256 && ne00 % 256 == 0 &&
+                            nb01 % 2 == 0 && (ne02 == 1 || nb02 % 2 == 0) && (ne03 == 1 || nb03 % 2 == 0) &&
+                            ((uintptr_t) op->src[0]->data % 2 == 0);
+            } else if (tsrc0 == GGML_TYPE_Q4_K) {
+                stream_ok = ne00 >= 256 && ne00 % 256 == 0 &&
+                            nb01 % 16 == 0 && (ne02 == 1 || nb02 % 16 == 0) && (ne03 == 1 || nb03 % 16 == 0) &&
+                            ((uintptr_t) op->src[0]->data % 16 == 0);
+            } else if (tsrc0 == GGML_TYPE_Q8_0) {
+                stream_ok = ne00 >= 32 && ne00 % 32 == 0 &&
+                            !(ne11 == 2 && ne01 >= 8192) &&
+                            nb01 % 2 == 0 && (ne02 == 1 || nb02 % 2 == 0) && (ne03 == 1 || nb03 % 2 == 0) &&
+                            ((uintptr_t) op->src[0]->data % 2 == 0);
+            } else if (tsrc0 == GGML_TYPE_BF16) {
+                stream_ok = ne00 >= 4 && ne00 % 4 == 0 &&
+                            nb01 % 8 == 0 && (ne02 == 1 || nb02 % 8 == 0) && (ne03 == 1 || nb03 % 8 == 0) &&
+                            ((uintptr_t) op->src[0]->data % 8 == 0);
+            }
+        }
+        const int base_ceil = ext_ceil(props_dev->simd_width, tsrc0, ne01);
+        const int ceil_w64  = (tsrc0 == GGML_TYPE_BF16 && ne00 <= 256 && ne01 >= 32768)
+            ? base_ceil
+            : std::max(8, base_ceil);
+        if (stream_ok && ne11 <= ceil_w64) {
+            int r1ptg = ne11;
+            if (ne11 > 8) {
+                const int passes = (ne11 + 7) / 8;
+                r1ptg = std::max(2, std::min(8, (ne11 + passes - 1) / passes));
+            }
+
+            // sub-wave16 avoids reduction overhead at short K; f64 reuses y across NR0 rows at long K
+            bool use_sw16 = false;
+            if (ne01 > 512) {
+                if (tsrc0 == GGML_TYPE_BF16) {
+                    use_sw16 = ne00 <= 128 || (ne00 <= 256 && r1ptg >= 3) || (ne00 <= 512 && r1ptg >= 6);
+                } else if (tsrc0 == GGML_TYPE_Q8_0) {
+                    use_sw16 = ne00 <= 256 || (ne00 <= 512 && r1ptg >= 4);
+                } else if (tsrc0 == GGML_TYPE_Q6_K) {
+                    use_sw16 = ne00 <= 512;
+                } else if (tsrc0 == GGML_TYPE_Q4_K) {
+                    use_sw16 = (ne00 <= 512 && r1ptg <= 6) || r1ptg <= 2;
+                }
+            }
+
+            int nr0 = 4;
+            if (use_sw16) {
+                nr0 = 4;
+            } else if (ne01 <= 512) {
+                nr0 = 2;
+            } else if (tsrc0 == GGML_TYPE_BF16 || tsrc0 == GGML_TYPE_Q8_0 || tsrc0 == GGML_TYPE_Q6_K) {
+                if (ne01 >= 8192 || (ne01 >= 2048 && r1ptg <= 6)) {
+                    nr0 = 8;
+                }
+            } else if (tsrc0 == GGML_TYPE_Q4_K && r1ptg >= 5 && r1ptg <= 6 && ne01 >= 2048) {
+                nr0 = 8;
+            }
+
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_ext_w64(lib, op, nr0, r1ptg, use_sw16);
+
+            ggml_metal_kargs_mul_mv_ext args = {
+                /*.ne00  =*/ ne00,
+                /*.ne01  =*/ ne01,
+                /*.ne02  =*/ ne02,
+                /*.nb00  =*/ nb00,
+                /*.nb01  =*/ nb01,
+                /*.nb02  =*/ nb02,
+                /*.nb03  =*/ nb03,
+                /*.ne10  =*/ ne10,
+                /*.ne11  =*/ ne11,
+                /*.ne12  =*/ ne12,
+                /*.nb10  =*/ nb10,
+                /*.nb11  =*/ nb11,
+                /*.nb12  =*/ nb12,
+                /*.nb13  =*/ nb13,
+                /*.ne0   =*/ ne0,
+                /*.ne1   =*/ ne1,
+                /*.r2    =*/ r2,
+                /*.r3    =*/ r3,
+            };
+
+            const int r0ptg = pipeline.nr0;
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + r0ptg - 1) / r0ptg, (ne11 + r1ptg - 1) / r1ptg, ne12 * ne13, 64, 1, 1);
+
+            return 1;
+        }
+    }
+
     // first try to use small-batch mat-mv kernels
     // these should be efficient for BS [2, ~8]
     // ext kernel derives its row split from the simdgroup width, so it runs on both
     // wave32 and wave64. wave64 rides on wave64_decode (matches the mat-vec gating).
-    static const bool ext_disabled = TOSH_ENV("TOSH_EXT_DISABLE") != nullptr;
     if (!ext_disabled &&
         (props_dev->simd_width == 32 || (props_dev->simd_width == 64 && props_dev->wave64_decode)) &&
         !(props_dev->simd_width == 64 && ext_loses_w64(op->src[0]->type, ne11)) &&
@@ -6011,7 +6155,6 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
 
         // the wave64 q6_K variant keeps four rows per simdgroup, so the row split does not apply
         // keep the gate in sync with the pipeline picker in ggml_metal_library_get_pipeline_mul_mv_ext
-        static const bool ext_w64_disable = TOSH_ENV("TOSH_EXT_W64_DISABLE") != nullptr;
         const bool ext_w64_q6k = !ext_w64_disable &&
                                  props_dev->simd_width == 64 && op->src[0]->type == GGML_TYPE_Q6_K;
 
@@ -6273,11 +6416,11 @@ static ggml_metal_moe_w64_tier ggml_metal_op_mul_mat_id_w64_tier(const ggml_tens
     }();
     static const int tm16_max_avg = []() {
         const char * s = TOSH_ENV("TOSH_MOE_TM16_MAX_AVG");
-        return s ? atoi(s) : 3;
+        return s ? atoi(s) : 5;
     }();
     static const int tm16_max_avg_fp = []() {
         const char * s = TOSH_ENV("TOSH_MOE_TM16_MAX_AVG_FP");
-        return s ? atoi(s) : 18;
+        return s ? atoi(s) : 6;
     }();
     static const int tm32_max_avg = []() {
         const char * s = TOSH_ENV("TOSH_MOE_TM32_MAX_AVG");

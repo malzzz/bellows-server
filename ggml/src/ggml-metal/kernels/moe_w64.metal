@@ -16,20 +16,6 @@ static inline uint moe_ld_u32(device const void * p) {
     return *(device const uint *) p;
 }
 
-static inline float moe_ue4m3_to_fp32_s14(uint8_t x) {
-    if (x == 0x7F) {
-        return 0.0f;
-    }
-    const int e = (x >> 3) & 0xF;
-    const int m = x & 0x7;
-    return e == 0 ? m * 32.0f : as_type<float>((uint32_t) (((e + 134) << 23) | (m << 20)));
-}
-
-static inline float2 moe_e2m1_pk2(uint32_t w) {
-    const uint32_t h = ((w & 0x00080008u) << 12) | ((w & 0x00070007u) << 9);
-    return float2(as_type<half2>(h));
-}
-
 static inline int32_t moe_read_id(
         device const char * src2,
         int f,
@@ -1065,13 +1051,15 @@ kernel void kernel_moe_t1_iq4_xs_f32_w64(
 }
 
 // --- NVFP4 Tier 1 FM=4 (16 lanes/row, 2 row-passes = 8 rows/wave64) ---
+// nr <= 2: 8 lanes/block (2 blocks/iter, zero duplicate qs loads); nr >= 3: 16 lanes/block (coalesced float4 y loads)
 
 template<short NC>
-static inline void moe_t1_nvfp4_core(
+static inline void moe_t1_nvfp4_core_w2(
         constant ggml_metal_kargs_moe_t1 & args,
         device const char * src0_im,
         thread device const char * const (&y_base)[4],
         thread const int (&f_slot)[4],
+        threadgroup const float * lut,
         device char * dst,
         int first_row,
         ushort tiisg) {
@@ -1098,16 +1086,15 @@ static inline void moe_t1_nvfp4_core(
         }
 
         int y_off = ix * QK_NVFP4 + sb * 16 + hs * 4;
+        #pragma clang loop unroll(disable)
         for (int ib = ix; ib < nb; ib += 2) {
             device const block_nvfp4 & xb = ax[ib];
             const uint32_t w  = *(device const uint32_t *) (xb.qs + 4 * (int) hl);
-            const float2   p0 = moe_e2m1_pk2(w);
-            const float2   p1 = moe_e2m1_pk2(w >> 8);
-            const float2   p2 = moe_e2m1_pk2(w >> 4);
-            const float2   p3 = moe_e2m1_pk2(w >> 12);
-            const float    d  = moe_ue4m3_to_fp32_s14(xb.d[(int) sb]);
-            const float4   wa = float4(p0.x, p1.x, p0.y, p1.y) * d;
-            const float4   wb = float4(p2.x, p3.x, p2.y, p3.y) * d;
+            const uchar4   lo = as_type<uchar4>( w       & 0x0f0f0f0fu);
+            const uchar4   hi = as_type<uchar4>((w >> 4) & 0x0f0f0f0fu);
+            const float    d  = ue4m3_to_fp32(xb.d[(int) sb]);
+            const float4   wa = float4(lut[lo.x], lut[lo.y], lut[lo.z], lut[lo.w]) * d;
+            const float4   wb = float4(lut[hi.x], lut[hi.y], lut[hi.z], lut[hi.w]) * d;
 
             FOR_UNROLL (short c = 0; c < NC; ++c) {
                 device const float * y4 = (device const float *) y_base[c] + y_off;
@@ -1115,6 +1102,58 @@ static inline void moe_t1_nvfp4_core(
                          + dot(wb, *(device const float4 *) (y4 + 8));
             }
             y_off += 2 * QK_NVFP4;
+        }
+
+        moe_t1_store_sw<16, NC>(args, dst, f_slot, sumf, row, lane);
+    }
+}
+
+template<short NC>
+static inline void moe_t1_nvfp4_core_w1(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0_im,
+        thread device const char * const (&y_base)[4],
+        thread const int (&f_slot)[4],
+        threadgroup const float * lut,
+        device char * dst,
+        int first_row,
+        ushort tiisg) {
+    const short grp    = tiisg / 16;
+    const short lane   = tiisg % 16;
+    const short sb     = lane / 4;
+    const short lh     = (lane / 2) & 1;
+    const short hs     = lane & 1;
+    const int   qs_off = 8 * (int) sb + 4 * (int) hs;
+    const uint  shr    = 4u * (uint) lh;
+    const int   nb     = args.ne00 / QK_NVFP4;
+
+    for (int rp = 0; rp < 2; ++rp) {
+        const int row_base = first_row + 4 * rp;
+        if (row_base >= args.ne01) {
+            break;
+        }
+        const int row = row_base + (int) grp;
+        const int rr  = min(row, args.ne01 - 1);
+        device const block_nvfp4 * ax = (device const block_nvfp4 *) (src0_im + (uint64_t) rr * args.nb01);
+
+        float sumf[NC];
+        FOR_UNROLL (short c = 0; c < NC; ++c) {
+            sumf[c] = 0.0f;
+        }
+
+        int y4_off = (int) lane;
+        #pragma clang loop unroll(disable)
+        for (int ib = 0; ib < nb; ++ib) {
+            device const block_nvfp4 & xb = ax[ib];
+            const uint32_t w  = ((*(device const uint32_t *) (xb.qs + qs_off)) >> shr) & 0x0f0f0f0fu;
+            const uchar4   q  = as_type<uchar4>(w);
+            const float    d  = ue4m3_to_fp32(xb.d[(int) sb]);
+            const float4   wv = float4(lut[q.x], lut[q.y], lut[q.z], lut[q.w]) * d;
+
+            FOR_UNROLL (short c = 0; c < NC; ++c) {
+                sumf[c] += dot(wv, ((device const float4 *) y_base[c])[y4_off]);
+            }
+            y4_off += 16;
         }
 
         moe_t1_store_sw<16, NC>(args, dst, f_slot, sumf, row, lane);
@@ -1134,19 +1173,25 @@ kernel void kernel_moe_t1_nvfp4_f32_w64(
         return;
     }
 
+    threadgroup float lut[16];
+    if (tiisg < 16) {
+        lut[tiisg] = kvalues_mxfp4_f[tiisg];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     int f_slot[4];
     device const char * y_base[4];
     moe_t1_load_slots(args, src1, sorted, r_start, nr, f_slot, y_base);
     device const char * src0_im = src0 + (uint64_t) im * args.nb02;
 
     if (nr == 1) {
-        moe_t1_nvfp4_core<1>(args, src0_im, y_base, f_slot, dst, first_row, tiisg);
+        moe_t1_nvfp4_core_w2<1>(args, src0_im, y_base, f_slot, lut, dst, first_row, tiisg);
     } else if (nr == 2) {
-        moe_t1_nvfp4_core<2>(args, src0_im, y_base, f_slot, dst, first_row, tiisg);
+        moe_t1_nvfp4_core_w2<2>(args, src0_im, y_base, f_slot, lut, dst, first_row, tiisg);
     } else if (nr == 3) {
-        moe_t1_nvfp4_core<3>(args, src0_im, y_base, f_slot, dst, first_row, tiisg);
+        moe_t1_nvfp4_core_w1<3>(args, src0_im, y_base, f_slot, lut, dst, first_row, tiisg);
     } else {
-        moe_t1_nvfp4_core<4>(args, src0_im, y_base, f_slot, dst, first_row, tiisg);
+        moe_t1_nvfp4_core_w1<4>(args, src0_im, y_base, f_slot, lut, dst, first_row, tiisg);
     }
 }
 

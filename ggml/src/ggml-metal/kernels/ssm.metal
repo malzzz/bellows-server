@@ -198,7 +198,7 @@ kernel void kernel_ssm_conv_f32_f32_res_4(
     *(device float *) ((device char *) dst + off) = out;
 }
 
-// fused decode short-conv: reads past+cur into registers, stores shifted state, applies conv + residual + scale [+ residual2]
+// fused short-conv for small T (1..8): reads past+cur, stores state (single or rollback slots), applies conv + residual + scale [+ residual2]
 kernel void kernel_convolve_decode_f32(
         constant ggml_metal_kargs_conv_decode & args,
         device const void * past,
@@ -215,36 +215,85 @@ kernel void kernel_convolve_decode_f32(
     if (ir >= args.ne01) {
         return;
     }
-    const int64_t i3 = tgpig.z;
-    const int64_t nc = args.nc;
+    const int64_t i3    = tgpig.z;
+    const int64_t nc    = args.nc;
+    const int32_t n_tok = args.n_tok;
 
-    device const float * p = (device const float *) ((device const char *) past   + (uint64_t) i3 * args.past_nb2 + (uint64_t) ir * args.past_nb1);
-    const        float   v = *(device const float *) ((device const char *) cur    + (uint64_t) i3 * args.cur_nb2  + (uint64_t) ir * args.cur_nb1);
-    device const float * w = (device const float *) ((device const char *) weight + (uint64_t) ir * args.w_nb1);
+    device const float * p       = (device const float *) ((device const char *) past   + (uint64_t) i3 * args.past_nb2 + (uint64_t) ir * args.past_nb1);
+    device const char  * c       = (device const char  *) cur  + (uint64_t) i3 * args.cur_nb2 + (uint64_t) ir * args.cur_nb1;
+    device const float * w       = (device const float *) ((device const char *) weight + (uint64_t) ir * args.w_nb1);
+    device       char  * st_base = (device       char  *) cell + (uint64_t) i3 * args.cell_nb_seq + (uint64_t) ir * args.cell_nb_ch;
 
-    float sv[16];
+    if (nc == 4) {
+        // register sliding window avoids private-memory spills on gfx906
+        float s0 = p[0];
+        float s1 = p[1];
+        float s2 = p[2];
+        const float w0 = w[0];
+        const float w1 = w[1];
+        const float w2 = w[2];
+        const float w3 = w[3];
+
+        for (int32_t t = 0; t < n_tok; ++t) {
+            const float s3 = *(device const float *) (c + (uint64_t) t * args.cur_nb0);
+            const float sumf = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+
+            const uint64_t off = (uint64_t) ((i3 * n_tok + t) * args.ne01 + ir) * sizeof(float);
+            float out = (sumf + *(device const float *) ((device const char *) res1 + off)) * args.scale;
+            if (args.has_res2) {
+                out += *(device const float *) ((device const char *) res2 + off);
+            }
+            *(device float *) ((device char *) dst + off) = out;
+
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+
+            const int32_t sl = n_tok - 1 - t;
+            if (sl < args.n_slots) {
+                device float * st = (device float *) (st_base + (uint64_t) sl * args.cell_nb_slot);
+                st[0] = s0;
+                st[1] = s1;
+                st[2] = s2;
+            }
+        }
+        return;
+    }
+
+    float sv[24];
     for (int64_t k = 0; k < nc - 1; ++k) {
         sv[k] = p[k];
     }
-    sv[nc - 1] = v;
+    for (int32_t t = 0; t < n_tok; ++t) {
+        sv[nc - 1 + t] = *(device const float *) (c + (uint64_t) t * args.cur_nb0);
+    }
 
     // write shifted history after reading past, so in-place past == cell stays race-free
-    device float * st = (device float *) ((device char *) cell + (uint64_t) i3 * args.cell_nb1 + (uint64_t) ir * (uint64_t) (nc - 1) * sizeof(float));
-    for (int64_t k = 0; k < nc - 1; ++k) {
-        st[k] = sv[k + 1];
+    for (int32_t sl = 0; sl < args.n_slots; ++sl) {
+        device float * st = (device float *) (st_base + (uint64_t) sl * args.cell_nb_slot);
+        for (int64_t k = 0; k < nc - 1; ++k) {
+            st[k] = sv[n_tok - sl + k];
+        }
     }
 
-    float sumf = 0.0f;
+    float cw[16];
     for (int64_t k = 0; k < nc; ++k) {
-        sumf += sv[k] * w[k];
+        cw[k] = w[k];
     }
 
-    const uint64_t off = (uint64_t) (i3 * args.ne01 + ir) * sizeof(float);
-    float out = (sumf + *(device const float *) ((device const char *) res1 + off)) * args.scale;
-    if (args.has_res2) {
-        out += *(device const float *) ((device const char *) res2 + off);
+    for (int32_t t = 0; t < n_tok; ++t) {
+        float sumf = 0.0f;
+        for (int64_t k = 0; k < nc; ++k) {
+            sumf += sv[t + k] * cw[k];
+        }
+
+        const uint64_t off = (uint64_t) ((i3 * n_tok + t) * args.ne01 + ir) * sizeof(float);
+        float out = (sumf + *(device const float *) ((device const char *) res1 + off)) * args.scale;
+        if (args.has_res2) {
+            out += *(device const float *) ((device const char *) res2 + off);
+        }
+        *(device float *) ((device char *) dst + off) = out;
     }
-    *(device float *) ((device char *) dst + off) = out;
 }
 
 // fused decode short-conv + silu: reads past+cur, writes shifted state, outputs silu(conv)
@@ -276,7 +325,7 @@ kernel void kernel_convolve_silu_decode_f32(
     sv[nc - 1] = v;
 
     // write shifted history after reading past, so in-place past == cell stays race-free
-    device float * st = (device float *) ((device char *) cell + (uint64_t) i3 * args.cell_nb1 + (uint64_t) ir * (uint64_t) (nc - 1) * sizeof(float));
+    device float * st = (device float *) ((device char *) cell + (uint64_t) i3 * args.cell_nb_seq + (uint64_t) ir * args.cell_nb_ch);
     for (int64_t k = 0; k < nc - 1; ++k) {
         st[k] = sv[k + 1];
     }
@@ -352,7 +401,7 @@ kernel void kernel_convolve_silu_replay_f32(
     }
 }
 
-// fused decode dynamic-tap short-conv: static conv + per-head dynamic taps + residual + scale
+// fused dynamic-tap short-conv for small T (1..8, nc == 4): static conv + per-head dynamic taps + residual + scale
 kernel void kernel_convolve_dyn_decode_f32(
         constant ggml_metal_kargs_conv_dyn_decode & args,
         device const void * past,
@@ -369,38 +418,51 @@ kernel void kernel_convolve_dyn_decode_f32(
     if (ir >= args.ne01) {
         return;
     }
-    const int64_t i3 = tgpig.z;
-    const int64_t nc = args.nc;
-    const int64_t ih = ir / args.head_dim;
+    const int64_t i3    = tgpig.z;
+    const int32_t n_tok = args.n_tok;
+    const int64_t ih    = ir / args.head_dim;
 
-    device const float * p = (device const float *) ((device const char *) past   + (uint64_t) i3 * args.past_nb2 + (uint64_t) ir * args.past_nb1);
-    const        float   v = *(device const float *) ((device const char *) cur    + (uint64_t) i3 * args.cur_nb2  + (uint64_t) ir * args.cur_nb1);
-    device const float * w = (device const float *) ((device const char *) weight + (uint64_t) ir * args.w_nb1);
-    device const float * d = (device const float *) ((device const char *) dyn    + (uint64_t) i3 * args.dyn_nb2  + (uint64_t) ih * args.dyn_nb1);
+    device const float * p       = (device const float *) ((device const char *) past   + (uint64_t) i3 * args.past_nb2 + (uint64_t) ir * args.past_nb1);
+    device const char  * c       = (device const char  *) cur  + (uint64_t) i3 * args.cur_nb2 + (uint64_t) ir * args.cur_nb1;
+    device const float * w       = (device const float *) ((device const char *) weight + (uint64_t) ir * args.w_nb1);
+    device const char  * d_base  = (device const char  *) dyn  + (uint64_t) ih * args.dyn_nb1;
+    device       char  * st_base = (device       char  *) cell + (uint64_t) i3 * args.cell_nb_seq + (uint64_t) ir * args.cell_nb_ch;
 
-    float sv[16];
-    for (int64_t k = 0; k < nc - 1; ++k) {
-        sv[k] = p[k];
+    float s0 = p[0];
+    float s1 = p[1];
+    float s2 = p[2];
+    const float w0 = w[0];
+    const float w1 = w[1];
+    const float w2 = w[2];
+    const float w3 = w[3];
+
+    for (int32_t t = 0; t < n_tok; ++t) {
+        const float s3 = *(device const float *) (c + (uint64_t) t * args.cur_nb0);
+        device const float * d = (device const float *) (d_base + (uint64_t) (i3 * n_tok + t) * args.dyn_nb2);
+
+        // dynamic tap lag k weights window element (3 - k)
+        float sumf = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+        sumf += s3 * d[0];
+        sumf += s2 * d[1];
+        sumf += s1 * d[2];
+        sumf += s0 * d[3];
+
+        const uint64_t off = (uint64_t) ((i3 * n_tok + t) * args.ne01 + ir) * sizeof(float);
+        const float r1 = *(device const float *) ((device const char *) res1 + off);
+        *(device float *) ((device char *) dst + off) = (r1 + sumf) * args.scale;
+
+        s0 = s1;
+        s1 = s2;
+        s2 = s3;
+
+        const int32_t sl = n_tok - 1 - t;
+        if (sl < args.n_slots) {
+            device float * st = (device float *) (st_base + (uint64_t) sl * args.cell_nb_slot);
+            st[0] = s0;
+            st[1] = s1;
+            st[2] = s2;
+        }
     }
-    sv[nc - 1] = v;
-
-    device float * st = (device float *) ((device char *) cell + (uint64_t) i3 * args.cell_nb1 + (uint64_t) ir * (uint64_t) (nc - 1) * sizeof(float));
-    for (int64_t k = 0; k < nc - 1; ++k) {
-        st[k] = sv[k + 1];
-    }
-
-    float sumf = 0.0f;
-    for (int64_t k = 0; k < nc; ++k) {
-        sumf += sv[k] * w[k];
-    }
-    // dynamic tap lag k weights window element (nc - 1 - k)
-    for (int64_t k = 0; k < nc; ++k) {
-        sumf += sv[nc - 1 - k] * d[k];
-    }
-
-    const uint64_t off = (uint64_t) (i3 * args.ne01 + ir) * sizeof(float);
-    const float r1 = *(device const float *) ((device const char *) res1 + off);
-    *(device float *) ((device char *) dst + off) = (r1 + sumf) * args.scale;
 }
 
 // Fused decode variants: apply SiLU to the conv output in-register, so the

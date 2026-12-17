@@ -1209,6 +1209,51 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext(ggml_
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext_w64(ggml_metal_library_t lib, const ggml_tensor * op, int nr0, int r1ptg, bool sw16) {
+    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+    GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+
+    const ggml_type tsrc0 = op->src[0]->type;
+    const ggml_type tsrc1 = op->src[1]->type;
+
+    const int16_t r2 = (int16_t) (ne12 / ne02);
+    const int16_t r3 = (int16_t) (ne13 / ne03);
+    const bool align = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->needs_aligned_loads;
+
+    const char * tname = (tsrc0 == GGML_TYPE_BF16) ? "bf16e" : ggml_type_name(tsrc0);
+
+    char base[256];
+    char name[256];
+    if (sw16) {
+        nr0 = 4;
+        snprintf(base, sizeof(base), "kernel_mul_mv_ext_%s_%s_sw16_r1_%d_w64", tname, ggml_type_name(tsrc1), r1ptg);
+    } else {
+        snprintf(base, sizeof(base), "kernel_mul_mv_ext_%s_%s_r0_%d_r1_%d_w64", tname, ggml_type_name(tsrc1), nr0, r1ptg);
+    }
+    snprintf(name, sizeof(name), "%s_ne12=%d_r2=%d_r3=%d_al=%d", base, ne12, r2, r3, align);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, (int16_t) ne12, FC_MUL_MV + 2);
+        ggml_metal_cv_set_int16(cv, r2,             FC_MUL_MV + 3);
+        ggml_metal_cv_set_int16(cv, r3,             FC_MUL_MV + 4);
+        ggml_metal_cv_set_bool (cv, align,          FC_MUL_MV + 8);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = nr0;
+    res.nr1  = r1ptg;
+    res.nsg  = 1;
+    res.smem = 0;
+
+    return res;
+}
+
 // threadgroups needed to fill the GPU
 // TODO: dedup
 static constexpr int64_t GGML_METAL_MIN_THREADGROUPS = 128;
@@ -2088,6 +2133,48 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q4_K:
             {
+                const bool q4k_sw_al =
+                    simd_width == 64 && props->wave64_decode && tsrc1 == GGML_TYPE_F32 &&
+                    ne00 >= 256 && ne00 % 256 == 0 &&
+                    op->src[0]->nb[0] == ggml_type_size(tsrc0) && op->src[1]->nb[0] == sizeof(float) &&
+                    op->src[0]->nb[1] % 16 == 0 &&
+                    (op->src[0]->ne[2] == 1 || op->src[0]->nb[2] % 16 == 0) &&
+                    (op->src[0]->ne[3] == 1 || op->src[0]->nb[3] % 16 == 0) &&
+                    op->src[1]->nb[1] % 16 == 0 &&
+                    (op->src[1]->ne[2] == 1 || op->src[1]->nb[2] % 16 == 0) &&
+                    (op->src[1]->ne[3] == 1 || op->src[1]->nb[3] % 16 == 0) &&
+                    ((uintptr_t) op->src[0]->data % 16 == 0) &&
+                    ((uintptr_t) op->src[1]->data % 16 == 0) &&
+                    TOSH_ENV("TOSH_MV_Q4K_W64_DISABLE") == nullptr &&
+                    TOSH_ENV("TOSH_MV_W64_DISABLE") == nullptr;
+
+                if (q4k_sw_al) {
+                    nsg = 1;
+                    w64 = true;
+                    if (ne00 <= 512) {
+                        if (ne01 >= 1024) {
+                            nr0    = 8;
+                            suffix = "_sw16r8";
+                        } else {
+                            nr0    = 4;
+                            suffix = "_sw16";
+                        }
+                    } else if (ne01 <= 256) {
+                        nr0    = 1;
+                        suffix = "_fw16r1";
+                    } else if (ne01 <= 1024) {
+                        nr0    = 2;
+                        suffix = "_fw16r2";
+                    } else if (ne01 >= 16384) {
+                        nr0    = 8;
+                        suffix = "_fw16r8";
+                    } else {
+                        nr0    = 4;
+                        suffix = "_fw16r4";
+                    }
+                    break;
+                }
+
                 // small matrices: one simdgroup with 4 rows amortizes the
                 // per-threadgroup setup better than two with 2. Unlike q5_K and q6_K,
                 // 64 lanes do NOT want the four-row path at any size here, so the choice
@@ -2096,11 +2183,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                                          TOSH_ENV("TOSH_MV_Q4K_R4_DISABLE") == nullptr;
                 const bool q4k_small = ne00 <= 2048 || ne01 <= 2048 || q4k_r4_wide;
 
-                // 64 lanes have their own decomposition: sixteen cover a block instead of
-                // eight, which brings the kernel from 246 registers down to 184. It does not
-                // cover the small-matrix case, which still wants one group with four rows.
-                // Sixteen lanes with four rows each: +5.8% over eight lanes. Sixteen lanes
-                // with the inherited rows loses, so the win lives in the crossing of the two.
                 if (simd_width == 64 && !q4k_small && TOSH_ENV("TOSH_MV_Q4K_W64_DISABLE") == nullptr) {
                     nsg    = 1;
                     nr0    = 4;
@@ -2143,6 +2225,48 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q6_K:
             {
+                const bool q6k_sw_al =
+                    simd_width == 64 && props->wave64_decode && tsrc1 == GGML_TYPE_F32 &&
+                    ne00 >= 256 && ne00 % 256 == 0 &&
+                    op->src[0]->nb[0] == ggml_type_size(tsrc0) && op->src[1]->nb[0] == sizeof(float) &&
+                    op->src[0]->nb[1] % 2 == 0 &&
+                    (op->src[0]->ne[2] == 1 || op->src[0]->nb[2] % 2 == 0) &&
+                    (op->src[0]->ne[3] == 1 || op->src[0]->nb[3] % 2 == 0) &&
+                    op->src[1]->nb[1] % 16 == 0 &&
+                    (op->src[1]->ne[2] == 1 || op->src[1]->nb[2] % 16 == 0) &&
+                    (op->src[1]->ne[3] == 1 || op->src[1]->nb[3] % 16 == 0) &&
+                    ((uintptr_t) op->src[0]->data % 2 == 0) &&
+                    ((uintptr_t) op->src[1]->data % 16 == 0) &&
+                    TOSH_ENV("TOSH_MV_Q6K_SW_DISABLE") == nullptr &&
+                    TOSH_ENV("TOSH_MV_W64_DISABLE") == nullptr;
+
+                if (q6k_sw_al) {
+                    nsg = 1;
+                    w64 = true;
+                    if (ne00 <= 512) {
+                        if (ne01 >= 1024) {
+                            nr0    = 8;
+                            suffix = "_sw16r8";
+                        } else {
+                            nr0    = 4;
+                            suffix = "_sw16";
+                        }
+                    } else if (ne01 <= 256) {
+                        nr0    = 1;
+                        suffix = "_fw16r1";
+                    } else if (ne01 <= 1024) {
+                        nr0    = 2;
+                        suffix = "_fw16r2";
+                    } else if (ne01 >= 4096) {
+                        nr0    = 8;
+                        suffix = "_fw16r8";
+                    } else {
+                        nr0    = 4;
+                        suffix = "_fw16r4";
+                    }
+                    break;
+                }
+
                 // 64 lanes want four rows in one group (+16.3% tg); 32 keep the shipped pair
                 if ((simd_width == 64 || TOSH_ENV("TOSH_MV_R8") != nullptr) && TOSH_ENV("TOSH_MV_R8_DISABLE") == nullptr) {
                     nsg = 1;
@@ -3013,6 +3137,34 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } else if (ne00 <= 512) {
                 nr0    = 2;
                 suffix = "_sw32";
+            }
+        }
+        if ((tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q6_K) &&
+            ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->wave64_decode &&
+            tsrc1 == GGML_TYPE_F32 && ne00 >= 256 && ne00 % 256 == 0 &&
+            op->src[0]->nb[0] == ggml_type_size(tsrc0) && op->src[1]->nb[0] == sizeof(float) &&
+            op->src[1]->nb[1] % 16 == 0 &&
+            (op->src[1]->ne[2] == 1 || op->src[1]->nb[2] % 16 == 0) &&
+            ((uintptr_t) op->src[1]->data % 16 == 0) &&
+            TOSH_ENV("TOSH_MVID_QK_SW_DISABLE") == nullptr) {
+            const size_t al0 = (tsrc0 == GGML_TYPE_Q4_K) ? 16 : 2;
+            const bool src0_al =
+                op->src[0]->nb[1] % al0 == 0 &&
+                (op->src[0]->ne[2] == 1 || op->src[0]->nb[2] % al0 == 0) &&
+                ((uintptr_t) op->src[0]->data % al0 == 0);
+            if (src0_al) {
+                if (ne00 <= 512) {
+                    if (ne01 >= 1024) {
+                        nr0    = 8;
+                        suffix = "_sw16r8";
+                    } else {
+                        nr0    = 4;
+                        suffix = "_sw16";
+                    }
+                } else {
+                    nr0    = 4;
+                    suffix = "_fw16r4";
+                }
             }
         }
     }
