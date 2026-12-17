@@ -3551,9 +3551,6 @@ void kernel_mul_mv_iq4_xs_f32_nc_w64_impl(
         }
     }
 
-    uint32_t aux32[2];
-    thread const uint8_t * q8 = (thread const uint8_t *)aux32;
-
     for (int ibl = ix; ibl < nb && ibl < ns01; ibl += NG) {
         FOR_UNROLL (short c = 0; c < NC; c++) {
             device const float4 * y4 = (device const float4 *)yb[c];
@@ -3564,12 +3561,11 @@ void kernel_mul_mv_iq4_xs_f32_nc_w64_impl(
 
         FOR_UNROLL (short row = 0; row < NR0; ++row) {
             device const block_iq4_xs & xb = x[row*ns01 + ibl];
-            device const uint32_t * q4 = (device const uint32_t *)(xb.qs + 16*ib + 4*hl);
-
-            aux32[0] = (q4[0]     ) & 0x0f0f0f0f;
-            aux32[1] = (q4[0] >> 4) & 0x0f0f0f0f;
-            const float4 qf1 = {shmem_f32[q8[0]], shmem_f32[q8[1]], shmem_f32[q8[2]], shmem_f32[q8[3]]};
-            const float4 qf2 = {shmem_f32[q8[4]], shmem_f32[q8[5]], shmem_f32[q8[6]], shmem_f32[q8[7]]};
+            const uint32_t w = *(device const uint32_t *) (xb.qs + 16*ib + 4*hl);
+            const uchar4 lo = as_type<uchar4>( w       & 0x0f0f0f0fu);
+            const uchar4 hi = as_type<uchar4>((w >> 4) & 0x0f0f0f0fu);
+            const float4 qf1 = float4(shmem_f32[lo.x], shmem_f32[lo.y], shmem_f32[lo.z], shmem_f32[lo.w]);
+            const float4 qf2 = float4(shmem_f32[hi.x], shmem_f32[hi.y], shmem_f32[hi.z], shmem_f32[hi.w]);
 
             const int ls = (((xb.scales_l[ib/2] >> 4*(ib%2)) & 0xf) | (((xb.scales_h >> 2*ib) & 3) << 4)) - 32;
             const float dl = (float)xb.d * ls;
@@ -3890,22 +3886,6 @@ kernel void kernel_mul_mv_mxfp4_f32_w64(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
 
     kernel_mul_mv_mxfp4_f32_w64_impl<N_R0_MXFP4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
-}
-
-// UE4M3 scale folded with 2^14 to undo the 2^-14 scale of packed fp16 E2M1 decode
-static inline float ue4m3_to_fp32_s14(uint8_t x) {
-    if (x == 0x7F) {
-        return 0.0f;
-    }
-    const int e = (x >> 3) & 0xF;
-    const int m = x & 0x7;
-    return e == 0 ? m * 32.0f : as_type<float>((uint32_t) (((e + 134) << 23) | (m << 20)));
-}
-
-// decode low nibbles of bytes 0 and 2 of w into fp16 (scaled by 2^-14) without LDS
-static inline float2 e2m1_pk2(uint32_t w) {
-    const uint32_t h = ((w & 0x00080008u) << 12) | ((w & 0x00070007u) << 9);
-    return float2(as_type<half2>(h));
 }
 
 // NVFP4: 64-weight block with 4 UE4M3 scales (16 weights each) and 32 packed bytes (36 bytes total, 4-byte aligned).

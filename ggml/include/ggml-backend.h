@@ -367,6 +367,8 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_shape_slot(ggml_backend_sched_t sched, int slot);
     // Drop the state prepared for one slot, before building a different shape into it.
     GGML_API void                 ggml_backend_sched_reset_shape_slot(ggml_backend_sched_t sched, int slot);
+    // Set the number of cached allocation plans kept by the scheduler's graph allocator.
+    GGML_API void                 ggml_backend_sched_set_max_plans(ggml_backend_sched_t sched, int max_plans);
 
     // Initialize backend buffers from a measure graph
     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);

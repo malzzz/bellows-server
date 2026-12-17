@@ -3531,7 +3531,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         // wave64 validated on GCN/Vega (parity + long-prompt wins); hatch opts out
         (strcmp(metal_simd_width, "32") == 0 ||
          (strcmp(metal_simd_width, "64") == 0 && getenv("TOSH_W64_PREFILL_DISABLE") == nullptr)) &&
-        n_tokens > decomposed_min_tokens && measured_head_size &&
+        q->ne[1] * n_stream > decomposed_min_tokens && measured_head_size &&
         decomposed_kv_ok && !amd_prefill_fa_blocked;
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs) && !amd_prefill_decomposed;
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);

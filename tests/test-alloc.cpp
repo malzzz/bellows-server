@@ -1395,6 +1395,62 @@ static void test_gallocr_multi_plan_cache() {
         auto g_ok = build_chain(2, 16);
         GGML_ASSERT(ggml_gallocr_alloc_graph_n(shared.get(), g_ok.graph, nb2.data(), lb2.data(), nullptr, nullptr));
     }
+
+    // 5. Configurable max_plans (expand to 8, shrink invalidates upper slots, bounds clamped)
+    {
+        dummy_backend b0 = dummy_backend_init(SIZE_MAX);
+        dummy_backend b1 = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[2] = { &b0.buffer_type, &b1.buffer_type };
+        ggml_gallocr_ptr galloc(ggml_gallocr_new_n(bufts, 2));
+
+        // clamp above max (8)
+        ggml_gallocr_set_max_plans(galloc.get(), 99);
+
+        // reserve largest chain first so subsequent reserves never grow the buffer
+        for (int d = 8; d >= 1; --d) {
+            auto r = build_chain(d, 16);
+            std::vector<int> nb(r.graph->n_nodes, 0), lb(r.graph->n_leafs, 0);
+            GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), r.graph, nb.data(), lb.data()));
+        }
+
+        // all 8 topologies must hit without eviction
+        for (int d = 1; d <= 8; ++d) {
+            auto g = build_chain(d, 16);
+            std::vector<int> nb(g.graph->n_nodes, 0), lb(g.graph->n_leafs, 0);
+            GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), g.graph, nb.data(), lb.data(), nullptr, nullptr));
+        }
+
+        // cur_plan is now slot 0 (depth=8); switch to slot 7 (depth=1) then shrink to 3
+        {
+            auto g1 = build_chain(1, 16);
+            std::vector<int> nb(g1.graph->n_nodes, 0), lb(g1.graph->n_leafs, 0);
+            GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), g1.graph, nb.data(), lb.data(), nullptr, nullptr));
+        }
+        ggml_gallocr_set_max_plans(galloc.get(), 3);
+
+        // lower slots 0..2 (depths 8, 7, 6) remain valid; upper slots 3..7 (depths 5..1) are invalidated
+        for (int d = 6; d <= 8; ++d) {
+            auto g = build_chain(d, 16);
+            std::vector<int> nb(g.graph->n_nodes, 0), lb(g.graph->n_leafs, 0);
+            GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), g.graph, nb.data(), lb.data(), nullptr, nullptr));
+        }
+        for (int d = 1; d <= 5; ++d) {
+            auto g = build_chain(d, 16);
+            std::vector<int> nb(g.graph->n_nodes, 0), lb(g.graph->n_leafs, 0);
+            GGML_ASSERT(!ggml_gallocr_alloc_graph_n(galloc.get(), g.graph, nb.data(), lb.data(), nullptr, nullptr));
+        }
+
+        // clamp below 1 to 1: only slot 0 (depth=8) survives
+        ggml_gallocr_set_max_plans(galloc.get(), 0);
+        {
+            auto g8 = build_chain(8, 16);
+            std::vector<int> nb(g8.graph->n_nodes, 0), lb(g8.graph->n_leafs, 0);
+            GGML_ASSERT(ggml_gallocr_alloc_graph_n(galloc.get(), g8.graph, nb.data(), lb.data(), nullptr, nullptr));
+            auto g7 = build_chain(7, 16);
+            std::vector<int> nb7(g7.graph->n_nodes, 0), lb7(g7.graph->n_leafs, 0);
+            GGML_ASSERT(!ggml_gallocr_alloc_graph_n(galloc.get(), g7.graph, nb7.data(), lb7.data(), nullptr, nullptr));
+        }
+    }
 }
 
 static void run(const char * name, void (*f)()) {

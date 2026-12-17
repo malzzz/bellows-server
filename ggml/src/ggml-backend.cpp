@@ -2983,6 +2983,11 @@ void ggml_backend_sched_reset_shape_slot(ggml_backend_sched_t sched, int slot) {
     ggml_gallocr_reset_shape_slot(sched->galloc, slot);
 }
 
+void ggml_backend_sched_set_max_plans(ggml_backend_sched_t sched, int max_plans) {
+    GGML_ASSERT(sched);
+    ggml_gallocr_set_max_plans(sched->galloc, max_plans);
+}
+
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;

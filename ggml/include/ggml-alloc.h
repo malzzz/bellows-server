@@ -53,6 +53,7 @@ GGML_API ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, i
 GGML_API void           ggml_gallocr_share_buffers(ggml_gallocr_t dst, ggml_gallocr_t src);
 GGML_API void           ggml_gallocr_set_shape_slot(ggml_gallocr_t galloc, int slot);
 GGML_API void           ggml_gallocr_reset_shape_slot(ggml_gallocr_t galloc, int slot);
+GGML_API void           ggml_gallocr_set_max_plans(ggml_gallocr_t galloc, int max_plans);
 GGML_API void           ggml_gallocr_free(ggml_gallocr_t galloc);
 
 // pre-allocate buffers from a measure graph - does not allocate or modify the graph

@@ -723,22 +723,29 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                 continue;
             }
 
-            GGML_ASSERT(node.il >= 0);
-
             ggml_backend_t backend_fused = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
             ggml_backend_dev_t device_fused = backend_fused ? ggml_backend_get_device(backend_fused) : nullptr;
 
             // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
             // but is still wrong for cases like --no-kv-offload.
-            ggml_backend_dev_t device_layer = model.dev_layer(node.il);
+            ggml_backend_dev_t device_layer = node.il >= 0 ? model.dev_layer(node.il) : model.dev_output();
 
             if (device_fused != device_layer) {
-                LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
-                        "is assigned to device %s (usually due to missing support)\n",
-                        func, node.il,
-                        device_layer ? ggml_backend_dev_name(device_layer) : "none",
-                        probe.name,
-                        device_fused ? ggml_backend_dev_name(device_fused) : "none");
+                if (node.il >= 0) {
+                    LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
+                            "is assigned to device %s (usually due to missing support)\n",
+                            func, node.il,
+                            device_layer ? ggml_backend_dev_name(device_layer) : "none",
+                            probe.name,
+                            device_fused ? ggml_backend_dev_name(device_fused) : "none");
+                } else {
+                    LLAMA_LOG_WARN("%s: output layer is assigned to device %s but %s "
+                            "is assigned to device %s (usually due to missing support)\n",
+                            func,
+                            device_layer ? ggml_backend_dev_name(device_layer) : "none",
+                            probe.name,
+                            device_fused ? ggml_backend_dev_name(device_fused) : "none");
+                }
                 device_mismatch = true;
                 break;
             }
@@ -965,11 +972,59 @@ void llama_context::sched_reserve() {
         n_input_tensors_tg = this->n_input_tensors;
     }
 
+    const bool qwen4_last_kv_only =
+            model.arch == LLM_ARCH_QWEN4EXP &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+            !model.no_alloc() &&
+            !cparams.embeddings &&
+            !cparams.training &&
+            (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
+            model.hparams.n_layer() > 0 &&
+            !model.hparams.is_recr(model.hparams.n_layer() - 1);
+    const uint32_t qwen4_decomp_min = model.hparams.n_embd_head_k() == 256 ? 512u : 32u;
+    const bool qwen4_crop_split =
+            qwen4_last_kv_only &&
+            n_tokens > 1 &&
+            n_outputs_pp > qwen4_decomp_min &&
+            n_seqs <= qwen4_decomp_min;
+
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
         ggml_cgraph * gf = nullptr;
+        if (qwen4_last_kv_only) {
+            // hold both below-bound and above-bound {tg, pp_kv_only, pp_crop, pp} plans without LRU eviction
+            ggml_backend_sched_set_max_plans(sched.get(), 8);
+
+            // reserve kv-only and cropped-attn above-bound topologies before below-bound caching so any buffer growth settles first
+            std::vector<size_t> buf_sizes(backend_ptrs.size(), 0);
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                buf_sizes[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+            }
+            if (!graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false)) {
+                throw std::runtime_error("failed to allocate compute kv-only pp buffers");
+            }
+            if (qwen4_crop_split) {
+                if (!graph_reserve(n_tokens, n_seqs, n_seqs, mctx.get(), false)) {
+                    throw std::runtime_error("failed to allocate compute cropped pp buffers");
+                }
+            }
+            bool above_grew = false;
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                if (ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) > buf_sizes[i]) {
+                    above_grew = true;
+                    break;
+                }
+            }
+            if (above_grew) {
+                if (!graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false) ||
+                    !graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false) ||
+                    (qwen4_crop_split && !graph_reserve(n_tokens, n_seqs, n_seqs, mctx.get(), false))) {
+                    throw std::runtime_error("failed to re-cache compute above-bound buffers");
+                }
+            }
+        }
         // pre-reserve below-bound tg and pp topologies so crossing top_pools never triggers reallocs;
         // reserve tg before pp so when both share a topology (e.g. rs_replay), pp's larger size_max wins
         bool qsa_below_grew_bufs = false;
@@ -988,8 +1043,10 @@ void llama_context::sched_reserve() {
                                 buf_sizes[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
                             }
                             hyb->set_n_kpool_seq_max(0);
-                            auto * gf_below_tg = cparams.training ? nullptr : graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false);
-                            auto * gf_below_pp = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false);
+                            auto * gf_below_tg   = cparams.training ? nullptr : graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false);
+                            auto * gf_below_kv   = qwen4_last_kv_only ? graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false) : nullptr;
+                            auto * gf_below_crop = qwen4_crop_split   ? graph_reserve(n_tokens, n_seqs, n_seqs, mctx.get(), false) : nullptr;
+                            auto * gf_below_pp   = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false);
                             for (size_t i = 0; i < backend_ptrs.size(); ++i) {
                                 if (ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) > buf_sizes[i]) {
                                     qsa_below_grew_bufs = true;
@@ -997,12 +1054,19 @@ void llama_context::sched_reserve() {
                                 }
                             }
                             if (qsa_below_grew_bufs && !cparams.training && gf_below_tg && gf_below_pp) {
-                                // buffer growth invalidated prior plans; re-cache below_tg then below_pp
+                                // buffer growth invalidated prior plans; re-cache below_tg, below_kv, below_crop, then below_pp
                                 gf_below_tg = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false);
+                                if (qwen4_last_kv_only) {
+                                    gf_below_kv = graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false);
+                                }
+                                if (qwen4_crop_split) {
+                                    gf_below_crop = graph_reserve(n_tokens, n_seqs, n_seqs, mctx.get(), false);
+                                }
                                 gf_below_pp = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false);
                             }
                             hyb->set_n_kpool_seq_max(saved_seq_max);
-                            if ((!cparams.training && !gf_below_tg) || !gf_below_pp) {
+                            if ((!cparams.training && !gf_below_tg) || (qwen4_last_kv_only && !gf_below_kv) ||
+                                (qwen4_crop_split && !gf_below_crop) || !gf_below_pp) {
                                 throw std::runtime_error("failed to allocate compute below-bound buffers");
                             }
                         }
@@ -1010,9 +1074,15 @@ void llama_context::sched_reserve() {
                 }
             }
         }
-        if (qsa_below_grew_bufs && !cparams.training) {
-            if (!graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false)) {
+        if (qsa_below_grew_bufs) {
+            if (!cparams.training && !graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false)) {
                 throw std::runtime_error("failed to allocate compute tg buffers");
+            }
+            if (qwen4_last_kv_only && !graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false)) {
+                throw std::runtime_error("failed to allocate compute kv-only pp buffers");
+            }
+            if (qwen4_crop_split && !graph_reserve(n_tokens, n_seqs, n_seqs, mctx.get(), false)) {
+                throw std::runtime_error("failed to allocate compute cropped pp buffers");
             }
         }
 
@@ -1076,6 +1146,9 @@ void llama_context::sched_reserve() {
             gf_res_alt_active = nullptr;
             sched_alt.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                         max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+            if (qwen4_last_kv_only) {
+                ggml_backend_sched_set_max_plans(sched_alt.get(), 8);
+            }
             ggml_backend_sched_share_compute_buffers(sched_alt.get(), sched.get());
             sched_owner = sched.get();
             shape_slot  = 0;
@@ -3575,7 +3648,7 @@ static void ubatch_prepare_reserve(
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
+    GGML_ASSERT(n_outputs >= 1 || (model.arch == LLM_ARCH_QWEN4EXP && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT));
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs

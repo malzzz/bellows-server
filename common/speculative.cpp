@@ -207,6 +207,8 @@ struct common_speculative_impl {
 
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
+    virtual void set_prompt_end(llama_seq_id /*seq_id*/, llama_pos /*pos_end*/) {}
+
     virtual bool process(const common_batch & batch) = 0;
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
@@ -1018,6 +1020,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
 
+    // non-zero only when every draft layer uses sliding-window attention (safe to skip unreachable prefix chunks)
+    int32_t                swa_window_all = 0;
+    std::vector<llama_pos> seq_prompt_end;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1073,10 +1079,15 @@ protected:
 
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
 
+        seq_prompt_end.assign(n_seq, -1);
+        if (llama_model_is_swa_all(model_dft)) {
+            swa_window_all = llama_model_n_swa(model_dft);
+        }
+
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
-        LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u\n", __func__,
-                block_size, mask_token_id, target_layer_ids_n);
+        LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u, swa_window_all=%d\n", __func__,
+                block_size, mask_token_id, target_layer_ids_n, swa_window_all);
     }
 
     void init(const dflash_options & opt) {
@@ -1151,6 +1162,7 @@ protected:
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+    virtual void flush_context_features() {}
 
     // false while seq_id is backed off and not due for a probe: it skips this draft
     bool backoff_allows(llama_seq_id seq_id) {
@@ -1202,10 +1214,18 @@ public:
         backend_chains.clear();
     }
 
+    void set_prompt_end(llama_seq_id seq_id, llama_pos pos_end) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            seq_prompt_end[seq_id] = pos_end;
+        }
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+
+        seq_prompt_end[seq_id] = -1;
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -1269,8 +1289,26 @@ public:
                 continue;
             }
 
+            const llama_pos pos_last = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+            llama_pos target_end = pos_last;
+            if (seq_prompt_end[seq_id] > target_end) {
+                target_end = seq_prompt_end[seq_id];
+            }
+            const int32_t   swa_margin      = std::max<int32_t>(64, block_size + 1);
+            const llama_pos pos_skip_before = swa_window_all > 0 ? target_end - (swa_window_all + swa_margin) : -1;
+
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+
+                if (pos_skip_before > 0) {
+                    llama_pos pos_chunk_max = batch_in.tokens[i_batch_beg[seq_id] + offset].pos[0];
+                    for (int32_t i = 1; i < n_chunk; ++i) {
+                        pos_chunk_max = std::max(pos_chunk_max, batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0]);
+                    }
+                    if (pos_chunk_max < pos_skip_before) {
+                        continue;
+                    }
+                }
 
                 if (use_dev_features) {
                     // the features are the target batch rows in the target's device buffer
@@ -1282,6 +1320,7 @@ public:
                         batch_inject.add_embd_row(row, pos_arr, seq_id, false);
                     }
 
+                    flush_context_features();
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                     if (rc != 0) {
                         LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
@@ -1294,6 +1333,7 @@ public:
 
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
+                flush_context_features();
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
                     const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
@@ -1321,6 +1361,10 @@ public:
                 }
                 store_context_features(seq_id, n_chunk);
             }
+
+            if (seq_prompt_end[seq_id] >= 0 && pos_last >= seq_prompt_end[seq_id]) {
+                seq_prompt_end[seq_id] = -1;
+            }
         }
 
         return true;
@@ -1341,12 +1385,17 @@ public:
             if (!dp.drafting || !backoff_allows(seq_id)) {
                 continue;
             }
+            seq_prompt_end[seq_id] = -1;
+
+            const int32_t n_draft = draft_len(dp);
+            if (n_draft <= 0) {
+                continue;
+            }
 
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = draft_len(dp);
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1436,8 +1485,16 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<float>     ctx_embd;
     std::vector<llama_pos> ctx_pos;
 
+    // deferred h_nextn readback so inject overlaps with target CPU sampling
+    struct pending_ctx_row {
+        int32_t   row;
+        llama_pos pos;
+    };
+    llama_seq_id                 pending_seq = -1;
+    std::vector<pending_ctx_row> pending_rows;
+
     // per-token state of the block tokens, n_embd_dec wide: the context state on the anchor row, [uniform | 1/temp] on the draft rows, see llama_batch_ext_select_n_embd_state
-    // with probabilistic drafting the graph draws each block token from it and returns [token, k, ids, probs] in h_nextn
+    // with markov context the graph outputs drafted tokens (and candidate distributions when sampled) in h_nextn
     std::vector<float>        block_state;
     std::vector<std::mt19937> draw_rng;
     std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
@@ -1480,10 +1537,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
 
         // anchor-first DSpark yields a full block_size draft tokens
-        // the context state is read back from h_nextn at every injected row
+        // when has_markov_context is set, drafts are read from h_nextn directly without backend sampling or logits
         init({
             /* .n_draft_max      = */ sample_from_anchor ? block_size : block_size - 1,
-            /* .backend_sampling = */ true,
+            /* .backend_sampling = */ !has_markov_context,
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
@@ -1491,23 +1548,35 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
 protected:
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
-        if (!has_markov_context) {
+        if (!has_markov_context || n_chunk <= 0) {
             return;
         }
-        const float * state = llama_get_embeddings_nextn(params.ctx_dft);
-        if (!state) {
-            return;
-        }
+        GGML_ASSERT(pending_rows.empty());
+        pending_seq = seq_id;
         const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
         for (int32_t i = 0; i < n_chunk; ++i) {
             const llama_pos pos = batch_inject.tokens[i].pos[0];
             if (pos < pos_min) {
                 continue;
             }
-            const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
-            std::memcpy(ctx_embd.data() + slot * (size_t) n_embd_dec, state + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
-            ctx_pos[slot] = pos;
+            pending_rows.push_back({ i, pos });
         }
+    }
+
+    void flush_context_features() override {
+        if (!has_markov_context || pending_rows.empty()) {
+            return;
+        }
+        const float * state = llama_get_embeddings_nextn(params.ctx_dft);
+        if (state) {
+            for (const auto & item : pending_rows) {
+                const size_t slot = (size_t) pending_seq * ctx_rows + (size_t) item.pos % ctx_rows;
+                std::memcpy(ctx_embd.data() + slot * (size_t) n_embd_dec, state + (size_t) item.row * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
+                ctx_pos[slot] = item.pos;
+            }
+        }
+        pending_rows.clear();
+        pending_seq = -1;
     }
 
     // context state of the token before the block, nullptr if it was not injected
@@ -1521,6 +1590,8 @@ protected:
 
 public:
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        flush_context_features();
+
         // the markov context draws: reseed per request rather than per round, or two identical requests differ
         if (has_markov_context && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             draw_seed[seq_id] = -1;
@@ -1530,6 +1601,8 @@ public:
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        flush_context_features();
+
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -1547,6 +1620,12 @@ public:
             if (!dp.drafting) {
                 continue;
             }
+            seq_prompt_end[seq_id] = -1;
+
+            const int32_t n_draft = draft_len(dp);
+            if (n_draft <= 0) {
+                continue;
+            }
 
             // the Markov head reads the context state of the token before the block, no draft without it
             const float * state = has_markov_context ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
@@ -1562,11 +1641,12 @@ public:
                 draw_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
             }
 
-            common_sampler_reset(smpls[seq_id].get());
+            if (!has_markov_context) {
+                common_sampler_reset(smpls[seq_id].get());
+            }
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = draft_len(dp);
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
@@ -1578,7 +1658,7 @@ public:
             n_block    [seq_id] = n_block_tokens;
             n_last_draft[seq_id] = n_draft;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !has_markov_context);
                 if (state) {
                     // reserved up front, so the views of the earlier tokens stay valid
                     GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
@@ -1626,25 +1706,29 @@ public:
             // bonus-anchor drafts read the mask positions only, like DFlash
             const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
 
-            if (sampled[seq_id]) {
-                // the tokens the graph drew, and the distribution q each one was drawn from
+            if (has_markov_context) {
+                // the tokens the graph drew (and candidate distributions q when sampled)
                 const float * draws = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                     const float * row = draws + (size_t) (beg + i) * n_embd_dec;
-                    const int32_t n_cand = (int32_t) row[1];
+                    if (sampled[seq_id]) {
+                        const int32_t n_cand = (int32_t) row[1];
 
-                    auto & q = dp.result_q->emplace_back();
-                    q.reserve(n_cand);
-                    for (int32_t k = 0; k < n_cand; ++k) {
-                        const float p = row[2 + n_cand + k];
-                        q.push_back({ (llama_token) row[2 + k], std::log(p), p });
+                        auto & q = dp.result_q->emplace_back();
+                        q.reserve(n_cand);
+                        for (int32_t k = 0; k < n_cand; ++k) {
+                            const float p = row[2 + n_cand + k];
+                            q.push_back({ (llama_token) row[2 + k], std::log(p), p });
+                        }
                     }
                     result.push_back((llama_token) row[0]);
                 }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
-                    dp.result_q->clear();
+                    if (sampled[seq_id]) {
+                        dp.result_q->clear();
+                    }
                 }
                 continue;
             }
@@ -1730,12 +1814,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             if (!dp.drafting || !backoff_allows(seq_id)) {
                 continue;
             }
+            seq_prompt_end[seq_id] = -1;
+
+            const int32_t n_draft = draft_len(dp);
+            if (n_draft <= 0) {
+                continue;
+            }
 
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = draft_len(dp);
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1910,6 +1999,12 @@ public:
             if (!dp.drafting || !backoff_allows(seq_id)) {
                 continue;
             }
+            seq_prompt_end[seq_id] = -1;
+
+            const int32_t n_draft = draft_len(dp);
+            if (n_draft <= 0) {
+                continue;
+            }
 
             common_sampler_reset(smpls[seq_id].get());
 
@@ -1917,7 +2012,7 @@ public:
 
             // the scorer reads a full block
             i_block_beg[seq_id] = batch.size();
-            n_last_draft[seq_id] = draft_len(dp);
+            n_last_draft[seq_id] = n_draft;
             for (int32_t i = 0; i < block_size; ++i) {
                 const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
                 // For LiliCorr drafting batch, set state embeddings for use in the associated transformer head.
@@ -4097,6 +4192,16 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
+    }
+}
+
+void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->set_prompt_end(seq_id, pos_end);
     }
 }
 

@@ -477,7 +477,8 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
-#define GGML_GALLOCR_MAX_PLANS 4
+#define GGML_GALLOCR_DEFAULT_PLANS 4
+#define GGML_GALLOCR_MAX_PLANS     8
 
 struct ggml_gallocr_plan {
     struct node_alloc * node_allocs; // [n_nodes_cap]
@@ -506,6 +507,7 @@ struct ggml_gallocr {
     struct hash_node * hash_values; // [hash_set.size]
 
     struct ggml_gallocr_plan plans[GGML_GALLOCR_MAX_PLANS];
+    int max_plans;
     int cur_plan;
     uint64_t plan_clock;
 
@@ -550,6 +552,22 @@ void ggml_gallocr_reset_shape_slot(ggml_gallocr_t galloc, int slot) {
     ggml_gallocr_shape_slot(galloc, slot, true);
 }
 
+void ggml_gallocr_set_max_plans(ggml_gallocr_t galloc, int max_plans) {
+    GGML_ASSERT(galloc != NULL);
+    if (max_plans < 1) {
+        max_plans = 1;
+    } else if (max_plans > GGML_GALLOCR_MAX_PLANS) {
+        max_plans = GGML_GALLOCR_MAX_PLANS;
+    }
+    for (int p = max_plans; p < GGML_GALLOCR_MAX_PLANS; p++) {
+        galloc->plans[p].valid = false;
+    }
+    if (galloc->cur_plan >= max_plans) {
+        galloc->cur_plan = 0;
+    }
+    galloc->max_plans = max_plans;
+}
+
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
     ggml_gallocr_t galloc = (ggml_gallocr_t)calloc(1, sizeof(struct ggml_gallocr));
     GGML_ASSERT(galloc != NULL);
@@ -582,6 +600,7 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
         }
     }
     galloc->n_buffers = n_bufs;
+    galloc->max_plans = GGML_GALLOCR_DEFAULT_PLANS;
 
     return galloc;
 }
@@ -1072,7 +1091,7 @@ static bool ggml_gallocr_reserve_n_impl(
                 galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
-                    for (int p = 0; p < GGML_GALLOCR_MAX_PLANS; p++) {
+                    for (int p = 0; p < galloc->max_plans; p++) {
                         galloc->plans[p].valid = false;
                     }
                     return false;
@@ -1082,7 +1101,7 @@ static bool ggml_gallocr_reserve_n_impl(
     }
 
     if (any_realloc) {
-        for (int p = 0; p < GGML_GALLOCR_MAX_PLANS; p++) {
+        for (int p = 0; p < galloc->max_plans; p++) {
             galloc->plans[p].valid = false;
         }
     }
@@ -1090,7 +1109,7 @@ static bool ggml_gallocr_reserve_n_impl(
     // pick a plan slot: update matching topology in-place, else fill free or LRU slot
     int slot = -1;
     const bool has_buf_ids = node_buffer_ids != NULL && leaf_buffer_ids != NULL;
-    for (int p = 0; p < GGML_GALLOCR_MAX_PLANS; p++) {
+    for (int p = 0; p < galloc->max_plans; p++) {
         if (galloc->plans[p].valid &&
             galloc->plans[p].n_nodes == graph->n_nodes &&
             galloc->plans[p].n_leafs == graph->n_leafs &&
@@ -1102,7 +1121,7 @@ static bool ggml_gallocr_reserve_n_impl(
         }
     }
     if (slot < 0) {
-        for (int p = 0; p < GGML_GALLOCR_MAX_PLANS; p++) {
+        for (int p = 0; p < galloc->max_plans; p++) {
             if (!galloc->plans[p].valid) {
                 slot = p;
                 break;
@@ -1111,7 +1130,7 @@ static bool ggml_gallocr_reserve_n_impl(
     }
     if (slot < 0) {
         slot = 0;
-        for (int p = 1; p < GGML_GALLOCR_MAX_PLANS; p++) {
+        for (int p = 1; p < galloc->max_plans; p++) {
             if (galloc->plans[p].last_used < galloc->plans[slot].last_used) {
                 slot = p;
             }
@@ -1343,7 +1362,7 @@ bool ggml_gallocr_alloc_graph_n(
         ggml_gallocr_plan_switch_cb on_plan_switch,
         void * user_data) {
     bool any_valid = false;
-    for (int p = 0; p < GGML_GALLOCR_MAX_PLANS; p++) {
+    for (int p = 0; p < galloc->max_plans; p++) {
         if (galloc->plans[p].valid) {
             any_valid = true;
             break;
@@ -1357,7 +1376,7 @@ bool ggml_gallocr_alloc_graph_n(
         if (!ggml_gallocr_plan_needs_realloc(galloc, &galloc->plans[galloc->cur_plan], graph, topo_hash, node_buffer_ids, leaf_buffer_ids)) {
             slot = galloc->cur_plan;
         } else {
-            for (int p = 0; p < GGML_GALLOCR_MAX_PLANS; p++) {
+            for (int p = 0; p < galloc->max_plans; p++) {
                 if (p == galloc->cur_plan) {
                     continue;
                 }

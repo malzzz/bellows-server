@@ -544,21 +544,26 @@ void dequantize_mxfp4_t4(device const block_mxfp4 * xb, short il, thread type4 &
 // the 16 weights of a sub-block are the low nibbles of its 8 bytes followed by the high nibbles
 template <typename type4x4>
 void dequantize_nvfp4(device const block_nvfp4 * xb, short il, thread type4x4 & reg) {
-    device const uint8_t * q = (device const uint8_t *)xb->qs + 8*(int)il;
+    device const uint32_t * q32 = (device const uint32_t *) (xb->qs + 8*(int)il);
+    const uint32_t w0 = q32[0];
+    const uint32_t w1 = q32[1];
 
-    const float d = ue4m3_to_fp32(xb->d[(int) il]);
+    const float d = ue4m3_to_fp32_s14(xb->d[(int) il]);
+
+    const float2 a0 = e2m1_pk2(w0      ) * d;
+    const float2 b0 = e2m1_pk2(w0 >>  8) * d;
+    const float2 a1 = e2m1_pk2(w1      ) * d;
+    const float2 b1 = e2m1_pk2(w1 >>  8) * d;
+    const float2 c0 = e2m1_pk2(w0 >>  4) * d;
+    const float2 d0 = e2m1_pk2(w0 >> 12) * d;
+    const float2 c1 = e2m1_pk2(w1 >>  4) * d;
+    const float2 d1 = e2m1_pk2(w1 >> 12) * d;
 
     float4x4 reg_f;
-
-    for (int i = 0; i < 4; ++i) {
-        device const uint8_t * qb = q + 4*(i % 2);
-        const uint8_t shr = i < 2 ? 0 : 4;
-
-        reg_f[i][0] = d * kvalues_mxfp4_f[(qb[0] >> shr) & 0x0F];
-        reg_f[i][1] = d * kvalues_mxfp4_f[(qb[1] >> shr) & 0x0F];
-        reg_f[i][2] = d * kvalues_mxfp4_f[(qb[2] >> shr) & 0x0F];
-        reg_f[i][3] = d * kvalues_mxfp4_f[(qb[3] >> shr) & 0x0F];
-    }
+    reg_f[0] = float4(a0.x, b0.x, a0.y, b0.y);
+    reg_f[1] = float4(a1.x, b1.x, a1.y, b1.y);
+    reg_f[2] = float4(c0.x, d0.x, c0.y, d0.y);
+    reg_f[3] = float4(c1.x, d1.x, c1.y, d1.y);
 
     reg = (type4x4) reg_f;
 }
@@ -570,29 +575,22 @@ void dequantize_nvfp4_s6(device const block_nvfp4 * xb, short il, thread type4x4
     const uint32_t w0 = q32[0];
     const uint32_t w1 = q32[1];
 
-    const float d = ue4m3_to_fp32(xb->d[(int) il]) * 0.015625f;
+    const float d = ue4m3_to_fp32_s8(xb->d[(int) il]);
+
+    const float2 a0 = e2m1_pk2(w0      ) * d;
+    const float2 b0 = e2m1_pk2(w0 >>  8) * d;
+    const float2 a1 = e2m1_pk2(w1      ) * d;
+    const float2 b1 = e2m1_pk2(w1 >>  8) * d;
+    const float2 c0 = e2m1_pk2(w0 >>  4) * d;
+    const float2 d0 = e2m1_pk2(w0 >> 12) * d;
+    const float2 c1 = e2m1_pk2(w1 >>  4) * d;
+    const float2 d1 = e2m1_pk2(w1 >> 12) * d;
 
     float4x4 reg_f;
-
-    reg_f[0][0] = d * kvalues_mxfp4_f[(w0      ) & 0x0F];
-    reg_f[0][1] = d * kvalues_mxfp4_f[(w0 >>  8) & 0x0F];
-    reg_f[0][2] = d * kvalues_mxfp4_f[(w0 >> 16) & 0x0F];
-    reg_f[0][3] = d * kvalues_mxfp4_f[(w0 >> 24) & 0x0F];
-
-    reg_f[1][0] = d * kvalues_mxfp4_f[(w1      ) & 0x0F];
-    reg_f[1][1] = d * kvalues_mxfp4_f[(w1 >>  8) & 0x0F];
-    reg_f[1][2] = d * kvalues_mxfp4_f[(w1 >> 16) & 0x0F];
-    reg_f[1][3] = d * kvalues_mxfp4_f[(w1 >> 24) & 0x0F];
-
-    reg_f[2][0] = d * kvalues_mxfp4_f[(w0 >>  4) & 0x0F];
-    reg_f[2][1] = d * kvalues_mxfp4_f[(w0 >> 12) & 0x0F];
-    reg_f[2][2] = d * kvalues_mxfp4_f[(w0 >> 20) & 0x0F];
-    reg_f[2][3] = d * kvalues_mxfp4_f[(w0 >> 28) & 0x0F];
-
-    reg_f[3][0] = d * kvalues_mxfp4_f[(w1 >>  4) & 0x0F];
-    reg_f[3][1] = d * kvalues_mxfp4_f[(w1 >> 12) & 0x0F];
-    reg_f[3][2] = d * kvalues_mxfp4_f[(w1 >> 20) & 0x0F];
-    reg_f[3][3] = d * kvalues_mxfp4_f[(w1 >> 28) & 0x0F];
+    reg_f[0] = float4(a0.x, b0.x, a0.y, b0.y);
+    reg_f[1] = float4(a1.x, b1.x, a1.y, b1.y);
+    reg_f[2] = float4(c0.x, d0.x, c0.y, d0.y);
+    reg_f[3] = float4(c1.x, d1.x, c1.y, d1.y);
 
     reg = (type4x4) reg_f;
 }
@@ -602,15 +600,14 @@ void dequantize_nvfp4_t4(device const block_nvfp4 * xb, short il, thread type4 &
     const short s   = il/4; // sub-block
     const short il4 = il%4; // 4-weight chunk within the sub-block
 
-    device const uint8_t * q = (device const uint8_t *)xb->qs + 8*(int)s + 4*((int)il4 % 2);
+    const uint32_t w   = *(device const uint32_t *) (xb->qs + 8*(int)s + 4*((int)il4 % 2));
+    const uint     shr = il4 >= 2 ? 4u : 0u;
+    const float    d   = ue4m3_to_fp32_s14(xb->d[(int) s]);
 
-    const float d = ue4m3_to_fp32(xb->d[(int) s]);
-    const uint8_t shr = il4 >= 2 ? 4 : 0;
+    const float2 a = e2m1_pk2(w >> shr) * d;
+    const float2 b = e2m1_pk2(w >> (shr + 8u)) * d;
 
-    reg[0] = d * kvalues_mxfp4_f[(q[0] >> shr) & 0x0F];
-    reg[1] = d * kvalues_mxfp4_f[(q[1] >> shr) & 0x0F];
-    reg[2] = d * kvalues_mxfp4_f[(q[2] >> shr) & 0x0F];
-    reg[3] = d * kvalues_mxfp4_f[(q[3] >> shr) & 0x0F];
+    reg = (type4) float4(a.x, b.x, a.y, b.y);
 }
 
 template <typename type4x4>
@@ -1220,14 +1217,13 @@ template <typename type4x4>
 void dequantize_iq4_nl(device const block_iq4_nl * xb, short il, thread type4x4 & reg) {
     device const uint16_t * q4 = (device const uint16_t *)xb->qs;
     const float d = xb->d;
-    uint32_t aux32;
-    thread const uint8_t * q8 = (thread const uint8_t *)&aux32;
     for (int i = 0; i < 4; ++i) {
-        aux32 = ((q4[2*i] | (q4[2*i+1] << 16)) >> 4*il) & 0x0f0f0f0f;
-        reg[i][0] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[0]]);
-        reg[i][1] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[1]]);
-        reg[i][2] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[2]]);
-        reg[i][3] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[3]]);
+        const uint32_t aux32 = (((uint32_t) q4[2*i] | ((uint32_t) q4[2*i+1] << 16)) >> 4*il) & 0x0f0f0f0f;
+        const uchar4 q8 = as_type<uchar4>(aux32);
+        reg[i][0] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8.x]);
+        reg[i][1] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8.y]);
+        reg[i][2] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8.z]);
+        reg[i][3] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8.w]);
     }
 }
 
@@ -1235,13 +1231,12 @@ template <typename type4>
 void dequantize_iq4_nl_t4(device const block_iq4_nl * xb, short il, thread type4 & reg) {
     device const uint16_t * q4 = (device const uint16_t *)xb->qs;
     const float d = xb->d;
-    uint32_t aux32;
-    thread const uint8_t * q8 = (thread const uint8_t *)&aux32;
-    aux32 = ((q4[2*(il%4)] | (q4[2*(il%4)+1] << 16)) >> 4*(il/4)) & 0x0f0f0f0f;
-    reg[0] = d * kvalues_iq4nl_f[q8[0]];
-    reg[1] = d * kvalues_iq4nl_f[q8[1]];
-    reg[2] = d * kvalues_iq4nl_f[q8[2]];
-    reg[3] = d * kvalues_iq4nl_f[q8[3]];
+    const uint32_t aux32 = (((uint32_t) q4[2*(il%4)] | ((uint32_t) q4[2*(il%4)+1] << 16)) >> 4*(il/4)) & 0x0f0f0f0f;
+    const uchar4 q8 = as_type<uchar4>(aux32);
+    reg[0] = d * kvalues_iq4nl_f[q8.x];
+    reg[1] = d * kvalues_iq4nl_f[q8.y];
+    reg[2] = d * kvalues_iq4nl_f[q8.z];
+    reg[3] = d * kvalues_iq4nl_f[q8.w];
 }
 
 template <typename type4x4>
@@ -1253,14 +1248,13 @@ void dequantize_iq4_xs(device const block_iq4_xs * xb, short il, thread type4x4 
     device const uint32_t * q4 = (device const uint32_t *)xb->qs + 4*ib32;
     const int ls = ((xb->scales_l[ib32/2] >> 4*(ib32%2)) & 0xf) | (((xb->scales_h >> 2*ib32) & 3) << 4);
     const float d = (float)xb->d * (ls - 32);
-    uint32_t aux32;
-    thread const uint8_t * q8 = (thread const uint8_t *)&aux32;
     for (int i = 0; i < 4; ++i) {
-        aux32 = (q4[i] >> 4*il) & 0x0f0f0f0f;
-        reg[i][0] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[0]]);
-        reg[i][1] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[1]]);
-        reg[i][2] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[2]]);
-        reg[i][3] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[3]]);
+        const uint32_t aux32 = (q4[i] >> 4*il) & 0x0f0f0f0f;
+        const uchar4 q8 = as_type<uchar4>(aux32);
+        reg[i][0] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8.x]);
+        reg[i][1] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8.y]);
+        reg[i][2] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8.z]);
+        reg[i][3] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8.w]);
     }
 }
 

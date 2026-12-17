@@ -106,6 +106,36 @@ static inline float ue4m3_to_fp32(uint8_t x) {
     return e == 0 ? m*(1.0f/512.0f) : as_type<float>((uint32_t) (((e + 120) << 23) | (m << 20)));
 }
 
+// UE4M3 scale folded with 2^14 to undo the 2^-14 scale of packed fp16 E2M1 decode
+static inline float ue4m3_to_fp32_s14(uint8_t x) {
+    if (x == 0x7F) {
+        return 0.0f;
+    }
+
+    const int e = (x >> 3) & 0xF;
+    const int m = x & 0x7;
+
+    return e == 0 ? m * 32.0f : as_type<float>((uint32_t) (((e + 134) << 23) | (m << 20)));
+}
+
+// UE4M3 scale folded with 2^8 (2^14 * 2^-6) for prescaled NVFP4 GEMM tiles
+static inline float ue4m3_to_fp32_s8(uint8_t x) {
+    if (x == 0x7F) {
+        return 0.0f;
+    }
+
+    const int e = (x >> 3) & 0xF;
+    const int m = x & 0x7;
+
+    return e == 0 ? m * 0.5f : as_type<float>((uint32_t) (((e + 128) << 23) | (m << 20)));
+}
+
+// decode low nibbles of bytes 0 and 2 of w into fp16 (scaled by 2^-14) without LDS
+static inline float2 e2m1_pk2(uint32_t w) {
+    const uint32_t h = ((w & 0x00080008u) << 12) | ((w & 0x00070007u) << 9);
+    return float2(as_type<half2>(h));
+}
+
 // OCP FP8 E4M3: signed, 4 exponent bits with bias 7, 3 mantissa bits
 static inline float f8_e4m3_to_fp32(uint8_t x) {
     const uint8_t ax = x & 0x7F;

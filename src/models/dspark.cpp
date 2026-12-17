@@ -253,6 +253,41 @@ static bool dspark_can_crop_anchor(const llm_graph_context & g, const llama_mode
     return block_drafts > 1 && block_drafts <= block_size;
 }
 
+static bool dspark_has_sampled(const llama_ubatch & ubatch, int64_t n_embd, int64_t block_drafts, int64_t i_draft_beg) {
+    if (!ubatch.embd_state || block_drafts <= i_draft_beg || ubatch.n_seqs_unq == 0) {
+        return false;
+    }
+    const int64_t n_blocks = ubatch.n_seqs_unq;
+    if ((int64_t) ubatch.n_tokens != block_drafts * n_blocks) {
+        return false;
+    }
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        const float * row = ubatch.embd_state + (size_t) (b * block_drafts + i_draft_beg) * (size_t) n_embd;
+        if (row[1] > 0.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct llm_graph_input_dspark_mode : public llm_graph_input_i {
+    llm_graph_input_dspark_mode(int64_t n_embd, int64_t block_drafts, int64_t i_draft_beg, bool sampled, bool want_logits) :
+        n_embd(n_embd), block_drafts(block_drafts), i_draft_beg(i_draft_beg), sampled(sampled), want_logits(want_logits) {}
+
+    void set_input(const llama_ubatch * /*ubatch*/) override {}
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return want_logits == (params.n_outputs > 0) &&
+               sampled == dspark_has_sampled(params.ubatch, n_embd, block_drafts, i_draft_beg);
+    }
+
+    int64_t n_embd;
+    int64_t block_drafts;
+    int64_t i_draft_beg;
+    bool    sampled;
+    bool    want_logits;
+};
+
 // softcap_after_bias: softcap(base + bias) instead of leaving the logits uncapped
 static void build_dspark_markov_head(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden = nullptr,
         ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false, bool anchor_cropped = false) {
@@ -301,14 +336,20 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     const size_t base_stride  = (size_t) base_drafts  * base->nb[1];
 
     ggml_tensor * prev = ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0);
-    prev = ggml_cont_1d(ctx0, prev, n_blocks);
+    prev = n_blocks == 1 ? ggml_reshape_1d(ctx0, prev, 1) : ggml_cont_1d(ctx0, prev, n_blocks);
 
     const int64_t n_embd = g.hparams.n_embd;
+    const bool want_logits = !rnn_state || g.n_outputs > 0;
+    const bool has_sampled = rnn_state != nullptr && dspark_has_sampled(g.ubatch, n_embd, block_drafts, i_draft_beg);
+    if (rnn_state) {
+        res->add_input(std::make_unique<llm_graph_input_dspark_mode>(n_embd, block_drafts, i_draft_beg, has_sampled, want_logits));
+    }
 
     // n_rows values from offset off of the state at block position i, [n_rows, n_blocks]
     const auto state_rows = [&](int64_t n_rows, int64_t off, int64_t i) {
-        return ggml_cont(ctx0, ggml_view_2d(ctx0, rnn_state, n_rows, n_blocks, (size_t) block_drafts * rnn_state->nb[1],
-                i*rnn_state->nb[1] + off*ggml_element_size(rnn_state)));
+        ggml_tensor * v = ggml_view_2d(ctx0, rnn_state, n_rows, n_blocks, (size_t) block_drafts * rnn_state->nb[1],
+                i*rnn_state->nb[1] + off*ggml_element_size(rnn_state));
+        return ggml_is_contiguous(v) ? v : ggml_cont(ctx0, v);
     };
 
     ggml_tensor * f_rnn     = nullptr; // [n_embd, n_blocks]
@@ -318,7 +359,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         // the anchor row holds f_rnn, so it cannot be a draft row
         GGML_ASSERT(!has_conf && !sample_from_anchor && rnn_state->ne[0] == n_embd);
         f_rnn = state_rows(n_embd, 0, 0);
-        if (block_drafts > i_draft_beg) {
+        if (has_sampled && block_drafts > i_draft_beg) {
             inv_temp  = state_rows(1, 1, i_draft_beg);
             is_greedy = ggml_scale_bias(ctx0, ggml_step(ctx0, inv_temp), -1.0f, 1.0f);
         }
@@ -328,8 +369,10 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     const int64_t n_cand = std::min<int64_t>(64, n_vocab);
     GGML_ASSERT(!rnn_state || 2 + 2*n_cand <= n_embd);
 
+    const float softcap = softcap_after_bias ? g.hparams.f_final_logit_softcapping : 0.0f;
+
     // draw the token of block position i from softmax(top_k(col) * inv_temp), like the backend dist sampler
-    // returns [n_embd, n_blocks] packed rows [token, n_cand, ids, probs] and sets the next prev
+    // returns compact [2 + 2*n_cand, n_blocks] rows [token, n_cand, ids, probs] and sets the next prev
     const auto draw = [&](ggml_tensor * col, int64_t i, ggml_tensor *& next) {
         ggml_tensor * ids   = ggml_top_k(ctx0, col, n_cand); // [n_cand, n_blocks], unordered
         ggml_tensor * vals  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, col, 1, n_vocab, n_blocks), ids), n_cand, n_blocks);
@@ -338,6 +381,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         ggml_tensor * order = ggml_argsort(ctx0, vals, GGML_SORT_ORDER_DESC);
         ids  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids,  1, n_cand, n_blocks), order), n_cand, n_blocks);
         vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, vals, 1, n_cand, n_blocks), order), n_cand, n_blocks);
+
+        // softcap is strictly monotonic, so applying it after top-k preserves exact order and values
+        if (softcap > 0.0f) {
+            vals = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, vals, 1.0f/softcap)), softcap);
+        }
 
         ggml_tensor * probs = ggml_soft_max(ctx0, ggml_mul(ctx0, vals, inv_temp));
 
@@ -358,27 +406,23 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         next = ggml_cast(ctx0, ggml_reshape_1d(ctx0, tok, n_blocks), GGML_TYPE_I32);
 
         ggml_tensor * k_col = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_blocks), (float) n_cand);
-        ggml_tensor * row   = ggml_concat(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, tok, k_col, 0), ids_f, 0), probs, 0);
-        return ggml_pad(ctx0, row, n_embd - row->ne[0], 0, 0, 0);
+        return ggml_concat(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, tok, k_col, 0), ids_f, 0), probs, 0);
     };
-
-    const float softcap = softcap_after_bias ? g.hparams.f_final_logit_softcapping : 0.0f;
 
     ggml_tensor * cat      = nullptr;
     ggml_tensor * cat_conf = nullptr;
     ggml_tensor * cat_draw = nullptr;
 
     if (!sample_from_anchor) {
-        // bonus anchor slot: unread by caller; reuse row 0 of base to stay on the same backend
-        cat = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0);
-        if (!ggml_is_contiguous(cat)) {
-            cat = ggml_cont(ctx0, cat);
+        if (want_logits) {
+            // bonus anchor slot: unread by caller; reuse row 0 of base to stay on the same backend
+            cat = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0);
+            if (!ggml_is_contiguous(cat)) {
+                cat = ggml_cont(ctx0, cat);
+            }
         }
         if (has_conf) {
             cat_conf = ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0));
-        }
-        if (rnn_state) {
-            cat_draw = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f);
         }
     }
 
@@ -398,14 +442,18 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
             ggml_tensor * hidden_i = ggml_view_2d(ctx0, hidden, hidden->ne[0], n_blocks,
                                                   (size_t) block_drafts * hidden->nb[1], i*hidden->nb[1]);
-            ggml_tensor * joint = ggml_concat(ctx0, ggml_concat(ctx0, state, w1_prev, 0), ggml_cont(ctx0, hidden_i), 0);
+            if (!ggml_is_contiguous(hidden_i)) {
+                hidden_i = ggml_cont(ctx0, hidden_i);
+            }
+            ggml_tensor * joint = ggml_concat(ctx0, ggml_concat(ctx0, state, w1_prev, 0), hidden_i, 0);
             if (f_rnn) {
                 joint = ggml_concat(ctx0, joint, f_rnn, 0);
             }
             joint = ggml_add(ctx0, g.build_lora_mm(model.dspark_joint_proj, joint), model.dspark_joint_proj_b); // [3R, n_blocks]
 
             const auto chunk = [&](int64_t k) {
-                return ggml_cont(ctx0, ggml_view_2d(ctx0, joint, rank, n_blocks, joint->nb[1], k*rank*ggml_element_size(joint)));
+                ggml_tensor * v = ggml_view_2d(ctx0, joint, rank, n_blocks, joint->nb[1], k*rank*ggml_element_size(joint));
+                return ggml_is_contiguous(v) ? v : ggml_cont(ctx0, v);
             };
             ggml_tensor * gate = ggml_sigmoid(ctx0, chunk(0));
             ggml_tensor * cand = ggml_tanh(ctx0, chunk(1));
@@ -433,11 +481,13 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         const int64_t base_i_off = anchor_cropped ? i - 1 : i;
         ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, base_i_off*base->nb[1]);
         ggml_tensor * col    = ggml_add(ctx0, base_i, bias);
-        if (softcap > 0.0f) {
-            col = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col, 1.0f/softcap)), softcap);
-        }
 
-        cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
+        if (want_logits) {
+            ggml_tensor * col_out = softcap > 0.0f
+                ? ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col, 1.0f/softcap)), softcap)
+                : col;
+            cat = cat ? ggml_concat(ctx0, cat, col_out, 1) : col_out;
+        }
 
         if (has_conf) {
             // confidence head input: predicts per-position acceptance
@@ -445,7 +495,10 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             // conf(i) = sigmoid(conf_proj . [conf_inp(i); markov_w1[prev(i)]] + b)  -- [1, n_blocks]
             ggml_tensor * conf_inp_i = ggml_view_2d(ctx0, conf_inp, conf_inp->ne[0], n_blocks,
                                                     (size_t) block_drafts * conf_inp->nb[1], i*conf_inp->nb[1]);
-            ggml_tensor * feat = ggml_concat(ctx0, ggml_cont(ctx0, conf_inp_i), markov, 0);
+            if (!ggml_is_contiguous(conf_inp_i)) {
+                conf_inp_i = ggml_cont(ctx0, conf_inp_i);
+            }
+            ggml_tensor * feat = ggml_concat(ctx0, conf_inp_i, markov, 0);
             ggml_tensor * conf = g.build_lora_mm(model.dspark_conf_proj, feat);
             if (model.dspark_conf_proj_b) {
                 conf = ggml_add(ctx0, conf, model.dspark_conf_proj_b);
@@ -456,29 +509,46 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         }
 
         if (rnn_state) {
-            ggml_tensor * packed = draw(col, i, prev);
-            cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
+            if (has_sampled) {
+                ggml_tensor * packed = draw(col, i, prev);
+                cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
+            } else {
+                prev = ggml_argmax(ctx0, col);
+                ggml_tensor * prev_2d = ggml_reshape_2d(ctx0, prev, 1, n_blocks);
+                cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, prev_2d, 1) : prev_2d;
+            }
         } else if (i + 1 < block_drafts) {
             prev = ggml_argmax(ctx0, col);
         }
     }
 
-    if (cat_draw) {
-        // position-major like cat; restore ubatch block-major order
-        ggml_tensor * draws = ggml_reshape_3d(ctx0, cat_draw, n_embd, n_blocks, block_drafts);
-        draws = ggml_cont(ctx0, ggml_permute(ctx0, draws, 0, 2, 1, 3));
-        res->t_h_nextn = ggml_reshape_2d(ctx0, draws, n_embd, n_tok);
+    if (rnn_state) {
+        if (cat_draw) {
+            const int64_t n_draft_steps = block_drafts - i_draft_beg;
+            const int64_t row_used      = cat_draw->ne[0];
+            ggml_tensor * draws = has_sampled ? cat_draw : ggml_cast(ctx0, cat_draw, GGML_TYPE_F32);
+            // position-major like cat; restore ubatch block-major order
+            draws = ggml_reshape_3d(ctx0, draws, row_used, n_blocks, n_draft_steps);
+            if (n_blocks > 1) {
+                draws = ggml_cont(ctx0, ggml_permute(ctx0, draws, 0, 2, 1, 3));
+            } else {
+                draws = ggml_reshape_3d(ctx0, draws, row_used, n_draft_steps, 1);
+            }
+            draws = ggml_pad_ext(ctx0, draws, 0, n_embd - row_used, i_draft_beg, 0, 0, 0, 0, 0);
+            res->t_h_nextn = ggml_reshape_2d(ctx0, draws, n_embd, n_tok);
+        } else {
+            // keep graph inputs live when 0 draft steps run (e.g. block_drafts <= i_draft_beg)
+            ggml_build_forward_expand(g.gf, base);
+            res->t_h_nextn = ggml_scale(ctx0, rnn_state, 0.0f);
+        }
         ggml_build_forward_expand(g.gf, res->t_h_nextn);
     }
 
-    // cat is position-major; restore ubatch block-major order
-    ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
-    out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
-    out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
-
     if (has_conf) {
         ggml_tensor * conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);
-        conf = ggml_cont(ctx0, ggml_permute(ctx0, conf, 0, 2, 1, 3));
+        if (n_blocks > 1) {
+            conf = ggml_cont(ctx0, ggml_permute(ctx0, conf, 0, 2, 1, 3));
+        }
         conf = ggml_reshape_2d(ctx0, conf, 1, n_tok);
 
         // note: broadcast the [1, n_tok] confidences to n_embd-wide rows to be able to reuse `llama_get_embeddings_nextn`
@@ -487,8 +557,18 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         ggml_build_forward_expand(g.gf, conf);
     }
 
-    res->t_logits = out;
-    ggml_build_forward_expand(g.gf, out);
+    if (want_logits) {
+        // cat is position-major; restore ubatch block-major order
+        ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
+        if (n_blocks > 1) {
+            out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
+        }
+        out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
+        res->t_logits = out;
+        ggml_build_forward_expand(g.gf, out);
+    } else {
+        res->t_logits = nullptr;
+    }
 }
 
 llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) : graph_base(params) {

@@ -4871,6 +4871,35 @@ private:
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                     }
+
+                    if (spec) {
+                        llama_pos hint = -1;
+                        if (slot.state == SLOT_STATE_PROCESSING_PROMPT && !has_mtmd && !slot.task->tokens.has_mtmd) {
+                            // earliest future boundary where draft KV must be complete (prompt end, shared prefix, alora, or checkpoint)
+                            const int32_t cur_end = (int32_t) slot.prompt.n_tokens();
+                            int32_t target = (int32_t) slot.task->n_tokens();
+                            if (wait_shared && slot.task->n_tokens_shared > cur_end) {
+                                target = std::min(target, (int32_t) slot.task->n_tokens_shared);
+                            }
+                            if (alora_scale > 0 && slot.alora_invocation_start - 1 >= cur_end) {
+                                target = std::min(target, (int32_t) (slot.alora_invocation_start - 1));
+                            }
+                            if (params_base.n_ctx_checkpoints > 0 && slot.task->type != SERVER_TASK_TYPE_EMBEDDING) {
+                                for (const auto & s : spans.spans) {
+                                    if (s.role == COMMON_CHAT_ROLE_USER && (int32_t) s.pos >= cur_end) {
+                                        target = std::min(target, (int32_t) s.pos);
+                                    }
+                                }
+                                // once inside the near-prompt-end checkpoint zone, any later batch can checkpoint
+                                const int32_t ckpt_near = (int32_t) slot.task->n_tokens() - std::min(n_batch, 4 + n_ubatch);
+                                target = std::min(target, ckpt_near);
+                            }
+                            if (target > cur_end) {
+                                hint = slot.prompt.tokens.pos_next() - 1 + (target - cur_end);
+                            }
+                        }
+                        common_speculative_set_prompt_end(spec.get(), slot.id, hint);
+                    }
                 }
 
                 if (!slot_batched) {
