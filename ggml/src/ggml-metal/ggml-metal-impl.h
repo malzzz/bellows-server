@@ -151,6 +151,7 @@
 #define FC_TURBO_WHT                   2600
 #define FC_FWHT                        2700
 #define FC_MOE_W64                     2800
+#define FC_FLASH_ATTN_EXT_AMD          2900
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -585,6 +586,10 @@ typedef struct {
     int32_t  has_sinks; // read by the AMD kernels; upstream uses a function constant
     int32_t  has_mask;  // 0 for bidirectional attention (vision towers), which has no mask
     int32_t  n_kv_max_padded; // sparse: length of the per-row index list
+    uint64_t nb_b1;     // indexed bias head stride (src[6]->nb[1])
+    uint64_t nb_b2;     // indexed bias flattened query stride (src[6]->nb[2])
+    uint64_t nb_bi1;    // bias_idxs flattened query stride (src[7]->nb[1])
+    int32_t  n_bias_bins; // indexed bias bin count (src[6]->ne[0])
 } ggml_metal_kargs_flash_attn_ext_amd;
 
 typedef struct {

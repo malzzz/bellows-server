@@ -3628,8 +3628,27 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            if (ggml_flash_attn_ext_has_bias(op)) {
+            if (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op)) {
                 return false;
+            }
+            const bool has_bias_idx = ggml_flash_attn_ext_bias_is_indexed(op);
+            if (has_bias_idx) {
+                const struct ggml_tensor * bias      = op->src[6];
+                const struct ggml_tensor * bias_idxs = op->src[7];
+                if (!op->src[3] || op->src[3]->type != GGML_TYPE_F16 ||
+                    op->src[3]->ne[0] != op->src[1]->ne[1] ||
+                    op->src[3]->ne[1] < op->src[0]->ne[1] ||
+                    op->src[5] != NULL ||
+                    bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
+                    bias->ne[0] <= 0 || bias->ne[0] > INT32_MAX ||
+                    bias->ne[1] != op->src[0]->ne[2] ||
+                    (op->src[0]->ne[1] != 0 && op->src[0]->ne[3] > INT64_MAX/op->src[0]->ne[1]) ||
+                    bias->ne[2] != op->src[0]->ne[1]*op->src[0]->ne[3] || bias->ne[3] != 1 ||
+                    bias_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_idxs) ||
+                    bias_idxs->ne[0] != op->src[1]->ne[1] || bias_idxs->ne[1] != bias->ne[2] ||
+                    bias_idxs->ne[2] != 1 || bias_idxs->ne[3] != 1) {
+                    return false;
+                }
             }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
             if (op->src[5] != NULL) {
@@ -3750,6 +3769,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 if (mla_amd) {
                     return true;
                 }
+            }
+            // indexed relative-position bias is handled by the AMD FA kernels only
+            if (has_bias_idx) {
+                return false;
             }
             // dk 384/640 have no generic instantiation; Turbo KV there is AMD-only (above)
             if (op->src[0]->ne[0] == 384 || op->src[0]->ne[0] == 640) {

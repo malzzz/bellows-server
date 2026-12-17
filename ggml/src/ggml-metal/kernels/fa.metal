@@ -1,6 +1,8 @@
 #include "common.h"
 #include "dequantize.h"
 
+constant bool FC_fa_amd_has_bias_idx [[function_constant(FC_FLASH_ATTN_EXT_AMD + 0)]];
+
 // AMD flash attention kernels; the upstream ones live in fa_*.metal
 // vec kernel above miscompiles. Generalized over the K/V element type via the
 // dequantize_*_t4 helpers; standard kernels cover their native dimensions and
@@ -18,9 +20,11 @@ kernel void kernel_flash_attn_ext_vec_amd(
         device const char * v     [[buffer(3)]],
         device const char * mask  [[buffer(4)]],
         device const char * sinks [[buffer(5)]],
-        device const char * pad   [[buffer(6)]],
-        device       char * dst   [[buffer(7)]],
-        device const int  * idx   [[buffer(8)]],
+        device const char * pad       [[buffer(6)]],
+        device       char * dst       [[buffer(7)]],
+        device const int  * idx       [[buffer(8)]],
+        device const char * bias      [[buffer(9)]],
+        device const char * bias_idxs [[buffer(10)]],
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
@@ -68,6 +72,14 @@ kernel void kernel_flash_attn_ext_vec_amd(
         pm = (device const half *) (mask + iq1*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
     }
 
+    device const float   * pb  = nullptr;
+    device const int32_t * pbi = nullptr;
+    if (FC_fa_amd_has_bias_idx) {
+        const uint64_t q_flat = (uint64_t) iq3 * (uint64_t) args.ne01 + (uint64_t) iq1;
+        pb  = (device const float   *) (bias      + q_flat * args.nb_b2 + (uint64_t) iq2 * args.nb_b1);
+        pbi = (device const int32_t *) (bias_idxs + q_flat * args.nb_bi1);
+    }
+
     // sparse: the index list is laid out per (row, head, batch), same as the mask
     // sparse when the host filled the index list; uniform across the threadgroup
     const bool has_sparse = args.n_kv_max_padded > 0;
@@ -103,9 +115,9 @@ kernel void kernel_flash_attn_ext_vec_amd(
 
         // no early-out: the sub-groups of a simdgroup sit on different rows, so the
         // skip is not uniform and the shuffle reduction below would diverge
-        const float mv  = (has_sparse && i11 < 0) ? -INFINITY
-                        : (args.has_mask ? (float) pm[i11] : 0.0f);
-        const bool  msk = (has_sparse && i11 < 0) || mv <= -1e30f;
+        float mv  = (has_sparse && i11 < 0) ? -INFINITY
+                  : (args.has_mask ? (float) pm[i11] : 0.0f);
+        const bool msk = (has_sparse && i11 < 0) || mv <= -1e30f;
         if (RPS == 1 && msk) {
             continue;
         }
@@ -113,6 +125,7 @@ kernel void kernel_flash_attn_ext_vec_amd(
         // a padded slot keeps running through the body to hold the reduction uniform, and its
         // weight ends up zero, but the address is still formed: read row 0 instead of -1
         const int i11a = i11 < 0 ? 0 : i11;
+        const int32_t bin = (FC_fa_amd_has_bias_idx && !msk) ? pbi[i11a] : -1;
 
         device const k_t * kb = (device const k_t *) (kp + (uint64_t) i11a*args.nb11);
         float pl = 0.0f;
@@ -135,6 +148,9 @@ kernel void kernel_flash_attn_ext_vec_amd(
 
         // the host has already divided the scale by the softcap
         const float ps   = p*args.scale;
+        if (FC_fa_amd_has_bias_idx && bin >= 0 && bin < args.n_bias_bins) {
+            mv += pb[bin];
+        }
         const float pp   = (args.logit_softcap != 0.0f ? args.logit_softcap*precise::tanh(ps) : ps) + mv;
         const float nm   = msk ? m : max(m, pp);
         const float corr = exp(m  - nm);
@@ -477,8 +493,10 @@ kernel void kernel_flash_attn_ext_tile_amd(
         device const char * v     [[buffer(3)]],
         device const char * mask  [[buffer(4)]],
         device const char * sinks [[buffer(5)]],
-        device const char * pad   [[buffer(6)]],
-        device       char * dst   [[buffer(7)]],
+        device const char * pad       [[buffer(6)]],
+        device       char * dst       [[buffer(7)]],
+        device const char * bias      [[buffer(8)]],
+        device const char * bias_idxs [[buffer(9)]],
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
@@ -514,6 +532,14 @@ kernel void kernel_flash_attn_ext_tile_amd(
     device const half * pm = (device const half *) mask;
     if (args.has_mask) {
         pm = (device const half *) (mask + iq1c*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
+    }
+
+    device const float   * pb  = nullptr;
+    device const int32_t * pbi = nullptr;
+    if (FC_fa_amd_has_bias_idx) {
+        const uint64_t q_flat = (uint64_t) iq3 * (uint64_t) args.ne01 + (uint64_t) iq1c;
+        pb  = (device const float   *) (bias      + q_flat * args.nb_b2 + (uint64_t) iq2 * args.nb_b1);
+        pbi = (device const int32_t *) (bias_idxs + q_flat * args.nb_bi1);
     }
 
     float4 myq[NCK];
@@ -575,9 +601,15 @@ kernel void kernel_flash_attn_ext_tile_amd(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (short jj = 0; jj < tn; ++jj) {
-            const float mv = args.has_mask ? (float) pm[j0 + jj] : 0.0f;
+            float mv = args.has_mask ? (float) pm[j0 + jj] : 0.0f;
             if (mv <= -1e30f) {
                 continue;
+            }
+            if (FC_fa_amd_has_bias_idx) {
+                const int32_t bin = pbi[j0 + jj];
+                if (bin >= 0 && bin < args.n_bias_bins) {
+                    mv += pb[bin];
+                }
             }
 
             float pl = 0.0f;
@@ -788,8 +820,10 @@ kernel void kernel_flash_attn_ext_pf_amd(
         device const char * v     [[buffer(3)]],
         device const char * mask  [[buffer(4)]],
         device const char * sinks [[buffer(5)]],
-        device const char * pad   [[buffer(6)]],
-        device       char * dst   [[buffer(7)]],
+        device const char * pad       [[buffer(6)]],
+        device       char * dst       [[buffer(7)]],
+        device const char * bias      [[buffer(8)]],
+        device const char * bias_idxs [[buffer(9)]],
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiitg [[thread_index_in_threadgroup]]) {
     constexpr short DK4 = DK/4;
@@ -820,6 +854,9 @@ kernel void kernel_flash_attn_ext_pf_amd(
 
     device const char * kp = k + ikv2*args.nb12 + ikv3*args.nb13;
     device const char * vp = v + ikv2*args.nb22 + ikv3*args.nb23;
+
+    const uint64_t q_base = (uint64_t) iq3 * (uint64_t) args.ne01;
+    device const char * bias_h = FC_fa_amd_has_bias_idx ? (bias + (uint64_t) iq2 * args.nb_b1) : nullptr;
 
     // scale folded into Q so the score pass is a plain dot product
     for (short c = tiitg; c < BQ*DK4; c += NT) {
@@ -928,13 +965,31 @@ kernel void kernel_flash_attn_ext_pf_amd(
 
         for (short rr = 0; rr < NQR; ++rr) {
             const short row = qg + NQG*rr;
+            float bv[NKC];
+            if (FC_fa_amd_has_bias_idx && args.has_mask) {
+                const int jq = iq1 + row;
+                const int gq = jq < args.ne01 ? jq : args.ne01 - 1;
+                const uint64_t q_flat = q_base + (uint64_t) gq;
+                device const float   * pb  = (device const float   *) (bias_h    + q_flat * args.nb_b2);
+                device const int32_t * pbi = (device const int32_t *) (bias_idxs + q_flat * args.nb_bi1);
+                int32_t bins[NKC];
+                FOR_UNROLL (short cc = 0; cc < NKC; ++cc) {
+                    const int col = j0 + kg + 16*cc;
+                    bins[cc] = (col < args.ne11 && (float) mv[rr][cc] > -1e30f) ? pbi[col] : -1;
+                }
+                FOR_UNROLL (short cc = 0; cc < NKC; ++cc) {
+                    const int32_t b = bins[cc];
+                    bv[cc] = (b >= 0 && b < args.n_bias_bins) ? pb[b] : 0.0f;
+                }
+            }
             float mx = -FLT_MAX;
             for (short cc = 0; cc < NKC; ++cc) {
                 if (args.logit_softcap != 0.0f) {
                     sc[rr][cc] = args.logit_softcap*precise::tanh(sc[rr][cc]);
                 }
                 if (args.has_mask) {
-                    sc[rr][cc] += (float) mv[rr][cc];
+                    const float mval = (float) mv[rr][cc];
+                    sc[rr][cc] += FC_fa_amd_has_bias_idx ? (mval + bv[cc]) : mval;
                 } else if (j0 + kg + 16*cc >= args.ne11) {
                     sc[rr][cc] = -INFINITY;
                 }

@@ -7645,9 +7645,12 @@ static int64_t ggml_metal_fa_wg_dk64_min_kv_w64(int64_t n_head, int64_t n_head_k
 
 // A kernel the driver refuses to build (local memory over the device limit) is refused
 // every time, and asking again costs a compile per layer and token.
-static ggml_metal_pipeline_with_params ggml_metal_fa_amd_pipeline(ggml_metal_library_t lib, const char * name) {
+static ggml_metal_pipeline_with_params ggml_metal_fa_amd_pipeline(ggml_metal_library_t lib, const char * base, bool has_bias_idx) {
     static std::mutex refused_mtx;
     static std::unordered_set<std::string> refused;
+
+    char name[128];
+    snprintf(name, sizeof(name), "%s_bidx=%d", base, has_bias_idx ? 1 : 0);
 
     auto pipeline = ggml_metal_library_get_pipeline(lib, name);
     if (pipeline.pipeline) {
@@ -7659,7 +7662,10 @@ static ggml_metal_pipeline_with_params ggml_metal_fa_amd_pipeline(ggml_metal_lib
             return pipeline;
         }
     }
-    pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    ggml_metal_cv_t cv = ggml_metal_cv_init();
+    ggml_metal_cv_set_bool(cv, has_bias_idx, FC_FLASH_ATTN_EXT_AMD + 0);
+    pipeline = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+    ggml_metal_cv_free(cv);
     if (!pipeline.pipeline) {
         std::lock_guard<std::mutex> lock(refused_mtx);
         refused.insert(name);
@@ -8144,10 +8150,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         scale /= logit_softcap;
     }
 
-    const bool has_mask  = op->src[3] != NULL;
-    const bool has_sinks = op->src[4] != NULL;
+    const bool has_mask     = op->src[3] != NULL;
+    const bool has_sinks    = op->src[4] != NULL;
+    const bool has_bias_idx = ggml_flash_attn_ext_bias_is_indexed(op);
 
     GGML_ASSERT(!has_rows || has_mask);
+    GGML_ASSERT(!has_bias_idx || (has_mask && !has_rows));
     const bool has_bias  = max_bias != 0.0f;
     const bool has_scap  = logit_softcap != 0.0f;
 
@@ -8162,8 +8170,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
     ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
     ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(op->src[2]);
-    ggml_metal_buffer_id bid_src3 = has_mask  ? ggml_metal_get_buffer_id(op->src[3]) : bid_src0;
-    ggml_metal_buffer_id bid_src4 = has_sinks ? ggml_metal_get_buffer_id(op->src[4]) : bid_src0;
+    ggml_metal_buffer_id bid_src3 = has_mask     ? ggml_metal_get_buffer_id(op->src[3]) : bid_src0;
+    ggml_metal_buffer_id bid_src4 = has_sinks    ? ggml_metal_get_buffer_id(op->src[4]) : bid_src0;
+    ggml_metal_buffer_id bid_src6 = has_bias_idx ? ggml_metal_get_buffer_id(op->src[6]) : bid_src0;
+    ggml_metal_buffer_id bid_src7 = has_bias_idx ? ggml_metal_get_buffer_id(op->src[7]) : bid_src0;
 
     ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
 
@@ -8266,6 +8276,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.has_sinks     =*/ has_sinks ? 1 : 0,
             /*.has_mask      =*/ has_mask ? 1 : 0,
             /*.n_kv_max_padded =*/ amd_n_kv_pad,
+            /*.nb_b1         =*/ has_bias_idx ? (uint64_t) op->src[6]->nb[1] : 0,
+            /*.nb_b2         =*/ has_bias_idx ? (uint64_t) op->src[6]->nb[2] : 0,
+            /*.nb_bi1        =*/ has_bias_idx ? (uint64_t) op->src[7]->nb[1] : 0,
+            /*.n_bias_bins   =*/ has_bias_idx ? (int32_t)  op->src[6]->ne[0] : 0,
         };
 
         // queries per threadgroup, matching the instantiation for this head size
@@ -8342,8 +8356,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                     } else {
                         snprintf(w64_name, sizeof(w64_name), "%s_w64_lg%d", fa_pf_pipeline, pf_lg);
                     }
-                    if (ggml_metal_library_get_pipeline(lib, w64_name).pipeline ||
-                        ggml_metal_library_compile_pipeline(lib, w64_name, w64_name, nullptr).pipeline) {
+                    auto w64_pipe = ggml_metal_fa_amd_pipeline(lib, w64_name, has_bias_idx);
+                    if (w64_pipe.pipeline && ggml_metal_pipeline_max_theads_per_threadgroup(w64_pipe) >= 256) {
                         snprintf(fa_pf_pipeline, sizeof(fa_pf_pipeline), "%s", w64_name);
                         // the grid steps in query blocks, so it has to follow the twin
                         if (pf_bq > 0) {
@@ -8362,12 +8376,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 // sweep that closed the symmetric heads there never covered an asymmetric one
                 const char * slg = TOSH_ENV("TOSH_FA_PF_LG");
                 snprintf(w64_name, sizeof(w64_name), "%s_w64_lg%d", fa_pf_pipeline, slg ? atoi(slg) : 16);
-                if (ggml_metal_fa_amd_pipeline(lib, w64_name).pipeline) {
+                auto w64_pipe = ggml_metal_fa_amd_pipeline(lib, w64_name, has_bias_idx);
+                if (w64_pipe.pipeline && ggml_metal_pipeline_max_theads_per_threadgroup(w64_pipe) >= 256) {
                     snprintf(fa_pf_pipeline, sizeof(fa_pf_pipeline), "%s", w64_name);
                 }
             }
 
-            auto pipeline = ggml_metal_fa_amd_pipeline(lib, fa_pf_pipeline);
+            auto pipeline = ggml_metal_fa_amd_pipeline(lib, fa_pf_pipeline, has_bias_idx);
 
             // Which twin a head actually lands on cannot be read from the timings: a switch that
             // never reaches the kernel gives the same number on both sides.
@@ -8392,6 +8407,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
                 ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
                 ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
+                ggml_metal_encoder_set_buffer  (enc, bid_src6, 8);
+                ggml_metal_encoder_set_buffer  (enc, bid_src7, 9);
 
                 ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + fa_pf_bq - 1)/fa_pf_bq, ne02, ne03,
                                                          props_dev->simd_width, 256/props_dev->simd_width, 1);
@@ -8416,10 +8433,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                          props_dev->simd_width == 64 ? "_w64" : "");
             }
 
-            auto pipeline = ggml_metal_fa_amd_pipeline(lib, fa_tile_pipeline);
+            auto pipeline = ggml_metal_fa_amd_pipeline(lib, fa_tile_pipeline, has_bias_idx);
 
-            // a missed instantiation leaves a null pipeline; fall through to the vec route
-            if (pipeline.pipeline) {
+            // queries per threadgroup must match the instantiation: 16 on wave32, 8 on wave64
+            const int fa_nq = props_dev->simd_width == 64 ? 8 : 16;
+
+            // a missed instantiation or thread-limit drop falls through to the vec route
+            if (pipeline.pipeline &&
+                ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= props_dev->simd_width*fa_nq) {
                 ggml_metal_encoder_set_pipeline(enc, pipeline);
                 ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
                 ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
@@ -8429,9 +8450,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
                 ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
                 ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
+                ggml_metal_encoder_set_buffer  (enc, bid_src6, 8);
+                ggml_metal_encoder_set_buffer  (enc, bid_src7, 9);
 
-                // queries per threadgroup must match the instantiation: 16 on wave32, 8 on wave64
-                const int fa_nq = props_dev->simd_width == 64 ? 8 : 16;
                 ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + fa_nq - 1)/fa_nq, ne02, ne03, props_dev->simd_width, fa_nq, 1);
 
                 return 1;
@@ -8469,6 +8490,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             const char * s = TOSH_ENV("TOSH_FA_AMD_NSG_WIDE");
             return s ? atoi(s) : 0;
         }();
+        const int fa_amd_nsg_default = fa_amd_nsg;
         const int nsg_env = ne00 == 64 ? nsg_env_64 : ne00 == 128 ? nsg_env_128 : nsg_env_wide;
         if (nsg_env > 0) {
             fa_amd_nsg = nsg_env;
@@ -8501,7 +8523,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                              wg_dk64_min_kv > 0 && wg_kv_eff >= wg_dk64_min_kv;
         const bool wg_dk128 = (ne00 == 128 && ne20 == 128 && wg_dk128_width_ok &&
                                wg_dk128_min_kv > 0 && wg_kv_eff >= wg_dk128_min_kv) || wg_dk64;
-        const int fa_amd_nwg =
+        int fa_amd_nwg =
             (wg_wide_head || wg_dk128) && ne01 == 1 &&
             (props_dev->simd_width == 32 || props_dev->simd_width == 64) &&
             (wg_dk128 || wg_kv_eff >= 1024) &&
@@ -8515,8 +8537,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         // sparse: build the compacted index list first, on the same encoder
         ggml_metal_buffer_id bid_amd_idx = bid_tmp;
         if (amd_sparse) {
-            bid_amd_idx.offs += ggml_metal_op_flash_attn_ext_extra_tmp(op)
-                              + ggml_metal_op_flash_attn_ext_extra_kv_f16(op);
+            bid_amd_idx.offs += ggml_metal_op_flash_attn_ext_extra_tmp(op);
 
             ggml_metal_kargs_flash_attn_ext_vec_idx argsi = {
                 /*.ne30            =*/ ne30,
@@ -8546,7 +8567,25 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_op_concurrency_reset(ctx);
         }
 
-        auto pipeline = ggml_metal_fa_amd_pipeline(lib, fa_amd_nwg > 1 ? fa_amd_wg_pipeline : fa_amd_pipeline);
+        auto pipeline = ggml_metal_fa_amd_pipeline(lib, fa_amd_nwg > 1 ? fa_amd_wg_pipeline : fa_amd_pipeline, has_bias_idx);
+        if (fa_amd_nwg > 1 &&
+            (!pipeline.pipeline ||
+             ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < fa_amd_nsg_default*props_dev->simd_width)) {
+            GGML_LOG_WARN("%s: %s unavailable or under thread limit; falling back to %s\n",
+                          __func__, fa_amd_wg_pipeline, fa_amd_pipeline);
+            fa_amd_nwg = 1;
+            pipeline = ggml_metal_fa_amd_pipeline(lib, fa_amd_pipeline, has_bias_idx);
+        }
+        if (pipeline.pipeline && nsg_env > 0 &&
+            ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < fa_amd_nsg*props_dev->simd_width &&
+            ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= fa_amd_nsg_default*props_dev->simd_width) {
+            GGML_LOG_WARN("%s: %s nsg override wants %d threads, pipeline allows %d; reverting to default nsg %d\n",
+                          __func__, fa_amd_nwg > 1 ? fa_amd_wg_pipeline : fa_amd_pipeline,
+                          fa_amd_nsg*props_dev->simd_width,
+                          ggml_metal_pipeline_max_theads_per_threadgroup(pipeline),
+                          fa_amd_nsg_default);
+            fa_amd_nsg = fa_amd_nsg_default;
+        }
 
         // dispatching more threads than the pipeline admits hangs the GPU, and how many
         // it admits depends on the K type's dequant; fall through rather than risk it
@@ -8556,7 +8595,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                           __func__, fa_amd_nwg > 1 ? fa_amd_wg_pipeline : fa_amd_pipeline);
         } else if (ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < fa_amd_nsg*props_dev->simd_width) {
             GGML_LOG_WARN("%s: %s wants %d threads, pipeline allows %d; using the generic kernels\n",
-                          __func__, fa_amd_pipeline, fa_amd_nsg*props_dev->simd_width,
+                          __func__, fa_amd_nwg > 1 ? fa_amd_wg_pipeline : fa_amd_pipeline,
+                          fa_amd_nsg*props_dev->simd_width,
                           ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         } else {
 
@@ -8570,6 +8610,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
         ggml_metal_encoder_set_buffer  (enc, fa_amd_nwg > 1 ? bid_tmp : bid_dst, 7);
         ggml_metal_encoder_set_buffer  (enc, bid_amd_idx, 8);
+        ggml_metal_encoder_set_buffer  (enc, bid_src6,    9);
+        ggml_metal_encoder_set_buffer  (enc, bid_src7,   10);
 
         ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03*fa_amd_nwg, props_dev->simd_width, fa_amd_nsg, 1);
 
@@ -8592,7 +8634,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         }
     }
 
-    // The generic Metal kernels below need K and V to share a type.
+    // The generic Metal kernels below require extra_kv_f16 scratch (skipped on AMD FA),
+    // need K and V to share a type, and do not take indexed bias.
+    GGML_ASSERT(props_dev->has_simdgroup_mm || !props_dev->use_fa_amd);
+    GGML_ASSERT(!has_bias_idx);
     GGML_ASSERT(op->src[1]->type == op->src[2]->type);
 
     ggml_metal_buffer_id bid_kv_f16 = bid_tmp;

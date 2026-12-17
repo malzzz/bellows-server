@@ -1,6 +1,8 @@
 #include "common.h"
 #include "dequantize.h"
 
+constant bool FC_fa_amd_has_bias_idx [[function_constant(FC_FLASH_ATTN_EXT_AMD + 0)]];
+
 // Prefill attention written for a 64-wide simdgroup. The one in fa.metal fixes the lane group
 // at 16 so a softmax reduction stays inside a simdgroup on either width; here the group is a
 // template parameter, so a wave can reduce over 32 or 64 lanes and walk fewer key chunks.
@@ -19,8 +21,10 @@ kernel void kernel_flash_attn_ext_pf_amd_w64(
         device const char * v     [[buffer(3)]],
         device const char * mask  [[buffer(4)]],
         device const char * sinks [[buffer(5)]],
-        device const char * pad   [[buffer(6)]],
-        device       char * dst   [[buffer(7)]],
+        device const char * pad       [[buffer(6)]],
+        device       char * dst       [[buffer(7)]],
+        device const char * bias      [[buffer(8)]],
+        device const char * bias_idxs [[buffer(9)]],
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiitg [[thread_index_in_threadgroup]]) {
     constexpr short DK4 = DK/4;
@@ -56,6 +60,9 @@ kernel void kernel_flash_attn_ext_pf_amd_w64(
 
     device const char * kp = k + ikv2*args.nb12 + ikv3*args.nb13;
     device const char * vp = v + ikv2*args.nb22 + ikv3*args.nb23;
+
+    const uint64_t q_base = (uint64_t) iq3 * (uint64_t) args.ne01;
+    device const char * bias_h = FC_fa_amd_has_bias_idx ? (bias + (uint64_t) iq2 * args.nb_b1) : nullptr;
 
     // scale folded into Q so the score pass is a plain dot product
     for (short c = tiitg; c < BQ*DK4; c += NT) {
@@ -185,13 +192,31 @@ kernel void kernel_flash_attn_ext_pf_amd_w64(
 
         for (short rr = 0; rr < NQR; ++rr) {
             const short row = qg + NQG*rr;
+            float bv[NKC];
+            if (FC_fa_amd_has_bias_idx && args.has_mask) {
+                const int jq = iq1 + row;
+                const int gq = jq < args.ne01 ? jq : args.ne01 - 1;
+                const uint64_t q_flat = q_base + (uint64_t) gq;
+                device const float   * pb  = (device const float   *) (bias_h    + q_flat * args.nb_b2);
+                device const int32_t * pbi = (device const int32_t *) (bias_idxs + q_flat * args.nb_bi1);
+                int32_t bins[NKC];
+                FOR_UNROLL (short cc = 0; cc < NKC; ++cc) {
+                    const int col = j0 + kg + LG*cc;
+                    bins[cc] = (col < args.ne11 && (float) mv[rr][cc] > -1e30f) ? pbi[col] : -1;
+                }
+                FOR_UNROLL (short cc = 0; cc < NKC; ++cc) {
+                    const int32_t b = bins[cc];
+                    bv[cc] = (b >= 0 && b < args.n_bias_bins) ? pb[b] : 0.0f;
+                }
+            }
             float mx = -FLT_MAX;
             for (short cc = 0; cc < NKC; ++cc) {
                 if (args.logit_softcap != 0.0f) {
                     sc[rr][cc] = args.logit_softcap*precise::tanh(sc[rr][cc]);
                 }
                 if (args.has_mask) {
-                    sc[rr][cc] += (float) mv[rr][cc];
+                    const float mval = (float) mv[rr][cc];
+                    sc[rr][cc] += FC_fa_amd_has_bias_idx ? (mval + bv[cc]) : mval;
                 } else if (j0 + kg + LG*cc >= args.ne11) {
                     sc[rr][cc] = -INFINITY;
                 }

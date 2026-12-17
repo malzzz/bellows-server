@@ -10928,12 +10928,29 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     const bool mask_row;    // query 0 of each stream sees no key
     const bool causal;      // prefix of 0 per query, -inf after, distance bins
     const int64_t n_kv_max; // sparse hint
+    const int64_t hs_v;     // V head size (defaults to hs)
+    const ggml_type type_V; // V type (defaults to type_KV)
+    const float max_bias;   // ALiBi slope parameter (0 = none)
+    const bool bias_neg_inf; // set one bias bin to -inf
 
     std::vector<int32_t> rows;
     std::vector<int64_t> visible;
 
     std::string vars() override {
-        return VARS_TO_STR14(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max);
+        std::string s = VARS_TO_STR14(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max);
+        if (hs_v != hs) {
+            s += ",hs_v=" + std::to_string(hs_v);
+        }
+        if (type_V != type_KV) {
+            s += ",type_V=" + std::string(ggml_type_name(type_V));
+        }
+        if (max_bias != 0.0f) {
+            s += ",max_bias=" + std::to_string(max_bias);
+        }
+        if (bias_neg_inf) {
+            s += ",bias_neg_inf=1";
+        }
+        return s;
     }
 
     double max_nmse_err() override {
@@ -10942,16 +10959,18 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
 
     test_flash_attn_ext_bias_indexed(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7, int64_t n_stream = 2,
                                      int64_t n_bins = 17, bool kv_rows = false, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16,
-                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0)
+                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0,
+                                     int64_t hs_v = -1, ggml_type type_V = GGML_TYPE_COUNT, float max_bias = 0.0f, bool bias_neg_inf = false)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV),
-          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max) {}
+          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max),
+          hs_v(hs_v < 0 ? hs : hs_v), type_V(type_V == GGML_TYPE_COUNT ? type_KV : type_V), max_bias(max_bias), bias_neg_inf(bias_neg_inf) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
         ggml_set_name(q, "q");
 
         ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hs, kv_rows ? 2*kv : kv, nh, kv_rows ? 1 : n_stream);
-        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hs, kv_rows ? 2*kv : kv, nh, kv_rows ? 1 : n_stream);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_V, hs_v, kv_rows ? 2*kv : kv, nh, kv_rows ? 1 : n_stream);
         ggml_set_name(k, "k");
         ggml_set_name(v, "v");
 
@@ -10970,7 +10989,7 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
         ggml_tensor * bias_idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
         ggml_set_name(bias_idxs, "bias_idxs");
 
-        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, logit_softcap);
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), max_bias, logit_softcap);
         if (sinks) {
             ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
             ggml_set_name(s, "s");
@@ -11051,7 +11070,16 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
                 }
                 ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
             } else if (strcmp(t->name, "bias") == 0) {
-                init_tensor_uniform(t, -4.0f, 4.0f);
+                if (bias_neg_inf) {
+                    std::vector<float> b(ggml_nelements(t));
+                    std::uniform_real_distribution<float> dis(-4.0f, 4.0f);
+                    for (size_t i = 0; i < b.size(); ++i) {
+                        b[i] = (i % (size_t) n_bins == 0) ? -INFINITY : dis(gen);
+                    }
+                    ggml_backend_tensor_set(t, b.data(), 0, b.size()*sizeof(float));
+                } else {
+                    init_tensor_uniform(t, -4.0f, 4.0f);
+                }
             } else if (strcmp(t->name, "s") == 0) {
                 init_tensor_uniform(t, -10.0f, 10.0f);
             } else {
@@ -15822,6 +15850,45 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(72, 2, 3, 545, 65, 1, 17, false, true, GGML_TYPE_F16, 10.0f, true));
+    // tile_amd (16 <= nb < 32), Inkling-2-Mini wg32 decode (24/8 heads, kv=4096, 1025 bins), q4_0/mask_row/softcap pf_amd_w64, dk512
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,  17, 2, 1025, false, true,  GGML_TYPE_Q8_0,  0.0f, false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 4096,   1, 1, 1025, false, true,  GGML_TYPE_Q8_0,  0.0f, false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3,  768,  65, 2,   17, false, true,  GGML_TYPE_Q4_0,  0.0f, false, false));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3,  768,  65, 2,   17, false, false, GGML_TYPE_Q8_0,  0.0f, true,  false));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3,  768,  65, 2,   17, false, true,  GGML_TYPE_F16,  10.0f, false, false));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(512, 2, 3, 1024,  17, 1,   17, false, true,  GGML_TYPE_F16,   0.0f, false, false));
+    // extended AMD wave64 bias_idxs coverage: dk64/256/512/384/640, MLA 576/512 & 320/256, Turbo2/3/4 + mixed, UNet 40/80, sparse+wg32/tile/pf, -inf bias, boundaries, max_bias reject
+    for (int64_t nb : {1, 17, 65}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2, 3,  512, nb, 2, 19, false, true, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2, 3,  512, nb, 1, 19, false, true, GGML_TYPE_Q4_0, 0.0f, false, false, 0,  64, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3,  256, nb, 1, 19, false, true, GGML_TYPE_TURBO2_0));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3,  256, nb, 1, 19, false, true, GGML_TYPE_TURBO3_0));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3,  256, nb, 1, 19, false, true, GGML_TYPE_TURBO4_0));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3,  256, nb, 1, 19, false, true, GGML_TYPE_Q4_0, 0.0f, false, false, 0, 128, GGML_TYPE_TURBO4_0));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(256, 2, 3, 1024, nb, 1, 19, false, true, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(256, 2, 3, 1024, nb, 1, 19, false, true, GGML_TYPE_TURBO4_0));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(512, 2, 3, 1024, nb, 1, 19, false, true, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(512, 2, 3, 1024, nb, 1, 19, false, true, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(576, 2, 3, 1024, nb, 1, 19, false, true, GGML_TYPE_F16,  0.0f, false, false, 0, 512));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(576, 2, 3, 1024, nb, 1, 19, false, true, GGML_TYPE_Q8_0, 0.0f, false, false, 0, 512));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(320, 2, 3, 1024, nb, 1, 19, false, true, GGML_TYPE_Q8_0, 0.0f, false, false, 0, 256));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 40, 2, 3,  256, nb, 1, 19, false, true, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 80, 2, 3,  256, nb, 1, 19, false, true, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3,  512, nb, 2, 19, false, true, GGML_TYPE_Q8_0, 0.0f, false, false, 0, 128, GGML_TYPE_Q8_0, 0.0f, true));
+    }
+    for (int64_t nb : {1, 17}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(384, 2, 3,  256, nb, 1, 19, false, true, GGML_TYPE_TURBO4_0));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(640, 2, 3,  256, nb, 1, 19, false, true, GGML_TYPE_Q4_0, 0.0f, false, false, 0, 640, GGML_TYPE_TURBO4_0));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2, 3, 4096,  1, 1, 19, false, true, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 4096,  1, 1, 19, false, true, GGML_TYPE_Q4_0, 0.0f, false, false, 0, 128, GGML_TYPE_TURBO4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 4096,  1, 1, 19, false, true, GGML_TYPE_Q8_0, 0.0f, false, false, 2048));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 4096, 17, 2, 19, false, true, GGML_TYPE_Q8_0, 0.0f, false, false,  512));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 4096, 65, 2, 19, false, true, GGML_TYPE_Q8_0, 0.0f, false, false,  512));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3,    1,  1, 1,  1, false, true, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3,   13, 17, 2,  1, false, true, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3,   13, 65, 2,  1, false, true, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3,  256,  7, 1, 19, false, true, GGML_TYPE_F16, 0.0f, false, false, 0, 128, GGML_TYPE_F16, 8.0f));
 
     // Head and KV tails in non-causal vision attention.
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 64, 65, false, false));

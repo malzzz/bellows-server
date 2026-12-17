@@ -3519,11 +3519,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool decomposed_v_on_device =
         !ggml_is_quantized(v->type) ||
         (v_alloc != nullptr && !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(v_alloc->buffer)));
-    // the decomposed route reads the whole cache, so per-sequence rows keep flash attention
+    // the decomposed route reads the whole cache and would materialize a dense bias mask
     const bool amd_prefill_decomposed =
         cparams.amd_prefill_decomposed != 0 &&
         cparams.amd_fa &&
         kv_rows == nullptr &&
+        bias_idxs == nullptr &&
         decomposed_v_on_device &&
         getenv("TOSH_FA_AMD_PREFILL_DECOMPOSED_DISABLE") == nullptr &&
         getenv("TOSH_FA_AMD_HEAD64_PREFILL_DISABLE") == nullptr &&
