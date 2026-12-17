@@ -4,10 +4,54 @@ Standalone CLI and HTTP inference server fork of [llama.cpp](https://github.com/
 
 ## Highlights
 
-- **AMD `gfx906` Wave64 Metal Kernels:** Dedicated wave64 decode/verify (`mul_mv` / `mul_mv_ext`) and tiled prefill kernels for `Q4_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `NVFP4` (branchless `e2m1_pk2`), and `BF16`; deterministic `O(T)` MoE scatter/blockmap with Tier-1 `FM=4` streaming, `TM=16` narrow tiles, and cross-projection map caching; fast wave64 Flash Attention, Gated Delta Net (fused `rs_replay` and chunk-64 WY prefill), and QSA lightning indexer with exact below-bound selection reuse.
+- **AMD `gfx906` Wave64 Metal Kernels:** Dedicated wave64 decode/verify (`mul_mv` / `mul_mv_ext`) and tiled prefill kernels for `Q4_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `NVFP4` (branchless `e2m1_pk2`), and `BF16`; deterministic `O(T)` MoE scatter/blockmap with Tier-1 `FM=4` streaming, `TM=16` narrow tiles, and cross-projection map caching; fast wave64 Flash Attention with native indexed relative-position bias (`bias_idxs`), Gated Delta Net (fused `rs_replay` and chunk-64 WY prefill), and QSA lightning indexer with exact below-bound selection reuse.
 - **4-Die Vega II Duo Tensor Parallelism (`TP4`):** Topology-aware hierarchical collectives across bridged Infinity Fabric pairs + PCIe 3.0 x16, F16 peer partials, auto-F16 one-shot reductions, fused peer publish, deferred wait overlap, and sharded TP4 top-k/argmax sampling.
 - **Speculative Decoding:** Optimized Qwen4 MTP (`mtp_kv_only`, layer-39 `last_kv_only` / `crop_last_attn`, `fused_dsv4_hc_pre`) and Inkling2 DSpark (anchor cropping, greedy/sampled dead-work elimination, post-topK softcap, deferred `f_rnn` readback).
 - **Dynamic MoE:** Includes `tosh-moe` dynamic expert placement and hostcache support (`-DTOSH_ENABLE_DYNAMIC_MOE=ON`).
+
+## Benchmarks
+
+Measured on Intel Mac Pro (`MacPro7,1`), 16-core Xeon W, 176 GiB RAM, dual AMD Radeon Pro Vega II Duo (4x `gfx906` dies, 32 GiB HBM2 each = 128 GiB total), macOS Metal wave64 (`-ngl 99 -fa 1`).
+
+### Single-Die and 4-Die TP4 vs. `tosh-v0.89.0` Baseline
+
+| Model & Configuration | Metric | `tosh-v0.89.0` | `bellows-server` | Speedup |
+|---|---|---:|---:|---:|
+| `Inkling-2-Mini-UD-Q8_K_XL` (1-die, `d0`) | `pp512` | `56.3 t/s` | **`747.7 t/s`** | **13.3x** |
+| `Inkling-2-Mini-UD-Q8_K_XL` (1-die, `d0`) | `tg` (AR) | `8.68 t/s` | **`46.6 t/s`** | **5.4x** |
+| `Inkling-2-Mini-UD-Q8_K_XL` (1-die, `d0`) | `tg` (DSpark) | `0%` acc | **`51 - 55 t/s`** | **~6x vs. baseline AR** |
+| `Inkling-2-Mini-IQ4_NL` (1-die, `d0`) | `pp512` | `472.2 t/s` | **`621.7 t/s`** | **1.32x (+31.7%)** |
+| `Inkling-2-Mini-IQ4_NL` (1-die, `d0`) | `tg` (AR) | `29.25 t/s` | **`52.8 t/s`** | **1.81x (+80.6%)** |
+| `Inkling-2-Mini-IQ4_NL` (2-die `-sm layer`) | `tg` (AR) | `6.17 t/s` | **`42.9 t/s`** | **6.9x** |
+| `Qwen4-35B-A3B` `Q4_K_M` (1-die, `d0`) | `pp512` | `~633 t/s` | **`913 t/s`** | **1.44x (+44%)** |
+| `Qwen4-35B-A3B` `Q4_K_M` (1-die, `d0`) | `tg` (AR) | `45.6 t/s` | **`79.3 t/s`** | **1.74x (+73.8%)** |
+| `Qwen4-35B-A3B` `Q4_K_M` (4-die `-sm tensor`) | `pp512` / `pp2048` | `648.0 t/s` | **`1,115.7` / `1,343 t/s`** | **1.72x (+72.2%)** |
+| `Qwen4-35B-A3B` `Q4_K_M` (4-die `-sm tensor`) | `tg` (AR / MTP) | `46.2 t/s` | **`49.7` / `54.8 t/s`** | **+7.6% / +18.6%** |
+
+### Native Metal `bias_idxs` Impact on `Inkling-2-Mini` at 256K Context (1-Die, `-c 262144 -ctk q8_0 -ctv q8_0`)
+
+Replacing the `dense_bias_mask()` fallback with native indexed relative-position bias in wave64 Flash Attention cuts 256K compute VRAM by **84.8%** (`21,748 MiB -> 3,295 MiB` at `-ub 512`), eliminating PCIe VRAM spill and doubling long-context prefill speed:
+
+| `Inkling-2-Mini-IQ4_NL` (`pp512`, GPU 3) | Pre-Patch (`-ub 64` workaround)* | Native `bias_idxs` (`-ub 512`) | Gain |
+|---|---:|---:|---:|
+| `d = 64K` (`65,536`) | `128.9 t/s` | **`288.1 t/s`** | **2.23x** |
+| `d = 128K` (`131,072`) | `85.8 t/s` | **`189.1 t/s`** | **2.20x** |
+| `d = 256K` (`256,000`) | `57.7 t/s` | **`113.9 t/s`** | **1.97x** |
+
+*\*Before native `bias_idxs`, default `-ub 512` at 256K spilled 10+ GiB over PCIe (`1.0 - 1.4 t/s`).*
+
+### 4-Die Data-Parallel Aggregate Throughput at 256K Context (`4x` Replicas, 1M Total Live KV Tokens)
+
+Four concurrent `llama-server` replicas (1 full model per die, `-c 262144 -ctk q8_0 -ctv q8_0 -t 4`, synchronized barrier requests on mixed code + docs prompts):
+
+| Model (4x Replicas) | Mode | `d = 512` (PP / TG) | `d = 64K` (PP / TG) | `d = 128K` (PP / TG) | `d = 256K` (PP / TG) |
+|---|---|---:|---:|---:|---:|
+| `Qwen4-35B-A3B-TBrill-Q4_K_M` (`-ub 512`) | AR | `1,174* / 276.3 t/s` | `1,622 / 213.5 t/s` | `1,126 / 187.2 t/s` | **`850 / 151.9 t/s`** |
+| `Qwen4-35B-A3B-TBrill-Q4_K_M` (`-ub 512`) | MTP (`n=2`) | `1,980 / 243.2 t/s` | **`1,575 / 300.7 t/s`** | **`1,079 / 247.5 t/s`** | **`812 / 188.2 t/s`** (`~211` on accepting dies) |
+| `Inkling-2-Mini-IQ4_NL` (pre-`bias_idxs`, `-ub 64`) | AR | `614 / 180.9 t/s` | `512 / 116.2 t/s` | `339 / 92.6 t/s` | `244 / 65.2 t/s` |
+| `Inkling-2-Mini-UD-Q8_K_XL` (pre-`bias_idxs`, `-ub 64`) | AR | `891 / 156.6 t/s` | `625 / 109.4 t/s` | `387 / 86.7 t/s` | `276 / 62.4 t/s` |
+
+*\*First cold PLE pass on `Qwen4` AR (`1,980 t/s` once host PLE pages are warm in `MTP`).*
 
 ## Building
 
