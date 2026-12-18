@@ -3611,8 +3611,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_UPSCALE:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_POOL_1D:
-            // the reductions use N_SIMDWIDTH, so 64-lane cards keep it on the CPU
-            return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32 && dev->props.simd_width == 32;
+            {
+                const enum ggml_op_pool op_pool = (enum ggml_op_pool) op->op_params[0];
+                // wave64: shmem and reduction width follow the real simd width.
+                return (has_simdgroup_reduction || (dev->props.simd_width == 64 && wave64_decode)) &&
+                       (op_pool == GGML_OP_POOL_AVG || op_pool == GGML_OP_POOL_MAX) &&
+                       ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+            }
         case GGML_OP_POOL_2D:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_PAD:
@@ -3843,7 +3848,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     return false;
             }
         case GGML_OP_DSV4_HC_COMB:
-            return has_simdgroup_reduction &&
+            return (has_simdgroup_reduction || (dev->props.simd_width == 64 && wave64_decode)) &&
                 op->src[0]->type == GGML_TYPE_F32 &&
                 op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 &&
@@ -3855,15 +3860,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_is_contiguous_rows(op->src[1]) &&
                 ggml_is_contiguous_rows(op->src[2]);
         case GGML_OP_DSV4_HC_PRE:
-            return (has_simdgroup_reduction || wave64_decode) &&
+            return (has_simdgroup_reduction || (dev->props.simd_width == 64 && wave64_decode)) &&
                 op->src[0]->type == GGML_TYPE_F32 &&
                 op->src[1]->type == GGML_TYPE_F32 &&
                 op->type         == GGML_TYPE_F32 &&
                 ggml_is_contiguous_rows(op->src[0]) &&
                 ggml_is_contiguous_rows(op->src[1]);
         case GGML_OP_DSV4_HC_POST:
-            // 64-lane cards only have the kernel without a combination matrix
-            return (has_simdgroup_reduction || (wave64_decode && op->src[3] == NULL)) &&
+            return (has_simdgroup_reduction || (dev->props.simd_width == 64 && wave64_decode)) &&
                 op->src[0]->type == GGML_TYPE_F32 &&
                 op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 &&

@@ -89,23 +89,24 @@ kernel void kernel_pool_1d_max_f32(
         uint tpitg[[thread_position_in_threadgroup]],
         uint sgitg[[simdgroup_index_in_threadgroup]],
         uint tiisg[[thread_index_in_simdgroup]],
+        uint sgptg[[threads_per_simdgroup]],
         uint ntg[[threads_per_threadgroup]]) {
     if (tgpig >= args.np) {
         return;
     }
 
-    const int out = (int) tgpig;
-    const int ow  = out % (int) args.OW;
-    const int row = out / (int) args.OW;
+    const int64_t out = (int64_t) tgpig;
+    const int64_t ow  = out % args.OW;
+    const int64_t row = out / args.OW;
 
-    const int base     = ow * args.s0 - args.p0;
-    const int src_off  = row * args.IW;
-    const int dst_off  = row * args.OW;
+    const int64_t base    = ow * (int64_t) args.s0 - (int64_t) args.p0;
+    const int64_t src_off = row * args.IW;
+    const int64_t dst_off = row * args.OW;
 
     float lmax = -INFINITY;
 
     for (int ki = tpitg; ki < args.k0; ki += ntg) {
-        const int j = base + ki;
+        const int64_t j = base + ki;
         if (j >= 0 && j < args.IW) {
             lmax = max(lmax, src[src_off + j]);
         }
@@ -115,7 +116,7 @@ kernel void kernel_pool_1d_max_f32(
 
     threadgroup float * shared_max = (threadgroup float *) shmem;
 
-    if (ntg > N_SIMDWIDTH) {
+    if (ntg > sgptg) {
         if (sgitg == 0) {
             shared_max[tiisg] = -INFINITY;
         }
@@ -144,24 +145,25 @@ kernel void kernel_pool_1d_avg_f32(
         uint tpitg[[thread_position_in_threadgroup]],
         uint sgitg[[simdgroup_index_in_threadgroup]],
         uint tiisg[[thread_index_in_simdgroup]],
+        uint sgptg[[threads_per_simdgroup]],
         uint ntg[[threads_per_threadgroup]]) {
     if (tgpig >= args.np) {
         return;
     }
 
-    const int out = (int) tgpig;
-    const int ow  = out % (int) args.OW;
-    const int row = out / (int) args.OW;
+    const int64_t out = (int64_t) tgpig;
+    const int64_t ow  = out % args.OW;
+    const int64_t row = out / args.OW;
 
-    const int base     = ow * args.s0 - args.p0;
-    const int src_off  = row * args.IW;
-    const int dst_off  = row * args.OW;
+    const int64_t base    = ow * (int64_t) args.s0 - (int64_t) args.p0;
+    const int64_t src_off = row * args.IW;
+    const int64_t dst_off = row * args.OW;
 
     float lsum = 0.0f;
     int   lcnt = 0;
 
     for (int ki = tpitg; ki < args.k0; ki += ntg) {
-        const int j = base + ki;
+        const int64_t j = base + ki;
         if (j >= 0 && j < args.IW) {
             lsum += src[src_off + j];
             lcnt += 1;
@@ -172,9 +174,9 @@ kernel void kernel_pool_1d_avg_f32(
     float cnt = simd_sum((float) lcnt);
 
     threadgroup float * shared_sum = (threadgroup float *) shmem;
-    threadgroup float * shared_cnt = (threadgroup float *) shmem + N_SIMDWIDTH;
+    threadgroup float * shared_cnt = (threadgroup float *) shmem + sgptg;
 
-    if (ntg > N_SIMDWIDTH) {
+    if (ntg > sgptg) {
         if (sgitg == 0) {
             shared_sum[tiisg] = 0.0f;
             shared_cnt[tiisg] = 0.0f;

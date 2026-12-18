@@ -730,7 +730,26 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = node.il >= 0 ? model.dev_layer(node.il) : model.dev_output();
 
-            if (device_fused != device_layer) {
+            const auto is_gpu_dev = [](ggml_backend_dev_t dev) {
+                if (!dev) {
+                    return false;
+                }
+                const auto type = ggml_backend_dev_type(dev);
+                return type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                       type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+            };
+
+            // A weightless fused op at a layer boundary (such as DSV4_HC_PRE reading the previous
+            // layer's tensors) can legitimately stay on the previous GPU. Keep it enabled when it
+            // runs on a GPU, device_layer is not a META device (which must not silently fall back
+            // to a single sub-GPU), and device_layer also supports the op.
+            const bool supported_on_other_gpu =
+                    device_layer != nullptr &&
+                    ggml_backend_dev_type(device_layer) != GGML_BACKEND_DEVICE_TYPE_META &&
+                    is_gpu_dev(device_fused) &&
+                    ggml_backend_dev_supports_op(device_layer, node.tensor);
+
+            if (device_fused != device_layer && !supported_on_other_gpu) {
                 if (node.il >= 0) {
                     LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                             "is assigned to device %s (usually due to missing support)\n",

@@ -1113,7 +1113,63 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     }
 }
 
-// 64-lane cards: the same three kernels indexed by thread position, with no SIMD-group lanes.
+// 64-lane cards: wave64 Sinkhorn comb (4 tokens per 64-lane simdgroup) and
+// thread-position-indexed pre/post kernels without SIMD-group shuffles.
+kernel void kernel_dsv4_hc_comb_f32_w64(
+        constant ggml_metal_kargs_dsv4_hc_comb & args,
+        device const char * mixes,
+        device const char * scale,
+        device const char * base,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr ushort hc = 4;
+    constexpr ushort comb_offset = 2*hc;
+
+    const ushort lane = tiisg & 15;
+    const int it = ((int) tgpig.x*ntg.y + sgitg)*4 + (int) (tiisg >> 4);
+
+    const float scale_comb = *(device const float *) (scale + 2*args.nb_s0);
+
+    float v = 0.0f;
+    if (it < args.n_tokens) {
+        v = *(device const float *) (mixes + (comb_offset + lane)*args.nb_m0 + (uint64_t) it*args.nb_m1)*scale_comb
+          + *(device const float *) (base  + (comb_offset + lane)*args.nb_b0);
+    }
+
+    // Softmax across destinations (the four contiguous lanes for each source).
+    float vmax = max(v, simd_shuffle_xor(v, 1));
+    vmax = max(vmax, simd_shuffle_xor(vmax, 2));
+    v = exp(v - vmax);
+
+    float sum = v + simd_shuffle_xor(v, 1);
+    sum += simd_shuffle_xor(sum, 2);
+    v = v/sum + args.eps;
+
+    // Normalize columns: equal destination indices are four lanes apart.
+    sum = v + simd_shuffle_xor(v, 4);
+    sum += simd_shuffle_xor(sum, 8);
+    v /= sum + args.eps;
+
+    for (int i = 1; i < args.n_iter; ++i) {
+        sum = v + simd_shuffle_xor(v, 1);
+        sum += simd_shuffle_xor(sum, 2);
+        v /= sum + args.eps;
+
+        sum = v + simd_shuffle_xor(v, 4);
+        sum += simd_shuffle_xor(sum, 8);
+        v /= sum + args.eps;
+    }
+
+    if (it < args.n_tokens) {
+        const ushort idst = lane & 3;
+        const ushort isrc = lane >> 2;
+        *(device float *) (dst + idst*args.nb_d0 + isrc*args.nb_d1 + (uint64_t) it*args.nb_d2) = v;
+    }
+}
+
 kernel void kernel_dsv4_hc_pre_f32_w64(
         constant ggml_metal_kargs_dsv4_hc_pre & args,
         device const char * x,
@@ -1207,6 +1263,47 @@ kernel void kernel_dsv4_hc_post_nocomb_f32_w64(
         const float pv = *(device const float *) (post + idst*args.nb_p0 + it*args.nb_p1);
         const float rv = *(device const float *) (rb + idst*args.nb_r1);
         *(device float *) (dst + i0*args.nb_d0 + idst*args.nb_d1 + it*args.nb_d2) = xv*pv + rv;
+    }
+}
+
+kernel void kernel_dsv4_hc_post_f32_w64(
+        constant ggml_metal_kargs_dsv4_hc_post & args,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device const char * comb,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr ushort hc = 4;
+
+    const int it = tgpig.y;
+    const int i0 = ((int) tgpig.x*ntg.y + tpitg.y)*ntg.x + tpitg.x;
+
+    if (i0 >= args.n_embd) {
+        return;
+    }
+
+    const float xv = *(device const float *) (x + (uint64_t) i0*args.nb_x0 + (uint64_t) it*args.nb_x1);
+    float result[hc];
+    FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
+        const float pv = *(device const float *) (post + (uint64_t) idst*args.nb_p0 + (uint64_t) it*args.nb_p1);
+        result[idst] = xv*pv;
+    }
+
+    device const char * rb = residual + (uint64_t) i0*args.nb_r0 + (uint64_t) it*args.nb_r2;
+    device const char * cb = comb     + (uint64_t) it*args.nb_c2;
+    FOR_UNROLL (ushort isrc = 0; isrc < hc; ++isrc) {
+        const float rv = *(device const float *) (rb + (uint64_t) isrc*args.nb_r1);
+        FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
+            const float cv = *(device const float *) (cb + (uint64_t) idst*args.nb_c0 + (uint64_t) isrc*args.nb_c1);
+            result[idst] = fma(rv, cv, result[idst]);
+        }
+    }
+
+    FOR_UNROLL (ushort idst = 0; idst < hc; ++idst) {
+        *(device float *) (dst + (uint64_t) i0*args.nb_d0 + (uint64_t) idst*args.nb_d1 + (uint64_t) it*args.nb_d2) = result[idst];
     }
 }
 

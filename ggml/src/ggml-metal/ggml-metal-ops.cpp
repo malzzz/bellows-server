@@ -2919,12 +2919,19 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(base),  3);
                 ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),    4);
 
-                // One SIMDgroup owns one 4x4 Sinkhorn matrix. Packing up to four
-                // independent tokens per threadgroup keeps both decode and prompt
-                // dispatches compact without any threadgroup-memory synchronization.
-                const int nsg = std::min(4, args.n_tokens);
-                ggml_metal_encoder_dispatch_threadgroups(
-                        enc, (args.n_tokens + nsg - 1)/nsg, 1, 1, 32, nsg, 1);
+                // One wave32 SIMDgroup owns one 4x4 Sinkhorn matrix; on wave64, four
+                // independent tokens share one 64-lane SIMDgroup (16 lanes each).
+                const bool w64 = ggml_metal_device_get_props(ctx->dev)->simd_width == 64;
+                if (w64) {
+                    const int n_waves = (args.n_tokens + 3)/4;
+                    const int nsg = std::min(4, n_waves);
+                    ggml_metal_encoder_dispatch_threadgroups(
+                            enc, (n_waves + nsg - 1)/nsg, 1, 1, 64, nsg, 1);
+                } else {
+                    const int nsg = std::min(4, args.n_tokens);
+                    ggml_metal_encoder_dispatch_threadgroups(
+                            enc, (args.n_tokens + nsg - 1)/nsg, 1, 1, 32, nsg, 1);
+                }
             } break;
         case GGML_OP_DSV4_HC_PRE:
             {
@@ -4699,12 +4706,16 @@ int ggml_metal_op_pool_1d(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = ggml_metal_library_get_pipeline_pool_1d(lib, op, op_pool);
 
-    const int nth = std::min(256, std::max(1, k0));
+    const int simd_width = ggml_metal_device_get_props(ctx->dev)->simd_width;
+    const int max_tptg   = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
+    const int max_nth    = std::max(simd_width, (std::min(256, std::min(max_tptg, simd_width*simd_width))/simd_width)*simd_width);
+    const int nth_raw    = std::min(max_nth, std::max(1, k0));
+    const int nth        = std::min(max_nth, ((nth_raw + simd_width - 1)/simd_width)*simd_width);
     const int ntg = (int) np;
 
     const size_t smem = op_pool == GGML_OP_POOL_AVG ?
-        2*32*sizeof(float) :
-        32*sizeof(float);
+        2*(size_t) simd_width*sizeof(float) :
+        (size_t) simd_width*sizeof(float);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args_pool_1d, sizeof(args_pool_1d),  0);
