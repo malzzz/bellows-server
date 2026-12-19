@@ -1787,8 +1787,11 @@ int ggml_metal_mv_nc2_rows(ggml_type type, int simd_width, int ne11, int ne01, i
             return 0;
         }
         if (w64) {
-            // q8_0 on 64 lanes: few rows want more groups, a short row stays on the batched kernel
+            // q8_0 on 64 lanes: skinny shapes stay on r1_w64 for higher CU occupancy
             if (type == GGML_TYPE_Q8_0) {
+                if (ne01 <= 256) {
+                    return 0;
+                }
                 return ne01 < 2048 ? 2 : (ne00 >= 2048 || ne01 >= 8192 ? 8 : 0);
             }
             return 0;
@@ -1799,7 +1802,7 @@ int ggml_metal_mv_nc2_rows(ggml_type type, int simd_width, int ne11, int ne01, i
         }
     }
     switch (type) {
-        case GGML_TYPE_Q4_K: return w64 ? (ne11 == 2 ? 8 : 0) : 4;
+        case GGML_TYPE_Q4_K: return w64 ? (ne11 == 2 && ne01 > 512 ? 8 : 0) : 4;
         // on 32 lanes four columns of q4_0/q4_1 stay on the batched kernel, which reads them
         // faster; on 64 lanes eight rows per simdgroup beat it at two and four columns. q4_0 only
         // keeps eight for a pair where the grid comes out in whole waves or is large enough
@@ -1808,13 +1811,13 @@ int ggml_metal_mv_nc2_rows(ggml_type type, int simd_width, int ne11, int ne01, i
         case GGML_TYPE_Q4_1: return w64 ? 8 : (ne11 == 2 ? 4 : 0);
         case GGML_TYPE_Q5_0: return w64 ? 8 : 4;
         case GGML_TYPE_Q5_1: return 4;
-        // four q8_0 columns in one pass on 64 lanes; two passes of two cost twice the reads
-        case GGML_TYPE_Q8_0: return w64 ? (ne11 == 4 ? (ne01 >= 2048 ? 4 : 2) : 8) : 0;
+        // four q8_0 columns in one pass on 64 lanes; skinny shapes stay on r1_w64 for CU occupancy
+        case GGML_TYPE_Q8_0: return w64 ? (ne01 <= 256 ? 0 : (ne11 == 4 ? (ne01 >= 2048 ? 4 : 2) : 8)) : 0;
         case GGML_TYPE_IQ3_S: return w64 ? nc2_probe() : 8;
         case GGML_TYPE_IQ3_XXS: return w64 ? nc2_probe() : 8;
         // 64 lanes only gain on matrices of few rows, with two rows per simdgroup
-        case GGML_TYPE_Q5_K: return w64 ? (nc2_probe() ? nc2_probe() : (ne11 == 2 && ne01 <= 5120 ? 2 : 0)) : 4;
-        case GGML_TYPE_Q6_K: return w64 ? nc2_probe() : (ne11 == 2 ? 2 : 0);
+        case GGML_TYPE_Q5_K: return w64 ? (nc2_probe() ? nc2_probe() : (ne11 == 2 && ne01 > 256 && ne01 <= 5120 ? 2 : 0)) : 4;
+        case GGML_TYPE_Q6_K: return w64 ? (nc2_probe() ? nc2_probe() : (ne11 == 2 && ne01 > 512 ? 2 : 0)) : (ne11 == 2 ? 2 : 0);
         default: return 0;
     }
 }
@@ -2345,6 +2348,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 // the 64-lane twin of this kernel lives in mul_mv_w64.metal
                 if (simd_width == 64 && TOSH_ENV("TOSH_MV_W64_DISABLE") == nullptr) {
                     w64 = true;
+                    // 4 simdgroups share the 8 KiB staged grid and amortize y across 8 rows/wave
+                    if (TOSH_ENV("TOSH_MV_IQ1S_R8_DISABLE") == nullptr) {
+                        nsg    = 4;
+                        nr0    = 8;
+                        suffix = "_r8";
+                    }
                 }
             } break;
         case GGML_TYPE_IQ1_M:
@@ -3114,6 +3123,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         // in before the block below, so the shared buffer is sized for the rows actually used.
         nsg = 1;
         suffix = "";
+        if (tsrc0 == GGML_TYPE_IQ1_S && TOSH_ENV("TOSH_MVID_IQ1S_R8_DISABLE") == nullptr) {
+            // 4 simdgroups share the 8 KiB staged grid and amortize y across 8 rows/wave
+            nsg    = 4;
+            nr0    = 8;
+            suffix = "_r8";
+        }
         if (tsrc0 == GGML_TYPE_Q5_K && ne00 <= 512) {
             if (ne01 >= 1024 && TOSH_ENV("TOSH_MVID_Q5K_L32R8_DISABLE") == nullptr) {
                 nr0    = 8;

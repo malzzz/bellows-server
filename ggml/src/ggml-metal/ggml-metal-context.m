@@ -384,7 +384,8 @@ struct ggml_metal {
     int                  fb_split_idx;
     int                  fused_cb_rounds;  // oneshot rounds already merged into cmd_buf_hold
 
-    // true once this context joins a dedicated one-shot publish ring (must flush held buffers on sync)
+    // true once this context participates in cross-device copies/links or a one-shot ring
+    bool has_xdev;
     bool has_os_ring;
 };
 
@@ -1117,7 +1118,7 @@ static void ggml_metal_cmd_buf_hold_flush(ggml_metal_t ctx) {
 static void ggml_metal_flush_all_held(ggml_metal_t self) {
     ggml_metal_fb_residual_flush(self, nil);
     ggml_metal_cmd_buf_hold_flush(self);
-    if (self->n_xlinks == 0 && !self->has_os_ring) {
+    if (!self->has_xdev && !self->has_os_ring) {
         return;
     }
     ggml_metal_t snap[GGML_METAL_MAX_CTXS];
@@ -1125,7 +1126,7 @@ static void ggml_metal_flush_all_held(ggml_metal_t self) {
     os_unfair_lock_lock(&g_metal_ctxs_lock);
     for (int i = 0; i < GGML_METAL_MAX_CTXS; ++i) {
         ggml_metal_t c = g_metal_ctxs[i];
-        if (c != NULL && c != self && (c->n_xlinks > 0 || c->has_os_ring)) {
+        if (c != NULL && c != self && (c->has_xdev || c->has_os_ring)) {
             snap[n++] = c;
         }
     }
@@ -2232,6 +2233,8 @@ static struct ggml_metal_xdev_link * ggml_metal_xdev_link_get(
         }
     }
 
+    ctx_src->has_xdev = true;
+    ctx_dst->has_xdev = true;
     return link;
 }
 
@@ -2242,11 +2245,11 @@ static bool ggml_metal_xdev_link_reserve(ggml_metal_t ctx_src, ggml_metal_t ctx_
     }
 
     if (link->cap < size) {
-        // flush any held buffers before waiting on done events during link resize
-        ggml_metal_fb_residual_flush(ctx_src, nil);
-        ggml_metal_fb_residual_flush(ctx_dst, nil);
-        ggml_metal_cmd_buf_hold_flush(ctx_src);
-        ggml_metal_cmd_buf_hold_flush(ctx_dst);
+        // flush any held buffers on linked contexts before waiting on done events during link resize
+        ggml_metal_flush_all_held(ctx_src);
+        if (ctx_dst != ctx_src) {
+            ggml_metal_flush_all_held(ctx_dst);
+        }
         // resizing frees pages a queued blit may still read; both paths use these buffers, so
         // wait each one out on the events it signals
         if (link->seq > 0 && ![link->ev_done waitUntilSignaledValue:link->seq timeoutMS:10000]) {
@@ -2372,10 +2375,10 @@ static bool ggml_metal_cpy_xdev_peer(ggml_metal_t ctx_src, ggml_metal_t ctx_dst,
         }
 
         if (link->peer_src != metal_src) {
-            ggml_metal_fb_residual_flush(ctx_src, nil);
-            ggml_metal_fb_residual_flush(ctx_dst, nil);
-            ggml_metal_cmd_buf_hold_flush(ctx_src);
-            ggml_metal_cmd_buf_hold_flush(ctx_dst);
+            ggml_metal_flush_all_held(ctx_src);
+            if (ctx_dst != ctx_src) {
+                ggml_metal_flush_all_held(ctx_dst);
+            }
             // Wait before replacing a remote view still used by the last blit.
             if (link->peer_view != nil && link->seq > 0 &&
                 ![link->ev_done waitUntilSignaledValue:link->seq timeoutMS:10000]) {
@@ -2510,10 +2513,16 @@ static bool ggml_metal_cpy_xdev_events(ggml_metal_t ctx_src, ggml_metal_t ctx_ds
     const uint64_t seq = ++link->seq;
     const bool wait_x = link->seq_x > link->seq_x_acked;
     const uint64_t wait_x_seq = link->seq_x;
+    if ((seq > 1 || wait_x) &&
+        (ctx_dst->cmd_buf_hold != nil || ctx_dst->enc_hold != NULL || ctx_dst->has_os_ring)) {
+        // commit any held buffer on ctx_dst (and linked peers it may wait on) before ctx_src waits
+        ggml_metal_flush_all_held(ctx_dst);
+    }
     if (wait_x) {
-        // commit any held buffer on ctx_dst carrying ev_x_done before ctx_src waits on it
-        ggml_metal_cmd_buf_hold_flush(ctx_dst);
         link->seq_x_acked = wait_x_seq;
+    }
+    if (ctx_src->has_os_ring && (ctx_src->cmd_buf_hold != nil || ctx_src->enc_hold != NULL)) {
+        ggml_metal_flush_all_held(ctx_src);
     }
 
     @autoreleasepool {
@@ -2587,11 +2596,11 @@ bool ggml_metal_cpy_tensor_async_ex(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, 
             return false;
         }
 
-        // both buffers must be private for the cross-device blits
+        // Cross-device shared-event staging defaults on; TOSH_MGPU_EVENTS=0 disables it.
         static int use_events = -1;
         if (use_events < 0) {
             const char * v = TOSH_ENV("TOSH_MGPU_EVENTS");
-            use_events = (v && v[0] == '1') ? 1 : 0;
+            use_events = (v && v[0] == '0') ? 0 : 1;
         }
         // Infinity Fabric peer copy defaults on for bridged peerGroupID pairs; TOSH_MGPU_PEER=0 disables it.
         static int use_peer = -1;
@@ -3697,7 +3706,7 @@ static bool ggml_metal_tp2_peer_eligible(ggml_metal_t ctx_self, ggml_metal_t ctx
 
 // A view of the peer's buffer, valid on this card. Rebuilt only when the peer hands over a
 // different MTLBuffer, and never while an exchange that reads the old one is still queued.
-static id<MTLBuffer> ggml_metal_tp2_peer_view(struct ggml_metal_xdev_link * link,
+static id<MTLBuffer> ggml_metal_tp2_peer_view(ggml_metal_t ctx_self, struct ggml_metal_xdev_link * link,
                                               id<MTLBuffer> metal_peer, id<MTLDevice> dev_self,
                                               bool same_dev) {
 #if TARGET_OS_OSX
@@ -3708,9 +3717,11 @@ static id<MTLBuffer> ggml_metal_tp2_peer_view(struct ggml_metal_xdev_link * link
         return link->peer_x_view;
     }
 
-    if (link->peer_x_view != nil && link->seq_x > 0 &&
-        ![link->ev_x_done waitUntilSignaledValue:link->seq_x timeoutMS:10000]) {
-        return nil;
+    if (link->peer_x_view != nil && link->seq_x > 0) {
+        ggml_metal_flush_all_held(ctx_self);
+        if (![link->ev_x_done waitUntilSignaledValue:link->seq_x timeoutMS:10000]) {
+            return nil;
+        }
     }
 
     [link->peer_x_view release];
@@ -3725,7 +3736,7 @@ static id<MTLBuffer> ggml_metal_tp2_peer_view(struct ggml_metal_xdev_link * link
 
     return link->peer_x_view;
 #else
-    GGML_UNUSED(link); GGML_UNUSED(metal_peer); GGML_UNUSED(dev_self); GGML_UNUSED(same_dev);
+    GGML_UNUSED(ctx_self); GGML_UNUSED(link); GGML_UNUSED(metal_peer); GGML_UNUSED(dev_self); GGML_UNUSED(same_dev);
     return nil;
 #endif
 }
@@ -3740,8 +3751,11 @@ static bool ggml_metal_xdev_shadow_reserve(ggml_metal_t ctx_owner, struct ggml_m
     }
 
     // resizing frees pages a queued exchange may still be reading through a remote view
-    if (link->seq_x > 0 && ![link->ev_x_done waitUntilSignaledValue:link->seq_x timeoutMS:10000]) {
-        return false;
+    if (link->seq_x > 0) {
+        ggml_metal_flush_all_held(ctx_owner);
+        if (![link->ev_x_done waitUntilSignaledValue:link->seq_x timeoutMS:10000]) {
+            return false;
+        }
     }
 
     id<MTLDevice> dev = ggml_metal_device_get_obj(ctx_owner->dev);
@@ -4102,7 +4116,7 @@ static bool ggml_metal_exchange_reduce_peer(ggml_metal_t ctx_self, ggml_metal_t 
 
     // the view lives on the link the peer's data travels in on, which is the one the wait
     // below names, so the two cannot get out of step
-    id<MTLBuffer> view = ggml_metal_tp2_peer_view(link_in, metal_peer, dev_self, same_dev);
+    id<MTLBuffer> view = ggml_metal_tp2_peer_view(ctx_self, link_in, metal_peer, dev_self, same_dev);
     if (view == nil) {
         return false;
     }

@@ -867,6 +867,8 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         // the first layer's attention collapses with the identity pre-mix: copy 0
         cur = pre_prev ? build_hc_pre(inpL, pre_prev, il) : ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, n_tokens, inpL->nb[2], 0));
         cb(cur, "hc_attn_pre", il);
+        // expand the previous layer's FFN + hc_attn_pre before build_attention41 mirrors KV to the next device
+        ggml_build_forward_expand(gf, cur);
 
         cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);

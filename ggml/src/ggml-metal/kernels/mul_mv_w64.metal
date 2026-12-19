@@ -3012,21 +3012,6 @@ void kernel_mul_mv_iq1_s_f32_w64_impl(
 
     const int first_row = (r0 * NSG + sgitg) * nr0;
 
-    const uint i12 = im%FC_mul_mv_ne12;
-    const uint i13 = im/FC_mul_mv_ne12;
-
-    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
-    const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
-
-    device const block_iq1_s * x = (device const block_iq1_s *) (src0 + offset0);
-    device const float       * y = (device const float       *) (src1 + offset1);
-
-    // compute-bound: two lanes split the block, two grids each
-    float yl[16];
-    float sumf[nr0]={0.f};
-
-    const int nb32 = nb * (QK_K / 32);
-
     // the 2048-entry grid is read from constant memory on every inner step, four divergent
     // loads per row; staging it once per threadgroup is what iq2_s already does
     threadgroup uint32_t * sgrid = (threadgroup uint32_t *)(shmem);
@@ -3036,6 +3021,27 @@ void kernel_mul_mv_iq1_s_f32_w64_impl(
         for (int i = gid; i < NGRID_IQ1S; i += gsz) sgrid[i] = iq1s_grid_gpu[i];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+
+    if (first_row >= args.ne01) {
+        return;
+    }
+
+    const int max_row = args.ne01 - first_row - 1;
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const uint64_t offset0 = (uint64_t) first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset1 = (uint64_t)        r1*args.nb11 + (i12           )*args.nb12 + (i13           )*args.nb13;
+
+    device const block_iq1_s * x = (device const block_iq1_s *) (src0 + offset0);
+    device const float       * y = (device const float       *) (src1 + offset1);
+
+    // compute-bound: two lanes split the block, two grids each
+    float yl[16];
+    float sumf[nr0]={0.f};
+
+    const int nb32 = nb * (QK_K / 32);
 
     const short ix = tiisg/2;
     const short hf = tiisg%2;
@@ -3077,9 +3083,10 @@ void kernel_mul_mv_iq1_s_f32_w64_impl(
             }
             sumf[row] += (float)dh[0] * (sum + sumy * (qh[0] & 0x8000 ? -1 - IQ1S_DELTA : -1 + IQ1S_DELTA)) * (2*((qh[0] >> 12) & 7) + 1);
 
-            dh += args.nb01/2;
-            qs += args.nb01;
-            qh += args.nb01/2;
+            const uint64_t step = row < max_row ? args.nb01 : 0;
+            dh += step/2;
+            qs += step;
+            qh += step/2;
         }
 
         y4 += 16 * FC_mul_mv_nw;
@@ -8533,6 +8540,7 @@ template [[host_name("kernel_mul_mv_id_q5_K_f32_L32_w64")]] kernel kernel_mul_mv
 template [[host_name("kernel_mul_mv_id_q5_K_f32_L32r8_w64")]] kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_q5_K_f32_L32_w64_impl<8>>>;
 template [[host_name("kernel_mul_mv_id_q6_K_f32_w64")]] kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_q6_K_f32_w64_impl<4>>>;
 template [[host_name("kernel_mul_mv_id_iq1_s_f32_w64")]] kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_iq1_s_f32_w64_impl<N_R0_IQ1_S>>>;
+template [[host_name("kernel_mul_mv_id_iq1_s_f32_r8_w64")]] kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_iq1_s_f32_w64_impl<8>>>;
 template [[host_name("kernel_mul_mv_id_iq1_m_f32_w64")]] kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_iq1_m_f32_w64_impl<N_R0_IQ1_M>>>;
 template [[host_name("kernel_mul_mv_id_iq2_s_f32_w64")]] kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_iq2_s_f32_w64_impl<N_R0_IQ2_S>>>;
 template [[host_name("kernel_mul_mv_id_iq2_xs_f32_w64")]] kernel kernel_mul_mv_id_w64_t kernel_mul_mv_id_w64<mmv_w64_fn<kernel_mul_mv_iq2_xs_f32_w64_impl<N_R0_IQ2_XS>>>;

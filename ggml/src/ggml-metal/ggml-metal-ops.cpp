@@ -5459,6 +5459,30 @@ static bool ext_loses_w64(ggml_type t, int ne11) {
     }
 }
 
+// on 64 lanes, skinny matrices under-occupy the batched ext kernels when fallback can use
+// mul_mv (ne11 <= 8); keep ext for ne11 > 8 where fallback would hit tiled mul_mm
+static bool ext_skinny_w64(ggml_type t, int64_t eff_rows, int64_t ne11) {
+    if (ne11 > 8) {
+        return false;
+    }
+    switch (t) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+            return eff_rows <= 128 || (eff_rows <= 256 && ne11 <= 4) || (eff_rows <= 384 && ne11 <= 2);
+        case GGML_TYPE_BF16:
+            return eff_rows <= 128 || (eff_rows <= 256 && ne11 <= 3);
+        case GGML_TYPE_Q8_0:
+            return eff_rows <= 256;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q6_K:
+            return eff_rows <= 384 || (eff_rows <= 512 && ne11 <= 3);
+        case GGML_TYPE_Q5_K:
+            return eff_rows <= 576;
+        default:
+            return false;
+    }
+}
+
 // nine and ten columns only beat the tile with five per group, which needs the two-row variant
 // and a cheap dequant: q5_K measures flat there and q6_K loses
 static bool ext_wide_group(ggml_type tsrc0) {
@@ -5921,9 +5945,11 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     // wave64 1-pass multi-row x multi-column path for Q6_K/Q4_K/Q8_0/BF16 (M=2..8 in 1 pass)
     static const bool ext_disabled    = TOSH_ENV("TOSH_EXT_DISABLE") != nullptr;
     static const bool ext_w64_disable = TOSH_ENV("TOSH_EXT_W64_DISABLE") != nullptr;
+    const int64_t ext_eff_rows = (int64_t) ne01 * ne12 * ne13;
     if (!ext_disabled && !ext_w64_disable &&
         props_dev->simd_width == 64 && props_dev->wave64_decode &&
-        op->src[1]->type == GGML_TYPE_F32 && ne11 >= 2) {
+        op->src[1]->type == GGML_TYPE_F32 && ne11 >= 2 &&
+        !ext_skinny_w64(op->src[0]->type, ext_eff_rows, ne11)) {
         const ggml_type tsrc0 = op->src[0]->type;
         const bool src1_al16 =
             nb10 == sizeof(float) &&
@@ -6034,6 +6060,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     if (!ext_disabled &&
         (props_dev->simd_width == 32 || (props_dev->simd_width == 64 && props_dev->wave64_decode)) &&
         !(props_dev->simd_width == 64 && ext_loses_w64(op->src[0]->type, ne11)) &&
+        !(props_dev->simd_width == 64 && ext_skinny_w64(op->src[0]->type, ext_eff_rows, ne11)) &&
         ggml_metal_mv_nc2_rows(op->src[0]->type, props_dev->simd_width, ne11, ne01, ne00) == 0 &&
         op->src[1]->type == GGML_TYPE_F32 && (ne00%128 == 0) &&
         (
@@ -6120,7 +6147,10 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
             case 8:
                 r1ptg = 4; break;
             case 5:
-                r1ptg = 5; break;
+                // F32/F16 r1ptg=5 spills registers on wave64; two passes of r1ptg=4 are >2x faster
+                r1ptg = (props_dev->simd_width == 64 &&
+                         (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16)) ? 4 : 5;
+                break;
             default:
                 r1ptg = 4; break;
         };
@@ -7654,6 +7684,26 @@ static int64_t ggml_metal_fa_wg_dk64_min_kv_w64(int64_t n_head, int64_t n_head_k
     return 0;
 }
 
+// Minimum effective KV length before 32-way split pays for wide heads on 64-CU wave64 GPUs; 0 disables it.
+static int64_t ggml_metal_fa_wg_wide_min_kv_w64(int64_t n_heads, int64_t dk, int64_t dv) {
+    if (n_heads <= 8) {
+        return 1024;
+    }
+    if (n_heads <= 16) {
+        return 2048;
+    }
+    if (n_heads <= 32) {
+        if (dk != dv) {
+            return 2048;
+        }
+        return dk == 256 ? 8192 : 4096;
+    }
+    if (dk == dv && (n_heads % 64 == 0)) {
+        return 0;
+    }
+    return 16384;
+}
+
 // A kernel the driver refuses to build (local memory over the device limit) is refused
 // every time, and asking again costs a compile per layer and token.
 static ggml_metal_pipeline_with_params ggml_metal_fa_amd_pipeline(ggml_metal_library_t lib, const char * base, bool has_bias_idx) {
@@ -8534,10 +8584,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                              wg_dk64_min_kv > 0 && wg_kv_eff >= wg_dk64_min_kv;
         const bool wg_dk128 = (ne00 == 128 && ne20 == 128 && wg_dk128_width_ok &&
                                wg_dk128_min_kv > 0 && wg_kv_eff >= wg_dk128_min_kv) || wg_dk64;
+        const int64_t wg_wide_min_kv = props_dev->simd_width == 64
+                                     ? ggml_metal_fa_wg_wide_min_kv_w64(ne02 * ne03, ne00, ne20)
+                                     : 1024;
         int fa_amd_nwg =
             (wg_wide_head || wg_dk128) && ne01 == 1 &&
             (props_dev->simd_width == 32 || props_dev->simd_width == 64) &&
-            (wg_dk128 || wg_kv_eff >= 1024) &&
+            (wg_dk128 || (wg_wide_min_kv > 0 && wg_kv_eff >= wg_wide_min_kv)) &&
             TOSH_ENV("TOSH_FA_WG_DISABLE") == NULL ? 32 : 1;
 
         char fa_amd_wg_pipeline[96];
