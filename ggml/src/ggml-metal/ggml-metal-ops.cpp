@@ -5474,10 +5474,9 @@ static bool ext_skinny_w64(ggml_type t, int64_t eff_rows, int64_t ne11) {
         case GGML_TYPE_Q8_0:
             return eff_rows <= 256;
         case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
             return eff_rows <= 384 || (eff_rows <= 512 && ne11 <= 3);
-        case GGML_TYPE_Q5_K:
-            return eff_rows <= 576;
         default:
             return false;
     }
@@ -5942,7 +5941,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     const int16_t r2 = ne12/ne02;
     const int16_t r3 = ne13/ne03;
 
-    // wave64 1-pass multi-row x multi-column path for Q6_K/Q4_K/Q8_0/BF16 (M=2..8 in 1 pass)
+    // wave64 1-pass multi-row x multi-column path for Q6_K/Q5_K/Q4_K/Q8_0/BF16 (M=2..8 in 1 pass)
     static const bool ext_disabled    = TOSH_ENV("TOSH_EXT_DISABLE") != nullptr;
     static const bool ext_w64_disable = TOSH_ENV("TOSH_EXT_W64_DISABLE") != nullptr;
     const int64_t ext_eff_rows = (int64_t) ne01 * ne12 * ne13;
@@ -5963,7 +5962,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                 stream_ok = ne00 >= 256 && ne00 % 256 == 0 &&
                             nb01 % 2 == 0 && (ne02 == 1 || nb02 % 2 == 0) && (ne03 == 1 || nb03 % 2 == 0) &&
                             ((uintptr_t) op->src[0]->data % 2 == 0);
-            } else if (tsrc0 == GGML_TYPE_Q4_K) {
+            } else if (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q5_K) {
                 stream_ok = ne00 >= 256 && ne00 % 256 == 0 &&
                             nb01 % 16 == 0 && (ne02 == 1 || nb02 % 16 == 0) && (ne03 == 1 || nb03 % 16 == 0) &&
                             ((uintptr_t) op->src[0]->data % 16 == 0);
@@ -5996,7 +5995,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                     use_sw16 = ne00 <= 128 || (ne00 <= 256 && r1ptg >= 3) || (ne00 <= 512 && r1ptg >= 6);
                 } else if (tsrc0 == GGML_TYPE_Q8_0) {
                     use_sw16 = ne00 <= 256 || (ne00 <= 512 && r1ptg >= 4);
-                } else if (tsrc0 == GGML_TYPE_Q6_K) {
+                } else if (tsrc0 == GGML_TYPE_Q6_K || tsrc0 == GGML_TYPE_Q5_K) {
                     use_sw16 = ne00 <= 512;
                 } else if (tsrc0 == GGML_TYPE_Q4_K) {
                     use_sw16 = (ne00 <= 512 && r1ptg <= 6) || r1ptg <= 2;
@@ -6012,6 +6011,8 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                 if (ne01 >= 8192 || (ne01 >= 2048 && r1ptg <= 6)) {
                     nr0 = 8;
                 }
+            } else if (tsrc0 == GGML_TYPE_Q5_K && r1ptg >= 7 && ne01 >= 4096) {
+                nr0 = 8;
             } else if (tsrc0 == GGML_TYPE_Q4_K && r1ptg >= 5 && r1ptg <= 6 && ne01 >= 2048) {
                 nr0 = 8;
             }
@@ -7211,7 +7212,12 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             op->src[0]->type == GGML_TYPE_F8_E4M3) {
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0 - 1)/(nr0), (_ne1 + nr1 - 1)/nr1, ne123, id_nth, nsg, 1);
         } else {
-            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0*nsg - 1)/(nr0*nsg), (_ne1 + nr1 - 1)/nr1, ne123, id_nth, nsg, 1);
+            int ntg0 = (ne01 + nr0*nsg - 1)/(nr0*nsg);
+            if (pipeline.ntg > 0) {
+                const int cap = std::max(1, (int) ((pipeline.ntg + ne123 - 1) / ne123));
+                ntg0 = std::min(ntg0, cap);
+            }
+            ggml_metal_encoder_dispatch_threadgroups(enc, ntg0, (_ne1 + nr1 - 1)/nr1, ne123, id_nth, nsg, 1);
         }
     }
 
