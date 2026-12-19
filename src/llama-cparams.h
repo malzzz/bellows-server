@@ -41,6 +41,7 @@ struct llama_cparams {
     bool flash_attn;
     bool auto_fa;
     bool fused_dsv4_hc_pre;
+    bool fused_dsv4_hc_mix;
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;
     bool auto_fhc;

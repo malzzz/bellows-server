@@ -1512,6 +1512,7 @@ struct llama_model::impl {
     layer_dev dev_input = {};
     layer_dev dev_output = {};
     std::vector<layer_dev> dev_layer;
+    std::unordered_map<std::string, layer_dev> auto_tensor_dev;
 
     bool has_tensor_overrides;
 
@@ -2104,6 +2105,329 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->dev_output = get_layer_buft_list(n_phys);
     }
 
+    pimpl->auto_tensor_dev.clear();
+
+    // When auto-splitting across multiple GPUs (no explicit -ts or -ot), check whether the
+    // equal-layer-count split overflows or starves any device (e.g. a draft model loading
+    // alongside a nearly full target model). If so, repack by actual tensor bytes and free VRAM.
+    if (split_mode == LLAMA_SPLIT_MODE_LAYER &&
+        n_devices() >= 2 &&
+        all_zero &&
+        !used_loop_split &&
+        !pimpl->has_tensor_overrides &&
+        act_gpu_layers > 0 &&
+        n_phys > 0) {
+        const size_t n_dev = n_devices();
+        std::vector<int64_t> dev_free(n_dev, 0);
+        bool have_vram = true;
+        int64_t total_free = 0;
+        for (size_t d = 0; d < n_dev; ++d) {
+            size_t free_b = 0;
+            size_t total_b = 0;
+            ggml_backend_dev_memory(devices[d].dev, &free_b, &total_b);
+            if (free_b == 0 && total_b == 0) {
+                have_vram = false;
+                break;
+            }
+            dev_free[d] = (int64_t) free_b;
+            total_free += (int64_t) free_b;
+        }
+
+        if (have_vram) {
+            auto has_prefix = [](const std::string & s, const char * p) -> bool {
+                return s.compare(0, std::strlen(p), p) == 0;
+            };
+
+            struct layer_stages {
+                int64_t bytes_attn = 0;
+                int64_t bytes_gate = 0;
+                int64_t bytes_up   = 0;
+                int64_t bytes_down = 0;
+                int64_t bytes_sh   = 0;
+                std::vector<std::string> names_gate;
+                std::vector<std::string> names_up;
+                std::vector<std::string> names_down;
+                std::vector<std::string> names_sh;
+            };
+
+            const int i_gpu_end = i_gpu_start + act_gpu_layers;
+            const bool output_on_gpu = (n_phys >= i_gpu_start && n_phys < i_gpu_end);
+            const bool tied_output = (arch != LLM_ARCH_DFLASH) && (ml.get_tensor_meta("output.weight") == nullptr);
+
+            std::vector<layer_stages> linfo(n_phys);
+            int64_t output_bytes = 0;
+
+            for (const auto & kv : ml.weights_map) {
+                const std::string & name = kv.first;
+                const int64_t nb = (int64_t) ggml_nbytes(kv.second.tensor);
+
+                if (has_prefix(name, "blk.")) {
+                    size_t dot = name.find('.', 4);
+                    if (dot == std::string::npos) {
+                        continue;
+                    }
+                    int bid = -1;
+                    try {
+                        bid = std::stoi(name.substr(4, dot - 4));
+                    } catch (...) {
+                        continue;
+                    }
+                    if (bid >= n_phys) {
+                        if (output_on_gpu) {
+                            output_bytes += nb;
+                        }
+                        continue;
+                    }
+                    if (bid < i_gpu_start || bid >= i_gpu_end) {
+                        continue;
+                    }
+
+                    const std::string suf = name.substr(dot + 1);
+                    auto & ls = linfo[bid];
+                    if (has_prefix(suf, "ffn_gate_exps.") || has_prefix(suf, "ffn_gate_chexps.") ||
+                        has_prefix(suf, "ffn_gate_up_exps.") || has_prefix(suf, "ffn_gate_up_chexps.")) {
+                        ls.bytes_gate += nb;
+                        ls.names_gate.push_back(name);
+                    } else if (has_prefix(suf, "ffn_up_exps.") || has_prefix(suf, "ffn_up_chexps.")) {
+                        ls.bytes_up += nb;
+                        ls.names_up.push_back(name);
+                    } else if (has_prefix(suf, "ffn_down_exps.") || has_prefix(suf, "ffn_down_chexps.")) {
+                        ls.bytes_down += nb;
+                        ls.names_down.push_back(name);
+                    } else if (has_prefix(suf, "ffn_gate_shexp.") || has_prefix(suf, "ffn_up_shexp.") ||
+                               has_prefix(suf, "ffn_down_shexp.")) {
+                        ls.bytes_sh += nb;
+                        ls.names_sh.push_back(name);
+                    } else {
+                        ls.bytes_attn += nb;
+                    }
+                } else if (output_on_gpu) {
+                    if (has_prefix(name, "per_layer_token_embd.") || has_prefix(name, "position_embd.") ||
+                        has_prefix(name, "token_types.") || has_prefix(name, "tok_embd.") ||
+                        has_prefix(name, "mask_embd.")) {
+                        continue;
+                    }
+                    if (has_prefix(name, "token_embd.") && !tied_output) {
+                        continue;
+                    }
+                    output_bytes += nb;
+                }
+            }
+
+            // Merge shared expert tensors into attention on non-MoE layers.
+            bool has_moe_layers = false;
+            std::vector<int64_t> slot_bytes(act_gpu_layers, 0);
+            int64_t total_gpu_bytes = 0;
+            for (int k = 0; k < act_gpu_layers; ++k) {
+                const int il = i_gpu_start + k;
+                if (il < n_phys) {
+                    auto & ls = linfo[il];
+                    if (ls.bytes_down == 0) {
+                        ls.bytes_attn += ls.bytes_sh;
+                        ls.bytes_sh = 0;
+                        ls.names_sh.clear();
+                    } else {
+                        has_moe_layers = true;
+                    }
+                    slot_bytes[k] = ls.bytes_attn + ls.bytes_gate + ls.bytes_up + ls.bytes_down + ls.bytes_sh;
+                } else {
+                    slot_bytes[k] = output_bytes;
+                }
+                total_gpu_bytes += slot_bytes[k];
+            }
+
+            auto dev_index = [&](ggml_backend_dev_t dev) -> int {
+                for (size_t d = 0; d < n_dev; ++d) {
+                    if (devices[d].dev == dev) {
+                        return (int) d;
+                    }
+                }
+                return -1;
+            };
+
+            std::vector<int64_t> default_used(n_dev, 0);
+            for (int k = 0; k < act_gpu_layers; ++k) {
+                const int il = i_gpu_start + k;
+                ggml_backend_dev_t dev = il < n_phys ? pimpl->dev_layer[il].dev : pimpl->dev_output.dev;
+                const int di = dev_index(dev);
+                if (di >= 0) {
+                    default_used[di] += slot_bytes[k];
+                }
+            }
+
+            int64_t default_min_margin = std::numeric_limits<int64_t>::max();
+            for (size_t d = 0; d < n_dev; ++d) {
+                default_min_margin = std::min(default_min_margin, dev_free[d] - default_used[d]);
+            }
+
+            constexpr int64_t MiB = 1024 * 1024;
+            constexpr int64_t target_headroom = 256 * MiB;
+
+            if (total_gpu_bytes > 0 && default_min_margin < target_headroom) {
+                std::vector<size_t> whole_dev;
+                const int64_t whole_margin = llama_pack_contiguous_by_free_vram(slot_bytes, dev_free, whole_dev);
+
+                struct pack_stage {
+                    int il; // -1 for output
+                    int kind; // 0 = attn, 1 = gate+up, 2 = gate, 3 = up, 4 = down+shexp, 5 = output
+                    int64_t bytes;
+                };
+
+                auto build_stages = [&](bool split_gu) {
+                    std::vector<pack_stage> stages;
+                    for (int k = 0; k < act_gpu_layers; ++k) {
+                        const int il = i_gpu_start + k;
+                        if (il < n_phys) {
+                            const auto & ls = linfo[il];
+                            stages.push_back({ il, 0, ls.bytes_attn });
+                            if (split_gu) {
+                                if (ls.bytes_gate > 0) {
+                                    stages.push_back({ il, 2, ls.bytes_gate });
+                                }
+                                if (ls.bytes_up > 0) {
+                                    stages.push_back({ il, 3, ls.bytes_up });
+                                }
+                            } else if (ls.bytes_gate + ls.bytes_up > 0) {
+                                stages.push_back({ il, 1, ls.bytes_gate + ls.bytes_up });
+                            }
+                            if (ls.bytes_down + ls.bytes_sh > 0) {
+                                stages.push_back({ il, 4, ls.bytes_down + ls.bytes_sh });
+                            }
+                        } else {
+                            stages.push_back({ -1, 5, output_bytes });
+                        }
+                    }
+                    return stages;
+                };
+
+                int best_tier = 0; // 0 = keep default, 1 = whole-layer, 2 = grouped stage, 3 = split stage
+                int64_t best_margin = default_min_margin;
+                std::vector<pack_stage> best_stages;
+                std::vector<size_t> best_stage_dev;
+
+                if (whole_margin > best_margin) {
+                    best_tier   = 1;
+                    best_margin = whole_margin;
+                }
+
+                if (best_margin < target_headroom && has_moe_layers && total_gpu_bytes < total_free) {
+                    const int64_t min_split_gain = best_margin >= 128 * MiB ? 64 * MiB : 1;
+                    auto stages_g = build_stages(/*split_gu =*/ false);
+                    std::vector<int64_t> bytes_g;
+                    bytes_g.reserve(stages_g.size());
+                    for (const auto & st : stages_g) {
+                        bytes_g.push_back(st.bytes);
+                    }
+                    std::vector<size_t> dev_g;
+                    const int64_t margin_g = llama_pack_contiguous_by_free_vram(bytes_g, dev_free, dev_g);
+                    if (margin_g >= best_margin + min_split_gain) {
+                        best_tier      = 2;
+                        best_margin    = margin_g;
+                        best_stages    = std::move(stages_g);
+                        best_stage_dev = std::move(dev_g);
+                    }
+
+                    if (best_margin < target_headroom) {
+                        const int64_t min_tier3_gain = best_tier == 2 ? 1 : min_split_gain;
+                        auto stages_s = build_stages(/*split_gu =*/ true);
+                        std::vector<int64_t> bytes_s;
+                        bytes_s.reserve(stages_s.size());
+                        for (const auto & st : stages_s) {
+                            bytes_s.push_back(st.bytes);
+                        }
+                        std::vector<size_t> dev_s;
+                        const int64_t margin_s = llama_pack_contiguous_by_free_vram(bytes_s, dev_free, dev_s);
+                        if (margin_s >= best_margin + min_tier3_gain) {
+                            best_tier      = 3;
+                            best_margin    = margin_s;
+                            best_stages    = std::move(stages_s);
+                            best_stage_dev = std::move(dev_s);
+                        }
+                    }
+                }
+
+                if (best_tier == 1) {
+                    for (int k = 0; k < act_gpu_layers; ++k) {
+                        const int il = i_gpu_start + k;
+                        auto * dev = devices.at(whole_dev[k]).dev;
+                        llama_model::impl::layer_dev ld = { dev, &pimpl->gpu_buft_list.at(dev) };
+                        if (il < n_phys) {
+                            pimpl->dev_layer[il] = ld;
+                        } else {
+                            pimpl->dev_output = ld;
+                        }
+                    }
+                    LLAMA_LOG_INFO("%s: auto-packed %d GPU layer(s) across %zu devices by free VRAM (min margin %.1f -> %.1f MiB)\n",
+                            __func__, act_gpu_layers, n_dev,
+                            (double) default_min_margin / MiB, (double) best_margin / MiB);
+                } else if (best_tier == 2 || best_tier == 3) {
+                    size_t n_overrides = 0;
+                    for (size_t s = 0; s < best_stages.size(); ++s) {
+                        const auto & st = best_stages[s];
+                        auto * dev = devices.at(best_stage_dev[s]).dev;
+                        llama_model::impl::layer_dev ld = { dev, &pimpl->gpu_buft_list.at(dev) };
+                        if (st.kind == 0) {
+                            pimpl->dev_layer[st.il] = ld;
+                        } else if (st.kind == 5) {
+                            pimpl->dev_output = ld;
+                        }
+                    }
+                    std::vector<ggml_backend_dev_t> gate_dev(n_phys, nullptr);
+                    std::vector<ggml_backend_dev_t> up_dev(n_phys, nullptr);
+                    for (size_t s = 0; s < best_stages.size(); ++s) {
+                        const auto & st = best_stages[s];
+                        if (st.kind == 0 || st.kind == 5) {
+                            continue;
+                        }
+                        auto * dev = devices.at(best_stage_dev[s]).dev;
+                        if (st.kind == 1) {
+                            gate_dev[st.il] = dev;
+                            up_dev[st.il]   = dev;
+                        } else if (st.kind == 2) {
+                            gate_dev[st.il] = dev;
+                        } else if (st.kind == 3) {
+                            up_dev[st.il] = dev;
+                        }
+                        if (dev == pimpl->dev_layer[st.il].dev) {
+                            continue;
+                        }
+                        llama_model::impl::layer_dev ld = { dev, &pimpl->gpu_buft_list.at(dev) };
+                        const auto & ls = linfo[st.il];
+                        auto assign_names = [&](const std::vector<std::string> & names) {
+                            for (const auto & name : names) {
+                                pimpl->auto_tensor_dev.emplace(name, ld);
+                                ++n_overrides;
+                            }
+                        };
+                        if (st.kind == 1) {
+                            assign_names(ls.names_gate);
+                            assign_names(ls.names_up);
+                        } else if (st.kind == 2) {
+                            assign_names(ls.names_gate);
+                        } else if (st.kind == 3) {
+                            assign_names(ls.names_up);
+                        } else if (st.kind == 4) {
+                            assign_names(ls.names_down);
+                            assign_names(ls.names_sh);
+                        }
+                    }
+                    // Route load-time fused gate_up_exps to the co-located gate+up device when both share a non-default die.
+                    for (int il = i_gpu_start; il < std::min(i_gpu_end, n_phys); ++il) {
+                        if (gate_dev[il] != nullptr && gate_dev[il] == up_dev[il] &&
+                            gate_dev[il] != pimpl->dev_layer[il].dev) {
+                            const std::string fused_name = "blk." + std::to_string(il) + ".ffn_gate_up_exps.weight";
+                            pimpl->auto_tensor_dev.emplace(fused_name,
+                                    llama_model::impl::layer_dev { gate_dev[il], &pimpl->gpu_buft_list.at(gate_dev[il]) });
+                        }
+                    }
+                    LLAMA_LOG_INFO("%s: auto-packed %d GPU layer(s) by stage across %zu devices (%zu tensor placement(s), min margin %.1f -> %.1f MiB)\n",
+                            __func__, act_gpu_layers, n_dev, n_overrides,
+                            (double) default_min_margin / MiB, (double) best_margin / MiB);
+                }
+            }
+        }
+    }
+
     // co-locate virtual loop cache slots with their physical weight layer
     for (int il = n_phys; il < n_layer_all; ++il) {
         pimpl->dev_layer[il] = pimpl->dev_layer[layer_physical(il)];
@@ -2673,6 +2997,12 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+        if (!pimpl->auto_tensor_dev.empty()) {
+            const auto it = pimpl->auto_tensor_dev.find(tn.str());
+            if (it != pimpl->auto_tensor_dev.end()) {
+                buft_list_layer = it->second.buft_list;
+            }
+        }
     }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
@@ -4423,8 +4753,20 @@ void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, 
                 scaled = scaled || ml->get_tensor_meta(tn(t, suffix, bid).str().c_str()) != nullptr;
             }
         }
+        bool split_by_packer = false;
+        if (!pimpl->auto_tensor_dev.empty()) {
+            auto resolve_dev = [&](const std::string & name) -> ggml_backend_dev_t {
+                const auto it = pimpl->auto_tensor_dev.find(name);
+                if (it != pimpl->auto_tensor_dev.end()) {
+                    return it->second.dev;
+                }
+                return (size_t) bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(bid).dev : pimpl->dev_output.dev;
+            };
+            split_by_packer = resolve_dev(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", bid).str()) !=
+                              resolve_dev(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", bid).str());
+        }
         const char * simd_width = getenv("TOSH_METAL_SIMD_WIDTH");
-        if (!scaled && simd_width != nullptr && strcmp(simd_width, "64") == 0 && getenv("TOSH_MOE_GATE_UP_DISABLE") == nullptr) {
+        if (!scaled && !split_by_packer && simd_width != nullptr && strcmp(simd_width, "64") == 0 && getenv("TOSH_MOE_GATE_UP_DISABLE") == nullptr) {
             layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", bid),
                     {n_embd_, n_ff_ * 2, n_expert_}, TENSOR_NOT_REQUIRED | TENSOR_FUSE_GATE_UP);
         }
@@ -4579,4 +4921,78 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
     }
 
     return n_tokens * (uint32_t) tensor->ne[0];
+}
+
+int64_t llama_pack_contiguous_by_free_vram(
+        const std::vector<int64_t> & item_bytes,
+        const std::vector<int64_t> & dev_free,
+        std::vector<size_t>        & item_dev) {
+    const size_t m     = item_bytes.size();
+    const size_t n_dev = dev_free.size();
+    item_dev.assign(m, 0);
+    if (n_dev == 0) {
+        return std::numeric_limits<int64_t>::min();
+    }
+
+    std::vector<int64_t> pref(m + 1, 0);
+    for (size_t i = 0; i < m; ++i) {
+        pref[i + 1] = pref[i] + item_bytes[i];
+    }
+
+    if (m == 0) {
+        int64_t mn = dev_free[0];
+        for (size_t d = 1; d < n_dev; ++d) {
+            mn = std::min(mn, dev_free[d]);
+        }
+        return mn;
+    }
+
+    struct dp_state {
+        int64_t min_margin = std::numeric_limits<int64_t>::min();
+        size_t  n_used     = std::numeric_limits<size_t>::max();
+        double  sq_balance = std::numeric_limits<double>::infinity();
+        size_t  prev_j     = 0;
+    };
+
+    const double inv_mib = 1.0 / (1024.0 * 1024.0);
+    std::vector<std::vector<dp_state>> dp(n_dev, std::vector<dp_state>(m + 1));
+
+    for (size_t k = 0; k <= m; ++k) {
+        const int64_t margin = dev_free[0] - pref[k];
+        const size_t  used_n = k > 0 ? 1 : 0;
+        const double  mm     = (double) margin * inv_mib;
+        dp[0][k] = { margin, used_n, mm * mm, 0 };
+    }
+
+    for (size_t d = 1; d < n_dev; ++d) {
+        for (size_t k = 0; k <= m; ++k) {
+            dp_state best;
+            for (size_t j = 0; j <= k; ++j) {
+                const int64_t used_d    = pref[k] - pref[j];
+                const int64_t margin_d  = dev_free[d] - used_d;
+                const int64_t cand_min  = std::min(dp[d - 1][j].min_margin, margin_d);
+                const size_t  cand_used = dp[d - 1][j].n_used + (k > j ? 1 : 0);
+                const double  mm        = (double) margin_d * inv_mib;
+                const double  cand_sq   = dp[d - 1][j].sq_balance + mm * mm;
+                if (cand_min > best.min_margin ||
+                    (cand_min == best.min_margin &&
+                     (cand_used < best.n_used ||
+                      (cand_used == best.n_used && cand_sq < best.sq_balance)))) {
+                    best = { cand_min, cand_used, cand_sq, j };
+                }
+            }
+            dp[d][k] = best;
+        }
+    }
+
+    size_t k = m;
+    for (size_t d = n_dev; d-- > 0; ) {
+        const size_t j = dp[d][k].prev_j;
+        for (size_t i = j; i < k; ++i) {
+            item_dev[i] = d;
+        }
+        k = j;
+    }
+
+    return dp[n_dev - 1][m].min_margin;
 }

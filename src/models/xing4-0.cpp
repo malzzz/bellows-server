@@ -495,44 +495,60 @@ ggml_tensor * llama_model_xing4_0::graph::build_hc_pre(
     ggml_tensor * mixes = build_lora_mm(hc_fn, flat_norm);
     cb(mixes, "hc_mixes", il);
 
-    ggml_tensor * scale_pre  = xing4_0_view_1d(ctx0, hc_scale, 1, 0);
-    ggml_tensor * scale_post = xing4_0_view_1d(ctx0, hc_scale, 1, 1);
+    ggml_tensor * pre = nullptr;
+    if (cparams.fused_dsv4_hc_mix) {
+        // feed the xing4_0 mixes buffer unchanged (see comment below); pre_eps = 0.0f matches the reference
+        ggml_tensor * packed = ggml_dsv4_hc_mix(ctx0, mixes, hc_scale, hc_base,
+                hparams.dsv4_hc_eps, 0.0f, (int32_t) hparams.dsv4_hc_sinkhorn_iters);
+        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_MIX, packed, il});
 
-    ggml_tensor * base_pre  = xing4_0_view_1d(ctx0, hc_base, hc, 0);
-    ggml_tensor * base_post = xing4_0_view_1d(ctx0, hc_base, hc, hc);
-
-    ggml_tensor * pre = xing4_0_view_2d(ctx0, mixes, hc, nt, 0);
-    pre = xing4_0_hc_affine(ctx0, pre, scale_pre, base_pre);
-    // the reference with_clamp kernel has no hc_pre_eps on the pre gate
-    pre = ggml_sigmoid(ctx0, pre);
-    cb(pre, "hc_pre", il);
-
-    *post = xing4_0_view_2d(ctx0, mixes, hc, nt, hc);
-    *post = xing4_0_hc_affine(ctx0, *post, scale_post, base_post);
-    *post = ggml_sigmoid(ctx0, *post);
-    *post = ggml_scale(ctx0, *post, 2.0f);
-    cb(*post, "hc_post", il);
-
-    if (cparams.fused_dsv4_hc_comb) {
-        // feed the xing4_0 mixes buffer unchanged: the flat [src + 4*dst] layout
-        // makes dsv4's dst-indexed softmax run over xing4_0's src axis, so the
-        // Sinkhorn phases align and the output is [src, dst] as the decomposed
-        // path expects (see the file header for the precision notes)
-        *comb = ggml_dsv4_hc_comb(ctx0, mixes, hc_scale, hc_base, hparams.dsv4_hc_eps,
-                (int32_t) hparams.dsv4_hc_sinkhorn_iters);
-        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_COMB, *comb, il});
+        const size_t el_sz = ggml_type_size(packed->type);
+        pre   = ggml_view_2d(ctx0, packed, hc, nt, hc*el_sz, 0);
+        *post = ggml_view_2d(ctx0, packed, hc, nt, hc*el_sz, hc*nt*el_sz);
+        *comb = ggml_view_3d(ctx0, packed, hc, hc, nt, hc*el_sz, hc*hc*el_sz, 2*hc*nt*el_sz);
+        cb(pre,   "hc_pre",  il);
+        cb(*post, "hc_post", il);
+        cb(*comb, "hc_comb", il);
     } else {
-        ggml_tensor * scale_comb = xing4_0_view_1d(ctx0, hc_scale, 1, 2);
-        ggml_tensor * base_comb  = xing4_0_view_1d(ctx0, hc_base, hc*hc, 2*hc);
+        ggml_tensor * scale_pre  = xing4_0_view_1d(ctx0, hc_scale, 1, 0);
+        ggml_tensor * scale_post = xing4_0_view_1d(ctx0, hc_scale, 1, 1);
 
-        *comb = xing4_0_view_2d(ctx0, mixes, hc*hc, nt, 2*hc);
-        *comb = xing4_0_hc_affine(ctx0, *comb, scale_comb, base_comb);
-        // the reference MHC kernel clamps the raw comb logits before Sinkhorn
-        *comb = ggml_clamp(ctx0, *comb, -30.0f, 30.0f);
-        *comb = ggml_reshape_3d(ctx0, *comb, hc, hc, nt);
-        *comb = build_hc_sinkhorn(*comb, il);
+        ggml_tensor * base_pre  = xing4_0_view_1d(ctx0, hc_base, hc, 0);
+        ggml_tensor * base_post = xing4_0_view_1d(ctx0, hc_base, hc, hc);
+
+        pre = xing4_0_view_2d(ctx0, mixes, hc, nt, 0);
+        pre = xing4_0_hc_affine(ctx0, pre, scale_pre, base_pre);
+        // the reference with_clamp kernel has no hc_pre_eps on the pre gate
+        pre = ggml_sigmoid(ctx0, pre);
+        cb(pre, "hc_pre", il);
+
+        *post = xing4_0_view_2d(ctx0, mixes, hc, nt, hc);
+        *post = xing4_0_hc_affine(ctx0, *post, scale_post, base_post);
+        *post = ggml_sigmoid(ctx0, *post);
+        *post = ggml_scale(ctx0, *post, 2.0f);
+        cb(*post, "hc_post", il);
+
+        if (cparams.fused_dsv4_hc_comb) {
+            // feed the xing4_0 mixes buffer unchanged: the flat [src + 4*dst] layout
+            // makes dsv4's dst-indexed softmax run over xing4_0's src axis, so the
+            // Sinkhorn phases align and the output is [src, dst] as the decomposed
+            // path expects (see the file header for the precision notes)
+            *comb = ggml_dsv4_hc_comb(ctx0, mixes, hc_scale, hc_base, hparams.dsv4_hc_eps,
+                    (int32_t) hparams.dsv4_hc_sinkhorn_iters);
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_COMB, *comb, il});
+        } else {
+            ggml_tensor * scale_comb = xing4_0_view_1d(ctx0, hc_scale, 1, 2);
+            ggml_tensor * base_comb  = xing4_0_view_1d(ctx0, hc_base, hc*hc, 2*hc);
+
+            *comb = xing4_0_view_2d(ctx0, mixes, hc*hc, nt, 2*hc);
+            *comb = xing4_0_hc_affine(ctx0, *comb, scale_comb, base_comb);
+            // the reference MHC kernel clamps the raw comb logits before Sinkhorn
+            *comb = ggml_clamp(ctx0, *comb, -30.0f, 30.0f);
+            *comb = ggml_reshape_3d(ctx0, *comb, hc, hc, nt);
+            *comb = build_hc_sinkhorn(*comb, il);
+        }
+        cb(*comb, "hc_comb", il);
     }
-    cb(*comb, "hc_comb", il);
 
     ggml_tensor * result = build_hc_pre(x, pre, il);
     return result;

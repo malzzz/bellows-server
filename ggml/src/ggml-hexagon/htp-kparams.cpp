@@ -5914,7 +5914,7 @@ static bool htp_kparams_solve_dsv4_hc_comb_impl(
         return false;
     }
 
-    if (ggml_get_op_params_i32(dst, 1) <= 0) {
+    if (ggml_get_op_params_i32(dst, 1) <= 0 || ggml_get_op_params_i32(dst, 2) != 0) {
         return false;
     }
 

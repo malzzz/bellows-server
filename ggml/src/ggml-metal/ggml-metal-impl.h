@@ -1695,6 +1695,7 @@ typedef struct {
     uint64_t nb_d1;
     uint64_t nb_d2;
     float    eps;
+    float    pre_eps;
 } ggml_metal_kargs_dsv4_hc_comb;
 
 typedef struct {

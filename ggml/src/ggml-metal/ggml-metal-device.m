@@ -3848,17 +3848,24 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     return false;
             }
         case GGML_OP_DSV4_HC_COMB:
-            return (has_simdgroup_reduction || (dev->props.simd_width == 64 && wave64_decode)) &&
-                op->src[0]->type == GGML_TYPE_F32 &&
-                op->src[1]->type == GGML_TYPE_F32 &&
-                op->src[2]->type == GGML_TYPE_F32 &&
-                op->type         == GGML_TYPE_F32 &&
-                op->src[0]->ne[0] == 24 &&
-                op->src[1]->ne[0] >= 3 &&
-                op->src[2]->ne[0] == 24 &&
-                ggml_is_contiguous_rows(op->src[0]) &&
-                ggml_is_contiguous_rows(op->src[1]) &&
-                ggml_is_contiguous_rows(op->src[2]);
+            {
+                const int32_t mode = ggml_get_op_params_i32(op, 2);
+                const bool shape_ok = op->src[0]->ne[1] > 0 && (mode == 0
+                    ? (op->ne[0] == 4 && op->ne[1] == 4 && op->ne[2] == op->src[0]->ne[1])
+                    : (mode == 1 && op->ne[0] == 24*op->src[0]->ne[1] && op->ne[1] == 1 && op->ne[2] == 1 && op->ne[3] == 1 && ggml_is_contiguous(op)));
+                return (has_simdgroup_reduction || (dev->props.simd_width == 64 && wave64_decode)) &&
+                    shape_ok &&
+                    op->src[0]->type == GGML_TYPE_F32 &&
+                    op->src[1]->type == GGML_TYPE_F32 &&
+                    op->src[2]->type == GGML_TYPE_F32 &&
+                    op->type         == GGML_TYPE_F32 &&
+                    op->src[0]->ne[0] == 24 &&
+                    op->src[1]->ne[0] >= 3 &&
+                    op->src[2]->ne[0] == 24 &&
+                    ggml_is_contiguous_rows(op->src[0]) &&
+                    ggml_is_contiguous_rows(op->src[1]) &&
+                    ggml_is_contiguous_rows(op->src[2]);
+            }
         case GGML_OP_DSV4_HC_PRE:
             return (has_simdgroup_reduction || (dev->props.simd_width == 64 && wave64_decode)) &&
                 op->src[0]->type == GGML_TYPE_F32 &&

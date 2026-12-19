@@ -1214,3 +1214,10 @@ const char * llm_type_name(llm_type type);
 // For internal test use
 // TODO: remove
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
+
+// Pack ordered byte items contiguously across devices to maximize min(dev_free[d] - used[d]).
+// Returns the achieved minimum free margin in bytes and populates item_dev with per-item device indices.
+int64_t llama_pack_contiguous_by_free_vram(
+        const std::vector<int64_t> & item_bytes,
+        const std::vector<int64_t> & dev_free,
+        std::vector<size_t>        & item_dev);

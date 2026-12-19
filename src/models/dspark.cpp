@@ -708,6 +708,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
                 il);
         ggml_tensor * cur = attn_hc.cur;
         cb(cur, "hc_attn_pre", il);
+        ggml_build_forward_expand(gf, cur);
 
         cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
@@ -725,6 +726,10 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
                 il);
         cur = ffn_hc.cur;
         cb(cur, "hc_ffn_pre", il);
+
+        ggml_build_forward_expand(gf, residual);
+        ggml_build_forward_expand(gf, ffn_hc.post);
+        ggml_build_forward_expand(gf, ffn_hc.comb);
 
         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
@@ -876,6 +881,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
             cur = build_hc_pre(inpL, pre_prev, il);
         }
         cb(cur, "hc_attn_pre", il);
+        ggml_build_forward_expand(gf, cur);
 
         cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
@@ -930,6 +936,10 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
 
         cur = build_hc_pre(inpL, attn_mix.pre, il);
         cb(cur, "hc_ffn_pre", il);
+
+        ggml_build_forward_expand(gf, residual);
+        ggml_build_forward_expand(gf, ffn_mix.post);
+        ggml_build_forward_expand(gf, ffn_mix.comb);
 
         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);

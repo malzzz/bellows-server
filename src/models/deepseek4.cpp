@@ -373,39 +373,55 @@ llama_model_deepseek4::graph::build_hc_mixes(
     ggml_tensor * mixes = build_lora_mm(hc_fn, flat_norm);
     cb(mixes, "hc_mixes", il);
 
-    ggml_tensor * scale_pre  = dsv4_view_1d(ctx0, hc_scale, 1, 0);
-    ggml_tensor * scale_post = dsv4_view_1d(ctx0, hc_scale, 1, 1);
-
-    ggml_tensor * base_pre  = dsv4_view_1d(ctx0, hc_base, hc, 0);
-    ggml_tensor * base_post = dsv4_view_1d(ctx0, hc_base, hc, hc);
-
-    ggml_tensor * pre = dsv4_view_2d(ctx0, mixes, hc, nt, 0);
-    pre = dsv4_hc_affine(ctx0, pre, scale_pre, base_pre);
-    pre = ggml_sigmoid(ctx0, pre);
-    pre = ggml_scale_bias(ctx0, pre, 1.0f, hparams.dsv4_hc_eps);
-    cb(pre, "hc_pre", il);
-
-    ggml_tensor * post = dsv4_view_2d(ctx0, mixes, hc, nt, hc);
-    post = dsv4_hc_affine(ctx0, post, scale_post, base_post);
-    post = ggml_sigmoid(ctx0, post);
-    post = ggml_scale(ctx0, post, 2.0f);
-    cb(post, "hc_post", il);
-
+    ggml_tensor * pre  = nullptr;
+    ggml_tensor * post = nullptr;
     ggml_tensor * comb = nullptr;
-    if (cparams.fused_dsv4_hc_comb) {
-        comb = ggml_dsv4_hc_comb(ctx0, mixes, hc_scale, hc_base, hparams.dsv4_hc_eps,
-                (int32_t) hparams.dsv4_hc_sinkhorn_iters);
-        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_COMB, comb, il});
-    } else {
-        ggml_tensor * scale_comb = dsv4_view_1d(ctx0, hc_scale, 1, 2);
-        ggml_tensor * base_comb  = dsv4_view_1d(ctx0, hc_base, hc*hc, 2*hc);
+    if (cparams.fused_dsv4_hc_mix) {
+        ggml_tensor * packed = ggml_dsv4_hc_mix(ctx0, mixes, hc_scale, hc_base,
+                hparams.dsv4_hc_eps, hparams.dsv4_hc_eps, (int32_t) hparams.dsv4_hc_sinkhorn_iters);
+        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_MIX, packed, il});
 
-        comb = dsv4_view_2d(ctx0, mixes, hc*hc, nt, 2*hc);
-        comb = dsv4_hc_affine(ctx0, comb, scale_comb, base_comb);
-        comb = ggml_reshape_3d(ctx0, comb, hc, hc, nt);
-        comb = build_hc_sinkhorn(comb, il);
+        const size_t el_sz = ggml_type_size(packed->type);
+        pre  = ggml_view_2d(ctx0, packed, hc, nt, hc*el_sz, 0);
+        post = ggml_view_2d(ctx0, packed, hc, nt, hc*el_sz, hc*nt*el_sz);
+        comb = ggml_view_3d(ctx0, packed, hc, hc, nt, hc*el_sz, hc*hc*el_sz, 2*hc*nt*el_sz);
+        cb(pre,  "hc_pre",  il);
+        cb(post, "hc_post", il);
+        cb(comb, "hc_comb", il);
+    } else {
+        ggml_tensor * scale_pre  = dsv4_view_1d(ctx0, hc_scale, 1, 0);
+        ggml_tensor * scale_post = dsv4_view_1d(ctx0, hc_scale, 1, 1);
+
+        ggml_tensor * base_pre  = dsv4_view_1d(ctx0, hc_base, hc, 0);
+        ggml_tensor * base_post = dsv4_view_1d(ctx0, hc_base, hc, hc);
+
+        pre = dsv4_view_2d(ctx0, mixes, hc, nt, 0);
+        pre = dsv4_hc_affine(ctx0, pre, scale_pre, base_pre);
+        pre = ggml_sigmoid(ctx0, pre);
+        pre = ggml_scale_bias(ctx0, pre, 1.0f, hparams.dsv4_hc_eps);
+        cb(pre, "hc_pre", il);
+
+        post = dsv4_view_2d(ctx0, mixes, hc, nt, hc);
+        post = dsv4_hc_affine(ctx0, post, scale_post, base_post);
+        post = ggml_sigmoid(ctx0, post);
+        post = ggml_scale(ctx0, post, 2.0f);
+        cb(post, "hc_post", il);
+
+        if (cparams.fused_dsv4_hc_comb) {
+            comb = ggml_dsv4_hc_comb(ctx0, mixes, hc_scale, hc_base, hparams.dsv4_hc_eps,
+                    (int32_t) hparams.dsv4_hc_sinkhorn_iters);
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_COMB, comb, il});
+        } else {
+            ggml_tensor * scale_comb = dsv4_view_1d(ctx0, hc_scale, 1, 2);
+            ggml_tensor * base_comb  = dsv4_view_1d(ctx0, hc_base, hc*hc, 2*hc);
+
+            comb = dsv4_view_2d(ctx0, mixes, hc*hc, nt, 2*hc);
+            comb = dsv4_hc_affine(ctx0, comb, scale_comb, base_comb);
+            comb = ggml_reshape_3d(ctx0, comb, hc, hc, nt);
+            comb = build_hc_sinkhorn(comb, il);
+        }
+        cb(comb, "hc_comb", il);
     }
-    cb(comb, "hc_comb", il);
 
     return { pre, post, comb };
 }

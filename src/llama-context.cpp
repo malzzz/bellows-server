@@ -153,6 +153,12 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_dsv4_hc_mix_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DSV4_HC_MIX,
+    /*.name             =*/ "fused DeepSeek V4 HC mix",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_comb_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_COMB,
     /*.name             =*/ "fused DeepSeek V4 HC comb",
@@ -319,6 +325,7 @@ llama_context::llama_context(
     }
 
     cparams.fused_dsv4_hc_pre  = true;
+    cparams.fused_dsv4_hc_mix  = true;
     cparams.fused_dsv4_hc_comb = true;
     cparams.fused_dsv4_hc_post = true;
     cparams.auto_fhc           = true;
@@ -794,7 +801,10 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fhc) {
         LLAMA_LOG_INFO("%s: resolving fused DeepSeek V4 HC support:\n", func);
         resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
-        resolve(llm_fused_op_dsv4_hc_comb_probe, cparams.fused_dsv4_hc_comb);
+        resolve(llm_fused_op_dsv4_hc_mix_probe,  cparams.fused_dsv4_hc_mix);
+        if (!cparams.fused_dsv4_hc_mix) {
+            resolve(llm_fused_op_dsv4_hc_comb_probe, cparams.fused_dsv4_hc_comb);
+        }
         resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post);
         cparams.auto_fhc = false;
     }
@@ -2376,13 +2386,8 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     embd_seq.clear();
     embd_span.clear();
 
-    if (t_compute_start_us == 0) {
-        t_compute_start_us = ggml_time_us();
-    }
-
+    // reserve before starting compute timing: sched_reserve() and output_reserve() may call synchronize()
     sched_reserve();
-
-    n_queued_tokens += n_tokens;
 
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
@@ -2391,6 +2396,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %u outputs\n", __func__, n_outputs_all);
         return -2;
     };
+
+    if (t_compute_start_us == 0) {
+        t_compute_start_us = ggml_time_us();
+    }
+    n_queued_tokens += n_tokens;
 
     const auto & out_ids = balloc->get_out_ids();
     for (uint32_t i = 0; i < n_outputs_all; ++i) {
@@ -2891,14 +2901,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     embd_seq.clear();
     embd_span.clear();
 
-    if (t_compute_start_us == 0) {
-        t_compute_start_us = ggml_time_us();
-    }
-    n_queued_tokens += n_tokens_all;
-
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    // reserve before starting compute timing: sched_reserve() and output_reserve() may call synchronize()
     sched_reserve();
 
     bool did_optimize = false;
@@ -2956,6 +2962,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
     };
+
+    if (t_compute_start_us == 0) {
+        t_compute_start_us = ggml_time_us();
+    }
+    n_queued_tokens += n_tokens_all;
 
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {

@@ -844,6 +844,100 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+// Trigger sched_need_reserve before the first multi-token decode (as speculative init does via
+// llama_set_embeddings_layer_inp) and verify prompt eval timing is not flushed to ~0 ms.
+struct case_perf_after_reserve : ctx_test {
+    const char * name() const override { return "perf_after_reserve"; }
+
+    const char * description() const override {
+        return "prompt eval timing stays accurate when sched_need_reserve is set before decode";
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_ctx   = 128;
+        opts.n_batch = 64;
+
+        auto ctx = mr.ctx(opts);
+        CTX_REQUIRE(ctx, "failed to create the context");
+
+        llama_perf_context_reset(ctx.get());
+        llama_set_embeddings_layer_inp(ctx.get(), 0, true);
+
+        const size_t n_prompt = std::min<size_t>(mr.tokens.size(), 16);
+        CTX_REQUIRE(n_prompt >= 2, "need at least 2 prompt tokens");
+
+        common_batch batch(ctx.get());
+        for (size_t i = 0; i < n_prompt; ++i) {
+            batch.add(mr.tokens[i], (llama_pos) i, 0, i + 1 == n_prompt);
+        }
+
+        const int64_t t0 = ggml_time_us();
+        CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode failed");
+        llama_synchronize(ctx.get());
+        const double wall_ms = (ggml_time_us() - t0) * 1e-3;
+
+        const auto perf = llama_perf_context(ctx.get());
+        CTX_REQUIRE(perf.n_p_eval == (int32_t) n_prompt,
+                "expected n_p_eval=" + std::to_string(n_prompt) + ", got " + std::to_string(perf.n_p_eval));
+        CTX_REQUIRE(perf.t_p_eval_ms > 0.0,
+                "t_p_eval_ms was zero after sched_reserve");
+        CTX_REQUIRE(perf.t_p_eval_ms <= wall_ms + 5.0,
+                "t_p_eval_ms=" + std::to_string(perf.t_p_eval_ms) + " exceeded wall_ms=" + std::to_string(wall_ms));
+
+        // Second check: output_reserve() reallocation inside decode() must not flush the new batch's timing.
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        llama_perf_context_reset(ctx.get());
+
+        common_batch batch_all_out(ctx.get());
+        for (size_t i = 0; i < n_prompt; ++i) {
+            batch_all_out.add(mr.tokens[i], (llama_pos) i, 0, true);
+        }
+        const int64_t t1 = ggml_time_us();
+        CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch_all_out.get()) == 0, "decode all-out failed");
+        llama_synchronize(ctx.get());
+        const double wall1_ms = (ggml_time_us() - t1) * 1e-3;
+
+        const auto perf1 = llama_perf_context(ctx.get());
+        CTX_REQUIRE(perf1.n_p_eval == (int32_t) n_prompt,
+                "after output_reserve realloc expected n_p_eval=" + std::to_string(n_prompt) + ", got " + std::to_string(perf1.n_p_eval));
+        CTX_REQUIRE(perf1.t_p_eval_ms > 0.0,
+                "t_p_eval_ms was zero after output_reserve realloc");
+        CTX_REQUIRE(perf1.t_p_eval_ms <= wall1_ms + 5.0,
+                "t_p_eval_ms=" + std::to_string(perf1.t_p_eval_ms) + " exceeded wall1_ms=" + std::to_string(wall1_ms));
+
+        // Third check: an un-synchronized single-token decode followed by sched_need_reserve and a multi-token
+        // decode must flush the prior single-token decode into n_eval/t_eval_ms and time the new batch separately.
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        llama_perf_context_reset(ctx.get());
+
+        common_batch batch_one(ctx.get());
+        batch_one.add(mr.tokens[0], 0, 0, true);
+        CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch_one.get()) == 0, "single-token decode failed");
+
+        llama_set_embeddings_layer_inp(ctx.get(), 0, false);
+
+        common_batch batch_next(ctx.get());
+        for (size_t i = 1; i < n_prompt; ++i) {
+            batch_next.add(mr.tokens[i], (llama_pos) i, 0, i + 1 == n_prompt);
+        }
+        CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch_next.get()) == 0, "follow-up decode failed");
+        llama_synchronize(ctx.get());
+
+        const auto perf2 = llama_perf_context(ctx.get());
+        CTX_REQUIRE(perf2.n_eval == 1,
+                "expected pipelined n_eval=1, got " + std::to_string(perf2.n_eval));
+        CTX_REQUIRE(perf2.t_eval_ms > 0.0,
+                "pipelined t_eval_ms was zero");
+        CTX_REQUIRE(perf2.n_p_eval == (int32_t) (n_prompt - 1),
+                "expected follow-up n_p_eval=" + std::to_string(n_prompt - 1) + ", got " + std::to_string(perf2.n_p_eval));
+        CTX_REQUIRE(perf2.t_p_eval_ms > 0.0,
+                "follow-up t_p_eval_ms was zero after sched_reserve");
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -861,6 +955,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
+    cases.push_back(std::make_unique<case_perf_after_reserve>());
 
     return cases;
 }

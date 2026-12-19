@@ -677,7 +677,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
 
     switch (op->op) {
         case GGML_OP_DSV4_HC_COMB:
-            base = w64 ? "kernel_dsv4_hc_comb_f32_w64" : "kernel_dsv4_hc_comb_f32";
+            if (ggml_get_op_params_i32(op, 2) != 0) {
+                base = w64 ? "kernel_dsv4_hc_mix_f32_w64" : "kernel_dsv4_hc_mix_f32";
+            } else {
+                base = w64 ? "kernel_dsv4_hc_comb_f32_w64" : "kernel_dsv4_hc_comb_f32";
+            }
             snprintf(name, 256, "%s", base);
             break;
         case GGML_OP_DSV4_HC_PRE:

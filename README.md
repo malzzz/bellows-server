@@ -28,6 +28,22 @@ Measured on Intel Mac Pro (`MacPro7,1`), 16-core Xeon W, 176 GiB RAM, dual AMD R
 | `Qwen4-35B-A3B` `Q4_K_M` (4-die `-sm tensor`) | `pp512` / `pp2048` | `648.0 t/s` | **`1,115.7` / `1,343 t/s`** | **1.72x (+72.2%)** |
 | `Qwen4-35B-A3B` `Q4_K_M` (4-die `-sm tensor`) | `tg` (AR / MTP) | `46.2 t/s` | **`49.7` / `54.8 t/s`** | **+7.6% / +18.6%** |
 
+### DeepSeek-V4.1-Flash (`748B` `UD-IQ1_S`, 4-Die Vega II Duo)
+
+Measured on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -ngl 99 -fa 1 -b 512 -ub 256`) with wave64 `v2` `IQ1_S`/`IQ2_XXS` `MUL_MAT_ID`, wave64 `Q5_K` `mul_mv`/`mul_mv_ext`, `FA` `wg32` head-count gate, fused `DSV4_HC_MIX`, automatic multi-die DSpark stage packing, and block-draft ubatch capping (zero manual `-otd` or `--spec-draft-n-ubatch` flags, zero VRAM spill):
+
+| Configuration | Initial (`9950c94a8`) | Post-HC (`79a5835d1`) | After P0+P1+P2 | Total Gain |
+|---|---:|---:|---:|---:|
+| `-sm layer` `llama-bench` `pp512` (`d=0`, 3 reps) | `88.74 t/s` | `107.27 t/s` | **`123.97 +/- 1.25 t/s`** | **+39.7%** |
+| `-sm layer` `llama-bench` `tg128` (`d=0`, 3 reps) | `9.69 t/s` | `18.47 t/s` | **`26.41 +/- 0.11 t/s`** | **2.73x (+172.5%)** |
+| `-sm layer` live `tg64` (`d=4096`, `llama-bench -p 0`) | -- | `14.26 t/s` | **`24.97 t/s`** | **+75.1%** vs `79a5835d1` |
+| `-sm layer` 200-tok LRU cache AR (`--temp 0`) | `9.75 t/s` | `18.42 t/s` | **`26.53 t/s`** | **2.72x (+172.1%)** |
+| `-sm tensor -ub 64 -c 8192` 64-tok LRU cache AR (`--temp 0`) | broken (`8.29 t/s`) | `23.04 t/s` | **`30.81 t/s`** | **+33.7%** vs `79a5835d1` |
+| `-sm layer` + all-GPU DSpark (`n_max=4`, auto-packed, no `-otd`/`-ubd`) | `11.94 t/s`* | `18.64 t/s`* | **`32.99 t/s`** (`88.55%` acc) | **2.76x (+176.3%)** |
+| `-sm layer` + all-GPU DSpark (`n_max=5`, auto-packed, no `-otd`/`-ubd`) | `11.94 t/s`* | `18.64 t/s`* | **`34.73 t/s`** (`88.41%` acc) | **2.91x (+190.9%)** |
+
+*\*Initial and `79a5835d1` DSpark runs required `-cmoed` CPU-offload; all-GPU without manual `-otd`/`--spec-draft-n-ubatch` previously spilled VRAM (`0.74-1.14 t/s`).*
+
 ### Native Metal `bias_idxs` Impact on `Inkling-2-Mini` at 256K Context (1-Die, `-c 262144 -ctk q8_0 -ctv q8_0`)
 
 Replacing the `dense_bias_mask()` fallback with native indexed relative-position bias in wave64 Flash Attention cuts 256K compute VRAM by **84.8%** (`21,748 MiB -> 3,295 MiB` at `-ub 512`), eliminating PCIe VRAM spill and doubling long-context prefill speed:

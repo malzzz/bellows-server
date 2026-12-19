@@ -8295,6 +8295,127 @@ static int run_iq_q5k_w64_cases() {
     return failures;
 }
 
+static int run_dsv4_hc_mix_cases() {
+    ggml_backend_dev_t dev_gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!dev_gpu || !dev_cpu) {
+        std::printf("skipping DSV4_HC_MIX cases (missing backend)\n");
+        return 0;
+    }
+    ggml_backend_t gpu = ggml_backend_dev_init(dev_gpu, nullptr);
+    ggml_backend_t cpu = ggml_backend_dev_init(dev_cpu, nullptr);
+
+    int failures = 0;
+    int passed   = 0;
+
+    auto eval_case = [&](ggml_backend_t backend, int64_t nt, int64_t n_embd, float eps, float pre_eps, bool fused) {
+        constexpr int64_t hc = 4;
+        constexpr int64_t mix_dim = (2 + hc)*hc;
+
+        ggml_context * ctx = graph_ctx(256);
+        ggml_tensor * mixes = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, mix_dim, nt);
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * base  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, mix_dim);
+        ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, nt);
+        ggml_tensor * y     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, nt);
+
+        ggml_tensor * pre  = nullptr;
+        ggml_tensor * post = nullptr;
+        ggml_tensor * comb = nullptr;
+        if (fused) {
+            ggml_tensor * packed = ggml_dsv4_hc_mix(ctx, mixes, scale, base, eps, pre_eps, 20);
+            const size_t el_sz = ggml_type_size(packed->type);
+            pre  = ggml_view_2d(ctx, packed, hc, nt, hc*el_sz, 0);
+            post = ggml_view_2d(ctx, packed, hc, nt, hc*el_sz, hc*nt*el_sz);
+            comb = ggml_view_3d(ctx, packed, hc, hc, nt, hc*el_sz, hc*hc*el_sz, 2*hc*nt*el_sz);
+            GGML_ASSERT(ggml_is_contiguous(pre));
+            GGML_ASSERT(ggml_is_contiguous(post));
+            GGML_ASSERT(ggml_is_contiguous(comb));
+        } else {
+            ggml_tensor * scale_pre  = ggml_view_1d(ctx, scale, 1, 0);
+            ggml_tensor * scale_post = ggml_view_1d(ctx, scale, 1, scale->nb[0]);
+            ggml_tensor * base_pre   = ggml_view_1d(ctx, base, hc, 0);
+            ggml_tensor * base_post  = ggml_view_1d(ctx, base, hc, hc*base->nb[0]);
+
+            pre = ggml_view_2d(ctx, mixes, hc, nt, mixes->nb[1], 0);
+            pre = ggml_add(ctx, ggml_mul(ctx, pre, scale_pre), base_pre);
+            pre = ggml_sigmoid(ctx, pre);
+            if (pre_eps != 0.0f) {
+                pre = ggml_scale_bias(ctx, pre, 1.0f, pre_eps);
+            }
+
+            post = ggml_view_2d(ctx, mixes, hc, nt, mixes->nb[1], hc*mixes->nb[0]);
+            post = ggml_add(ctx, ggml_mul(ctx, post, scale_post), base_post);
+            post = ggml_scale(ctx, ggml_sigmoid(ctx, post), 2.0f);
+
+            comb = ggml_dsv4_hc_comb(ctx, mixes, scale, base, eps, 20);
+        }
+
+        ggml_tensor * out_pre  = ggml_dsv4_hc_pre(ctx, x, pre);
+        ggml_tensor * out_post = ggml_dsv4_hc_post(ctx, y, x, post, comb);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        fill_tensor_det(mixes, 1);
+        fill_tensor_det(scale, 2);
+        fill_tensor_det(base,  3);
+        fill_tensor_det(x,     4);
+        fill_tensor_det(y,     5);
+
+        ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+        ggml_build_forward_expand(gf, out_pre);
+        ggml_build_forward_expand(gf, out_post);
+        ggml_backend_graph_compute(backend, gf);
+
+        std::vector<float> res((size_t) (ggml_nelements(out_pre) + ggml_nelements(out_post)));
+        ggml_backend_tensor_get(out_pre,  res.data(), 0, ggml_nbytes(out_pre));
+        ggml_backend_tensor_get(out_post, res.data() + ggml_nelements(out_pre), 0, ggml_nbytes(out_post));
+
+        ggml_free(ctx_gf);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return res;
+    };
+
+    for (int64_t nt : { 1, 2, 4, 5, 17, 65 }) {
+        for (float pre_eps : { 1e-6f, 0.0f }) {
+            const auto ref_cpu   = eval_case(cpu, nt, 64, 1e-6f, pre_eps, false);
+            const auto fused_cpu = eval_case(cpu, nt, 64, 1e-6f, pre_eps, true);
+            const auto fused_gpu = eval_case(gpu, nt, 64, 1e-6f, pre_eps, true);
+            const auto ref_gpu   = eval_case(gpu, nt, 64, 1e-6f, pre_eps, false);
+
+            auto max_abs = [](const std::vector<float> & a, const std::vector<float> & b) {
+                float mx = 0.0f;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    const float d = std::fabs(a[i] - b[i]);
+                    if (std::isnan(d) || d > mx) {
+                        mx = d;
+                    }
+                }
+                return mx;
+            };
+
+            const float d_cpu     = max_abs(fused_cpu, ref_cpu);
+            const float d_gpu_cpu = max_abs(fused_gpu, ref_cpu);
+            const float d_gpu_ref = max_abs(fused_gpu, ref_gpu);
+            const bool ok = !std::isnan(d_cpu) && !std::isnan(d_gpu_cpu) && !std::isnan(d_gpu_ref) &&
+                            d_cpu <= 1e-5f && d_gpu_cpu <= 1e-5f && d_gpu_ref <= 1e-5f;
+            if (!ok) {
+                std::printf("DSV4_HC_MIX nt=%lld pre_eps=%.1e: d_cpu=%.3e d_gpu_cpu=%.3e d_gpu_ref=%.3e: FAIL\n",
+                        (long long) nt, pre_eps, d_cpu, d_gpu_cpu, d_gpu_ref);
+                failures++;
+            } else {
+                passed++;
+            }
+        }
+    }
+
+    std::printf("DSV4_HC_MIX fused vs decomposed    : %d/%d passed: %s\n", passed, passed + failures, failures == 0 ? "OK" : "FAIL");
+    ggml_backend_free(gpu);
+    ggml_backend_free(cpu);
+    return failures;
+}
+
 int main() {
     const bool fa_amd_env_before = std::getenv("TOSH_FA_AMD") != nullptr;
     const std::vector<device_case> devices = {
@@ -8325,7 +8446,8 @@ int main() {
         run_gdn_conv_replay_cases() +
         run_kpool_update_cases() +
         run_conv_dec_rollback_cases() +
-        run_iq_q5k_w64_cases();
+        run_iq_q5k_w64_cases() +
+        run_dsv4_hc_mix_cases();
     const bool fa_amd_env_ok = (std::getenv("TOSH_FA_AMD") != nullptr) == fa_amd_env_before;
     std::printf("TOSH_FA_AMD env untouched after Metal init: %s\n", fa_amd_env_ok ? "OK" : "FAIL");
     failures += fa_amd_env_ok ? 0 : 1;

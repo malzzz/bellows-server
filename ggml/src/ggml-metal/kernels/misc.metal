@@ -1005,6 +1005,82 @@ kernel void kernel_dsv4_hc_comb_f32(
     }
 }
 
+kernel void kernel_dsv4_hc_mix_f32(
+        constant ggml_metal_kargs_dsv4_hc_comb & args,
+        device const char * mixes,
+        device const char * scale,
+        device const char * base,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr ushort hc = 4;
+    constexpr ushort comb_offset = 2*hc;
+
+    const int it = tgpig.x*ntg.y + sgitg;
+    if (it >= args.n_tokens) {
+        return;
+    }
+
+    float scale_lane = 0.0f;
+    if (tiisg < 3) {
+        scale_lane = *(device const float *) (scale + tiisg*args.nb_s0);
+    }
+    const float scale_pre  = simd_shuffle(scale_lane, 0);
+    const float scale_post = simd_shuffle(scale_lane, 1);
+    const float scale_comb = simd_shuffle(scale_lane, 2);
+
+    if (tiisg < comb_offset) {
+        const float mv  = *(device const float *) (mixes + tiisg*args.nb_m0 + (uint64_t) it*args.nb_m1);
+        const float bv  = *(device const float *) (base  + tiisg*args.nb_b0);
+        const float sc  = tiisg < hc ? scale_pre : scale_post;
+        const float sig = 1.0f / (1.0f + exp(-(mv*sc + bv)));
+        if (tiisg < hc) {
+            const uint64_t off = ((uint64_t) it*hc + tiisg)*args.nb_d0;
+            *(device float *) (dst + off) = sig + args.pre_eps;
+        } else {
+            const uint64_t off = ((uint64_t) args.n_tokens*hc + (uint64_t) it*hc + (tiisg - hc))*args.nb_d0;
+            *(device float *) (dst + off) = 2.0f*sig;
+        }
+    }
+
+    float v = 0.0f;
+    if (tiisg < hc*hc) {
+        v = *(device const float *) (mixes + (comb_offset + tiisg)*args.nb_m0 + (uint64_t) it*args.nb_m1)*scale_comb
+          + *(device const float *) (base  + (comb_offset + tiisg)*args.nb_b0);
+    }
+
+    // Softmax across destinations (the four contiguous lanes for each source).
+    float vmax = max(v, simd_shuffle_xor(v, 1));
+    vmax = max(vmax, simd_shuffle_xor(vmax, 2));
+    v = exp(v - vmax);
+
+    float sum = v + simd_shuffle_xor(v, 1);
+    sum += simd_shuffle_xor(sum, 2);
+    v = v/sum + args.eps;
+
+    // Normalize columns: equal destination indices are four lanes apart.
+    sum = v + simd_shuffle_xor(v, 4);
+    sum += simd_shuffle_xor(sum, 8);
+    v /= sum + args.eps;
+
+    for (int i = 1; i < args.n_iter; ++i) {
+        sum = v + simd_shuffle_xor(v, 1);
+        sum += simd_shuffle_xor(sum, 2);
+        v /= sum + args.eps;
+
+        sum = v + simd_shuffle_xor(v, 4);
+        sum += simd_shuffle_xor(sum, 8);
+        v /= sum + args.eps;
+    }
+
+    if (tiisg < hc*hc) {
+        const uint64_t off = ((uint64_t) args.n_tokens*comb_offset + (uint64_t) it*(hc*hc) + tiisg)*args.nb_d0;
+        *(device float *) (dst + off) = v;
+    }
+}
+
 kernel void kernel_dsv4_hc_pre_f32(
         constant ggml_metal_kargs_dsv4_hc_pre & args,
         device const char * x,
@@ -1167,6 +1243,76 @@ kernel void kernel_dsv4_hc_comb_f32_w64(
         const ushort idst = lane & 3;
         const ushort isrc = lane >> 2;
         *(device float *) (dst + idst*args.nb_d0 + isrc*args.nb_d1 + (uint64_t) it*args.nb_d2) = v;
+    }
+}
+
+kernel void kernel_dsv4_hc_mix_f32_w64(
+        constant ggml_metal_kargs_dsv4_hc_comb & args,
+        device const char * mixes,
+        device const char * scale,
+        device const char * base,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr ushort hc = 4;
+    constexpr ushort comb_offset = 2*hc;
+
+    const ushort lane = tiisg & 15;
+    const int it = ((int) tgpig.x*ntg.y + sgitg)*4 + (int) (tiisg >> 4);
+
+    const float scale_pre  = *(device const float *) (scale + 0*args.nb_s0);
+    const float scale_post = *(device const float *) (scale + 1*args.nb_s0);
+    const float scale_comb = *(device const float *) (scale + 2*args.nb_s0);
+
+    if (it < args.n_tokens && lane < comb_offset) {
+        const float mv  = *(device const float *) (mixes + lane*args.nb_m0 + (uint64_t) it*args.nb_m1);
+        const float bv  = *(device const float *) (base  + lane*args.nb_b0);
+        const float sc  = lane < hc ? scale_pre : scale_post;
+        const float sig = 1.0f / (1.0f + exp(-(mv*sc + bv)));
+        if (lane < hc) {
+            const uint64_t off = ((uint64_t) it*hc + lane)*args.nb_d0;
+            *(device float *) (dst + off) = sig + args.pre_eps;
+        } else {
+            const uint64_t off = ((uint64_t) args.n_tokens*hc + (uint64_t) it*hc + (lane - hc))*args.nb_d0;
+            *(device float *) (dst + off) = 2.0f*sig;
+        }
+    }
+
+    float v = 0.0f;
+    if (it < args.n_tokens) {
+        v = *(device const float *) (mixes + (comb_offset + lane)*args.nb_m0 + (uint64_t) it*args.nb_m1)*scale_comb
+          + *(device const float *) (base  + (comb_offset + lane)*args.nb_b0);
+    }
+
+    // Softmax across destinations (the four contiguous lanes for each source).
+    float vmax = max(v, simd_shuffle_xor(v, 1));
+    vmax = max(vmax, simd_shuffle_xor(vmax, 2));
+    v = exp(v - vmax);
+
+    float sum = v + simd_shuffle_xor(v, 1);
+    sum += simd_shuffle_xor(sum, 2);
+    v = v/sum + args.eps;
+
+    // Normalize columns: equal destination indices are four lanes apart.
+    sum = v + simd_shuffle_xor(v, 4);
+    sum += simd_shuffle_xor(sum, 8);
+    v /= sum + args.eps;
+
+    for (int i = 1; i < args.n_iter; ++i) {
+        sum = v + simd_shuffle_xor(v, 1);
+        sum += simd_shuffle_xor(sum, 2);
+        v /= sum + args.eps;
+
+        sum = v + simd_shuffle_xor(v, 4);
+        sum += simd_shuffle_xor(sum, 8);
+        v /= sum + args.eps;
+    }
+
+    if (it < args.n_tokens) {
+        const uint64_t off = ((uint64_t) args.n_tokens*comb_offset + (uint64_t) it*(hc*hc) + lane)*args.nb_d0;
+        *(device float *) (dst + off) = v;
     }
 }
 

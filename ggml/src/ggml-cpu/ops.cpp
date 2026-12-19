@@ -12056,11 +12056,17 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
     constexpr int64_t hc_mix_dim = (2 + hc)*hc;
 
     const int64_t n_tokens = mixes->ne[1];
+    const int32_t mode     = ggml_get_op_params_i32(dst, 2);
 
     GGML_ASSERT(mixes->ne[0] == hc_mix_dim);
-    GGML_ASSERT(dst->ne[0] == hc);
-    GGML_ASSERT(dst->ne[1] == hc);
-    GGML_ASSERT(dst->ne[2] == n_tokens);
+    if (mode != 0) {
+        GGML_ASSERT(mode == 1);
+        GGML_ASSERT(dst->ne[0] == hc_mix_dim * n_tokens && ggml_is_contiguous(dst));
+    } else {
+        GGML_ASSERT(dst->ne[0] == hc);
+        GGML_ASSERT(dst->ne[1] == hc);
+        GGML_ASSERT(dst->ne[2] == n_tokens);
+    }
     GGML_ASSERT(scale->ne[0] >= 3);
     GGML_ASSERT(base->ne[0] == hc_mix_dim);
 
@@ -12071,6 +12077,7 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
 
     const float eps = ggml_get_op_params_f32(dst, 0);
     const int32_t n_iter = ggml_get_op_params_i32(dst, 1);
+    const float pre_eps = mode != 0 ? ggml_get_op_params_f32(dst, 3) : 0.0f;
     GGML_ASSERT(n_iter > 0);
 
     const int ith = params->ith;
@@ -12080,9 +12087,24 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
     const int64_t it0 = dr * ith;
     const int64_t it1 = MIN(it0 + dr, n_tokens);
 
+    const float scale_pre  = *(const float *) ((const char *) scale->data + 0*nbs0);
+    const float scale_post = *(const float *) ((const char *) scale->data + 1*nbs0);
     const float scale_comb = *(const float *) ((const char *) scale->data + 2*nbs0);
 
     for (int64_t it = it0; it < it1; ++it) {
+        if (mode != 0) {
+            float * dst_f32 = (float *) dst->data;
+            for (int64_t i = 0; i < hc; ++i) {
+                const float xv_pre  = *(const float *) ((const char *) mixes->data + i*nbm0 + it*nbm1);
+                const float bv_pre  = *(const float *) ((const char *) base->data  + i*nbb0);
+                dst_f32[it*hc + i]  = 1.0f / (1.0f + expf(-(xv_pre * scale_pre + bv_pre))) + pre_eps;
+
+                const float xv_post = *(const float *) ((const char *) mixes->data + (hc + i)*nbm0 + it*nbm1);
+                const float bv_post = *(const float *) ((const char *) base->data  + (hc + i)*nbb0);
+                dst_f32[n_tokens*hc + it*hc + i] = 2.0f / (1.0f + expf(-(xv_post * scale_post + bv_post)));
+            }
+        }
+
         float comb[hc*hc];
 
         for (int64_t isrc = 0; isrc < hc; ++isrc) {
@@ -12117,10 +12139,17 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
             ggml_dsv4_hc_comb_norm_cols(comb, eps);
         }
 
-        for (int64_t isrc = 0; isrc < hc; ++isrc) {
-            for (int64_t idst = 0; idst < hc; ++idst) {
-                const int64_t idx = idst + hc*isrc;
-                *(float *) ((char *) dst->data + idst*nbd0 + isrc*nbd1 + it*nbd2) = comb[idx];
+        if (mode != 0) {
+            float * dst_comb = (float *) dst->data + n_tokens*comb_offset + it*(hc*hc);
+            for (int64_t idx = 0; idx < hc*hc; ++idx) {
+                dst_comb[idx] = comb[idx];
+            }
+        } else {
+            for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                for (int64_t idst = 0; idst < hc; ++idst) {
+                    const int64_t idx = idst + hc*isrc;
+                    *(float *) ((char *) dst->data + idst*nbd0 + isrc*nbd1 + it*nbd2) = comb[idx];
+                }
             }
         }
     }

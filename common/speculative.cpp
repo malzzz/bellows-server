@@ -3820,6 +3820,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.n_gpu_layers          = params_spec.n_gpu_layers;
         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
 
+        // do not inherit the target model's tensor_split (explicit or from --fit): let the draft pack by remaining free VRAM
+        std::fill(std::begin(result.tensor_split), std::end(result.tensor_split), 0.0f);
+
         // a draft pinned to a single device doesn't need the meta wrapper an inherited -sm tensor would give it
         // (the device list is null-terminated, so a single device means size 2)
         const size_t n_devs = std::count_if(params_spec.devices.begin(), params_spec.devices.end(),
@@ -3863,6 +3866,16 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.n_outputs_max = params.n_parallel * per_seq;
         if (params_spec.backend_sampling) {
             result.n_outputs_max_per_seq = per_seq;
+        }
+        if (params_spec.n_ubatch == 0) {
+            // Block drafters only decode one noise block per sequence and chunk context injection by n_ubatch.
+            // Cap the inherited target ubatch so the draft does not reserve hundreds of MiB of unused compute VRAM per GPU.
+            const bool has_lilicorr = std::find(
+                params.speculative.types.begin(), params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) != params.speculative.types.end();
+            const int32_t per_seq_ub = has_lilicorr ? std::max(16, per_seq) : per_seq;
+            const int32_t block_ubatch = std::max(16, params.n_parallel * per_seq_ub);
+            result.n_ubatch = std::min(result.n_ubatch, block_ubatch);
         }
     }
 

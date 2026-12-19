@@ -2893,12 +2893,18 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
                 const ggml_tensor * scale = op->src[1];
                 const ggml_tensor * base  = op->src[2];
 
+                const int32_t mode = ggml_get_op_params_i32(op, 2);
                 GGML_ASSERT(mixes->type == GGML_TYPE_F32);
                 GGML_ASSERT(scale->type == GGML_TYPE_F32);
                 GGML_ASSERT(base->type  == GGML_TYPE_F32);
                 GGML_ASSERT(op->type    == GGML_TYPE_F32);
                 GGML_ASSERT(mixes->ne[0] == 24);
-                GGML_ASSERT(op->ne[0] == 4 && op->ne[1] == 4);
+                if (mode != 0) {
+                    GGML_ASSERT(mode == 1);
+                    GGML_ASSERT(op->ne[0] == 24 * mixes->ne[1] && ggml_is_contiguous(op));
+                } else {
+                    GGML_ASSERT(op->ne[0] == 4 && op->ne[1] == 4);
+                }
 
                 ggml_metal_kargs_dsv4_hc_comb args = {
                     /*.n_tokens =*/ (int32_t) mixes->ne[1],
@@ -2911,6 +2917,7 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
                     /*.nb_d1    =*/ op->nb[1],
                     /*.nb_d2    =*/ op->nb[2],
                     /*.eps      =*/ ggml_get_op_params_f32(op, 0),
+                    /*.pre_eps  =*/ mode != 0 ? ggml_get_op_params_f32(op, 3) : 0.0f,
                 };
 
                 ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);

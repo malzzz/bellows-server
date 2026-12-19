@@ -5390,6 +5390,91 @@ struct test_dsv4_hc_comb : public test_dsv4_hc {
     }
 };
 
+struct test_dsv4_hc_mix : public test_dsv4_hc {
+    const int64_t n_tokens;
+    const int32_t n_iter;
+    const float eps;
+    const float pre_eps;
+    const bool view;
+    const bool varied_scale;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_MIX";
+    }
+
+    std::string vars() override {
+        if (!view && !varied_scale && pre_eps == eps) {
+            return VARS_TO_STR3(n_tokens, n_iter, eps);
+        }
+        return VARS_TO_STR6(n_tokens, n_iter, eps, pre_eps, view, varied_scale);
+    }
+
+    test_dsv4_hc_mix(int64_t n_tokens = 17, int32_t n_iter = 20, float eps = 1e-6f, float pre_eps = 1e-6f, bool view = false, bool varied_scale = false)
+        : n_tokens(n_tokens), n_iter(n_iter), eps(eps), pre_eps(pre_eps), view(view), varied_scale(varied_scale) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t mix_dim = (2 + hc)*hc;
+        ggml_tensor * mixes = nullptr;
+        if (view) {
+            ggml_tensor * mixes_base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, mix_dim + 7, n_tokens);
+            ggml_set_name(mixes_base, "mixes");
+            mixes = ggml_view_2d(ctx, mixes_base, mix_dim, n_tokens, mixes_base->nb[1], 3*mixes_base->nb[0]);
+        } else {
+            mixes = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, mix_dim, n_tokens);
+            ggml_set_name(mixes, "mixes");
+        }
+
+        ggml_tensor * scale = nullptr;
+        if (view) {
+            ggml_tensor * scale_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 6);
+            ggml_set_name(scale_base, "scale");
+            scale = ggml_view_1d(ctx, scale_base, 3, 2*scale_base->nb[0]);
+        } else {
+            scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+            ggml_set_name(scale, "scale");
+        }
+
+        ggml_tensor * base = nullptr;
+        if (view) {
+            ggml_tensor * base_buf = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, mix_dim + 5);
+            ggml_set_name(base_buf, "base");
+            base = ggml_view_1d(ctx, base_buf, mix_dim, 2*base_buf->nb[0]);
+        } else {
+            base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, mix_dim);
+            ggml_set_name(base, "base");
+        }
+
+        out = ggml_dsv4_hc_mix(ctx, mixes, scale, base, eps, pre_eps, n_iter);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_dsv4_hc::initialize_tensors(ctx);
+        if (!varied_scale) {
+            return;
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (std::string(ggml_get_name(t)) != "mixes") {
+                continue;
+            }
+            const int64_t ne0 = t->ne[0];
+            const int64_t ne1 = t->ne[1];
+            std::vector<float> data(ggml_nelements(t));
+            ggml_backend_tensor_get(t, data.data(), 0, data.size()*sizeof(float));
+            static const float mult[4] = { 12.0f, 0.01f, -9.0f, 2.5f };
+            for (int64_t it = 0; it < ne1; ++it) {
+                const float m = mult[it & 3];
+                for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                    data[it*ne0 + i0] *= m;
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+        }
+    }
+};
+
 struct test_dsv4_hc_pre : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_hc;
@@ -12830,6 +12915,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_comb(5,  20, 1e-6f, true,  false));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 20, 1e-6f, true,  true));
     test_cases.emplace_back(new test_dsv4_hc_comb(5,  20, 0.0f,  false, true));
+
+    // fused pre/post/comb planar mix op
+    test_cases.emplace_back(new test_dsv4_hc_mix(1, 1));
+    test_cases.emplace_back(new test_dsv4_hc_mix(17, 4));
+    for (int64_t n_tokens : {1, 2, 3, 4, 5, 15, 16, 17, 256, 336, 512, 513}) {
+        test_cases.emplace_back(new test_dsv4_hc_mix(n_tokens, 20));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_mix(5,  20, 1e-6f, 0.0f,  false, false));
+    test_cases.emplace_back(new test_dsv4_hc_mix(5,  20, 1e-6f, 1e-6f, true,  false));
+    test_cases.emplace_back(new test_dsv4_hc_mix(17, 20, 1e-6f, 0.0f,  true,  true));
+    test_cases.emplace_back(new test_dsv4_hc_mix(5,  20, 0.0f,  0.0f,  false, true));
 
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));

@@ -2661,6 +2661,20 @@ extern "C" {
             float                 eps,
             int32_t               n_iter);
 
+    // hc_mix: fused pre, post, and Sinkhorn comb from mixes [(2 + hc)*hc, n_tokens]
+    //         -> planar 1D [(2 + hc)*hc * n_tokens]:
+    //            [0 .. hc*nt)          pre[h, t]          = sigmoid(mixes[h, t]*scale[0] + base[h]) + pre_eps
+    //            [hc*nt .. 2*hc*nt)    post[h, t]         = 2*sigmoid(mixes[hc + h, t]*scale[1] + base[hc + h])
+    //            [2*hc*nt .. 24*nt)    comb[dst, src, t]  = Sinkhorn(mixes[2*hc + .., t]*scale[2] + base[2*hc + ..])
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mixes,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * base,
+            float                 eps,
+            float                 pre_eps,
+            int32_t               n_iter);
+
     // hc_pre: x [n_embd, hc, n_tokens], weights [hc, n_tokens] -> [n_embd, n_tokens]
     //   result[i, t] = sum_h x[i, h, t]*weights[h, t]
     //
