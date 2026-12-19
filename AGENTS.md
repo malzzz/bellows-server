@@ -12,6 +12,7 @@ If `AGENTS.local.md` exists at the repository root, read it. It holds local user
 - In commit messages, use `Assisted-by: <assistant name>`. Do NOT use `Co-authored-by:`.
 - Keep commits concise and focused on one logical change.
 - Before committing, check `git status`, `git diff --check`, and remove any stray files (notes, debug scripts, logs, temporary outputs).
+- After every successful performance or capability update, update the benchmarks section in `README.md` with the verified results.
 
 ## Hardware and Testing Rules (MacPro7,1 / 4x Vega II Duo)
 
