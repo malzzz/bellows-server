@@ -4,9 +4,9 @@ Standalone CLI and HTTP inference server fork of [llama.cpp](https://github.com/
 
 ## Highlights
 
-- **AMD `gfx906` Wave64 Metal Kernels:** Dedicated wave64 decode/verify (`mul_mv` / `mul_mv_ext`) and tiled prefill kernels for `Q4_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `NVFP4` (branchless `e2m1_pk2`), and `BF16`; deterministic `O(T)` MoE scatter/blockmap with Tier-1 `FM=4` streaming, `TM=16` narrow tiles, and cross-projection map caching; fast wave64 Flash Attention with GQA-shared and multi-token packed decode/verify (`fa_dec_w64`), adaptive wave-quantized split-KV (up to 128 splits), wave-uniform mask skipping, and native indexed relative-position bias (`bias_idxs`); Gated Delta Net (fused `rs_replay` and chunk-64 WY prefill); and QSA lightning indexer with exact below-bound selection reuse.
-- **4-Die Vega II Duo Tensor Parallelism (`TP4`):** Topology-aware hierarchical collectives across bridged Infinity Fabric pairs + PCIe 3.0 x16, F16 peer partials, auto-F16 one-shot reductions, fused peer publish, deferred wait overlap, and sharded TP4 top-k/argmax sampling.
-- **Speculative Decoding:** Optimized Qwen4 MTP (`mtp_kv_only`, layer-39 `last_kv_only` / `crop_last_attn`, `fused_dsv4_hc_pre`) and Inkling2 DSpark (anchor cropping, greedy/sampled dead-work elimination, post-topK softcap, deferred `f_rnn` readback).
+- **AMD `gfx906` Wave64 Metal Kernels:** Dedicated wave64 decode/verify (`mul_mv` / `mul_mv_ext` / `v2` sub-wave) and tiled prefill kernels for `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_0`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XXS`, `IQ1_S`, `IQ1_M`, `NVFP4` (branchless `e2m1_pk2`), and `BF16`; deterministic `O(T)` MoE scatter/blockmap with Tier-1 `FM=4` streaming (256-thread collaborative LDS loads + sparse density floor), `TM=16` narrow tiles, and cross-projection map caching; fast wave64 Flash Attention with GQA-shared and multi-token packed decode/verify (`fa_dec_w64`), adaptive wave-quantized split-KV (up to 128 splits), wave-uniform mask skipping, and native indexed relative-position bias (`bias_idxs`); Gated Delta Net (fused `rs_replay` and chunk-64 WY prefill); and QSA/DSA/MSA sparse attention with incremental k-pool caching and exact below-bound selection reuse.
+- **4-Die Vega II Duo Tensor Parallelism (`TP4`):** Topology-aware hierarchical collectives across bridged Infinity Fabric pairs + PCIe 3.0 x16, F16 peer partials, auto-F16 one-shot reductions, fused peer publish, deferred wait overlap, sharded TP4 top-k/argmax sampling, and full TP4 support across `qwen4exp`, `glm5-next`, `step35`, `hy_v4_flash`, `inkling2`, `minimax-m3`, and `nemotron_h_moe` (Mamba2 SSM + NoPE GQA + Latent MoE).
+- **Speculative Decoding:** Optimized Qwen4/GLM-5.3/Nemotron-3.5 MTP, Inkling2/MiniMax/DeepSeek DSpark (`n_vocab_padded` + unfolded `dspark_hidden_out`), and single-die pinned small block drafters (`LiLiCorr NVFP4`, `<= 4 GiB`) with automatic mirrored target-head unwrapping and draft-length-scaled backoff.
 - **Dynamic MoE:** Includes `tosh-moe` dynamic expert placement and hostcache support (`-DTOSH_ENABLE_DYNAMIC_MOE=ON`).
 
 ## Benchmarks
@@ -28,6 +28,29 @@ Measured on Intel Mac Pro (`MacPro7,1`), 16-core Xeon W, 176 GiB RAM, dual AMD R
 | `Qwen4-35B-A3B` `Q4_K_M` (4-die `-sm tensor`) | `pp512` / `pp2048` | `648.0 t/s` | **`1,115.7` / `1,343 t/s`** | **1.72x (+72.2%)** |
 | `Qwen4-35B-A3B` `Q4_K_M` (4-die `-sm tensor`) | `tg` (AR / MTP) | `46.2 t/s` | **`49.7` / `54.8 t/s`** | **+7.6% / +18.6%** |
 
+### 6-Model Frontier MoE Campaign (4-Die Vega II Duo, Quick-Win + C1 `v2`/`FM=4` + C2 TP4)
+
+Measured on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -sm tensor -ngl 99 -fa 1`) comparing pre-campaign baselines (`f5e37ca2e`) against Wave 1 (MLA TP4 prefill fix, DSpark `n_vocab_padded`, Hy4 incremental k-pool cache, single-die draft pinning, server `kv_unified` reuse), Wave 2 C1 (wave64 `v2` + `FM=4` for `IQ3_S`/`IQ2_S`/`IQ3_XXS`/`IQ1_M`/`Q5_0` + `FM=4` for `IQ1_S`/`IQ2_XXS`), and Wave 3 C2 (4-die `-sm tensor` for `hy_v4_flash`, `inkling2`, `minimax-m3`, `nemotron_h_moe`):
+
+| Model (Size) | Metric | Campaign Baseline | Post Wave 1 + C1 + C2 (TP4) | Gain |
+|---|---|---:|---:|---:|
+| `Nemotron-3.5-Super-VL-UD-Q4_K_XL` (`80.9 GiB`, `124B/12B`) | `pp512` (`d=0 / 4K / 16K`) | `219.8` / `262.7` / `249.1 t/s` | **`598.0` / `571.3` / `522.6 t/s`** | **2.72x / 2.17x / 2.10x** |
+| `Nemotron-3.5-Super-VL-UD-Q4_K_XL` (`80.9 GiB`, `124B/12B`) | `tg64` (`d=0 / 16K`) | `29.7` / `28.4 t/s` | **`36.8` / `35.2 t/s`** | **+23.8% / +23.9%** |
+| `Nemotron-3.5-Super-VL-UD-Q4_K_XL` (`80.9 GiB`, `124B/12B`) | Server `AR` / `MTP3` / `LiLiCorr NVFP4` | `30.1` / `34.8` / `26.3 t/s` | **`37.3` / `55.2` / `33.3 t/s`** | **+24.0% / +58.5% / +26.7%** |
+| `Step-3.7-Flash-UD-IQ4_NL` (`90.6 GiB`, `197B/11B`) | `pp512` (`d=0 / 4K / 16K`) | `318.1` / `313.2` / `292.9 t/s` | **`538.4` / `513.3` / `456.8 t/s`** | **+69.3% / +63.9% / +56.0%** |
+| `Step-3.7-Flash-UD-IQ4_NL` (`90.6 GiB`, `197B/11B`) | `tg64` (`d=0 / 16K`) | `43.3` / `40.0 t/s` | **`43.7` / `40.2 t/s`** | **+3.5% vs v1 A/B (`42.2`)** |
+| `GLM-5.3-Flash-UD-IQ3_XXS` (`112.1 GiB`, `320B/18B`) | `pp512` (`d=0 / 4K / 16K`) | `198.0*` / `175.4*` / `153.9* t/s` | **`335.0` / `302.1` / `242.1 t/s`** | **+69.2% / +72.2% / +57.3%** |
+| `GLM-5.3-Flash-UD-IQ3_XXS` (`112.1 GiB`, `320B/18B`) | `tg64` (`d=0 / 16K`) | `25.5` / `24.1 t/s` | **`30.6` / `28.6 t/s`** | **+19.9% / +18.8%** |
+| `GLM-5.3-Flash-UD-IQ3_XXS` (`112.1 GiB`, `320B/18B`) | Default server `AR` / `MTP3` | `11.9` (`25.2` `-ctxcp 0`) / `33.9 t/s` | **`31.6` / `50.3 t/s`** | **2.66x default / +48.5% MTP3** |
+| `Hy4-flash-Q4_K_M` (`118.5 GiB`, `219B/11B`) | `pp512` (`d=0 / 4K / 16K`) | `180.2` / `145.2` / `110.7 t/s` | **`360.4` / `311.7` / `262.9 t/s`** | **2.00x / 2.15x / 2.38x** |
+| `Hy4-flash-Q4_K_M` (`118.5 GiB`, `219B/11B`) | `tg64` (`d=0 / 4K / 16K`) | `24.0` / `20.6` / `15.7 t/s` | **`28.1` / `26.2` / `25.1 t/s`** | **+17.2% / +27.2% / +60.0%** |
+| `Inkling-2-Small-IQ1_S` (`118.8 GiB`, `594B/17B`) | `pp512` (`d=0 / 4K / 16K`) | `117.2` / `113.8` / `104.4 t/s` | **`281.7` / `272.2` / `255.9 t/s`** | **2.40x / 2.39x / 2.45x** |
+| `Inkling-2-Small-IQ1_S` (`118.8 GiB`, `594B/17B`) | `tg64` (`d=0 / 16K`) / TP4 DSpark | `26.2` / `23.9 t/s` / broken | **`29.7` (`30.8` srv) / `29.4` / `25.6 t/s`** | **+13.2% / +22.8% / unblocked** |
+| `MiniMax-M3.1-Flash-UD-IQ2_XXS` (`125.7 GiB`, `426B/23B`) | `pp512` (`d=0 / 4K / 16K`) | `45.5` / `55.9` / `45.7 t/s` | **`139.0` / `123.6` / `52.1 t/s`** | **3.05x / 2.21x / +13.9%** |
+| `MiniMax-M3.1-Flash-UD-IQ2_XXS` (`125.7 GiB`, `426B/23B`) | `tg64` (`d=0` all-GPU / `-ot blk.59` / `d=4K` / `d=16K`) | `12.4` / `10.5` / `9.8 t/s` | **`15.9` / `13.9` / `12.8` / `11.3 t/s`** | **+28.5% all-GPU / +21.9% @ 4K** |
+
+*\*`GLM-5.3-Flash` baseline TP4 prefill required `TOSH_FA_AMD_PREFILL_DECOMPOSED_DISABLE=1` before Wave 1 fixed `ggml-backend-meta.cpp:784`. `MiniMax-M3.1` (`125.7 GiB`) runs all-GPU at `d=0`, with `-ot 'blk\.59\.ffn_.*_exps\.weight=CPU'` at `c=4K` and `-ot 'blk\.(58|59)\.ffn_.*_exps\.weight=CPU'` at `c=16K` to stay within 32 GiB/die; `Inkling-2-Small` TP4 + `dspark-Q8_0` uses `-ub 256 -np 1`. Full optimization details and regression records live in [docs/optimization-matrix.md](docs/optimization-matrix.md).*
+
 ### DeepSeek-V4.1-Flash (`748B` `UD-IQ1_S`, 4-Die Vega II Duo)
 
 Measured on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -ngl 99 -fa 1 -b 512 -ub 256`) with wave64 `v2` `IQ1_S`/`IQ2_XXS` `MUL_MAT_ID`, wave64 `Q5_K` `mul_mv`/`mul_mv_ext`, `FA` `wg32` head-count gate, fused `DSV4_HC_MIX`, automatic multi-die DSpark stage packing, and block-draft ubatch capping (zero manual `-otd` or `--spec-draft-n-ubatch` flags, zero VRAM spill):
@@ -39,6 +62,7 @@ Measured on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -ngl 99 -fa 1 -b 512 -ub 256`)
 | `-sm layer` live `tg64` (`d=4096`, `llama-bench -p 0`) | -- | `14.26 t/s` | **`24.97 t/s`** | **+75.1%** vs `79a5835d1` |
 | `-sm layer` 200-tok LRU cache AR (`--temp 0`) | `9.75 t/s` | `18.42 t/s` | **`26.53 t/s`** | **2.72x (+172.1%)** |
 | `-sm tensor -ub 64 -c 8192` 64-tok LRU cache AR (`--temp 0`) | broken (`8.29 t/s`) | `23.04 t/s` | **`30.81 t/s`** | **+33.7%** vs `79a5835d1` |
+| `-sm tensor -ub 256` `llama-bench` `pp512` / `tg32` (Wave 1+C1, zero workarounds) | aborted (`kq-0`) | aborted (`kq-0`) | **`186.04` / `34.15 t/s`** | **+50.0% pp / +29.3% tg vs layer** |
 | `-sm layer` + all-GPU DSpark (`n_max=4`, auto-packed, no `-otd`/`-ubd`) | `11.94 t/s`* | `18.64 t/s`* | **`32.99 t/s`** (`88.55%` acc) | **2.76x (+176.3%)** |
 | `-sm layer` + all-GPU DSpark (`n_max=5`, auto-packed, no `-otd`/`-ubd`) | `11.94 t/s`* | `18.64 t/s`* | **`34.73 t/s`** (`88.41%` acc) | **2.91x (+190.9%)** |
 
