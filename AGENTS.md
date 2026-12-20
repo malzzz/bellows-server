@@ -13,6 +13,14 @@ If `AGENTS.local.md` exists at the repository root, read it. It holds local user
 - Keep commits concise and focused on one logical change.
 - Before committing, check `git status`, `git diff --check`, and remove any stray files (notes, debug scripts, logs, temporary outputs).
 - After every successful performance or capability update, update the benchmarks section in `README.md` with the verified results.
+- Maintain the cross-model optimization matrix in `docs/optimization-matrix.md` throughout optimization and model-testing campaigns, recording for every optimization:
+  - Which architectures exercise the kernel.
+  - Which quantizations benefit.
+  - CPU fallback counts and graph splits.
+  - Per-die VRAM utilization.
+  - Prefill and decode improvements.
+  - Numerical correctness and regression results.
+  - Remaining performance bottlenecks.
 
 ## Hardware and Testing Rules (MacPro7,1 / 4x Vega II Duo)
 
@@ -64,6 +72,7 @@ Assisted-by: MODEL-NAME
 
 ## Local References
 
+- [docs/optimization-matrix.md](docs/optimization-matrix.md)
 - [docs/build.md](docs/build.md)
 - [docs/multi-gpu.md](docs/multi-gpu.md)
 - [docs/speculative.md](docs/speculative.md)
