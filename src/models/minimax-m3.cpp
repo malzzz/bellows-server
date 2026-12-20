@@ -24,11 +24,14 @@ void llama_model_minimax_m3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,    hparams.indexer_block_size);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS,  hparams.indexer_local_blocks);
 
-    // BC for MiniMax-M3 GGUFs without indexer_types metadata: leading dense layers have no indexer
-    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
-        hparams.is_indexer_full_impl[il] = il >= hparams.n_layer_dense_lead;
+    // BC for MiniMax-M3/M3.1 GGUFs without indexer.types metadata: infer sparse layers from indexer tensor presence
+    if (!ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false)) {
+        const auto tn = LLM_TN(arch);
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            hparams.is_indexer_full_impl[il] =
+                ml.get_tensor_meta(tn(LLM_TENSOR_INDEXER_Q_PROJ, "weight", il).str().c_str()) != nullptr;
+        }
     }
-    ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false);
 
     msa_p = {
         /*.blk          =*/ (int) hparams.indexer_block_size,
