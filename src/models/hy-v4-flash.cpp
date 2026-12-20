@@ -857,12 +857,12 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
     cb(qr, "q_resid", il);
 
     ggml_tensor * q = build_lora_mm(layer.wq_b, qr);
+    q = ggml_reshape_3d(ctx0, q, n_embd_head_k, n_head_l, n_tokens);
 
     ggml_tensor * q_nope = ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head_l, n_tokens,
-            ggml_row_size(q->type, n_embd_head_k), ggml_row_size(q->type, n_embd_head_k) * n_head_l, 0);
+            q->nb[1], q->nb[2], 0);
     ggml_tensor * q_pe = ggml_view_3d(ctx0, q, n_embd_head_qk_rope, n_head_l, n_tokens,
-            ggml_row_size(q->type, n_embd_head_k), ggml_row_size(q->type, n_embd_head_k) * n_head_l,
-            ggml_row_size(q->type, n_embd_head_qk_nope));
+            q->nb[1], q->nb[2], ggml_row_size(q->type, n_embd_head_qk_nope));
 
     ggml_tensor * kv_cmpr_pe = build_lora_mm(layer.wkv_a_mqa, cur);
     ggml_tensor * kv_cmpr = ggml_view_2d(ctx0, kv_cmpr_pe, kv_lora_rank, n_tokens,
