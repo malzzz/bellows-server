@@ -257,8 +257,40 @@ public:
     //   pool_pos  [n_pool*n_pos_per_embd]  I32: position of the first member, where the pooled key is rotated
     //   pool_mask [n_pool, n_tokens]       F16: 0 for a pool of the token's sequence that ends before the token's own pool, else -inf
     //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
+    struct kpool_cache_entry {
+        bool valid = false;
+        uint32_t kpool = 0;
+        llama_pos pos_t = 0;
+        int32_t pos_y = 0;
+        int32_t pos_x = 0;
+        std::vector<int32_t>  members;
+        std::vector<uint64_t> member_gens;
+    };
+
+    struct kpool_plan {
+        bool valid = false;
+        uint32_t n_new_g = 1;
+        int32_t  dummy_cell = 0;
+        std::vector<int32_t> idxs;
+        std::vector<int32_t> first;
+        std::vector<int32_t> pool_reps;
+        std::vector<int32_t> new_pools;
+        std::vector<std::vector<int32_t>> seq_pools;
+        std::vector<std::vector<int32_t>> order;
+        std::vector<std::vector<int32_t>> rank;
+    };
+
+    void enable_kpool_cache();
+    bool kpool_cache_enabled() const;
+    void kpool_cache_invalidate();
+
+    void prepare_kpool(kpool_plan & plan, const llama_ubatch & ubatch, const slot_info & sinfo, uint32_t n_kv);
+
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
+    void set_input_kpool_inc(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_pos, ggml_tensor * new_pool_rep,
+            const llama_ubatch * ubatch, const slot_info & sinfo, const kpool_plan & plan, uint32_t kpool);
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
@@ -355,6 +387,11 @@ private:
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
 
+    // incremental k-pool cache tracking (enabled for hy_v4_flash indexer cache)
+    bool kpool_inc_enabled = false;
+    std::vector<uint64_t>          kpool_cell_gen;
+    std::vector<kpool_cache_entry> kpool_cached;
+
     size_t total_size() const;
 
     size_t size_k_bytes() const;
@@ -439,6 +476,7 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_k_storage(int32_t il) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
@@ -467,7 +505,12 @@ public:
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    uint32_t get_n_kpool_new(uint32_t n_tokens, uint32_t n_seqs_unq, uint32_t kpool) const;
+
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            const llama_ubatch * ubatch, uint32_t kpool) const;
+    void set_input_kpool_inc(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_pos, ggml_tensor * new_pool_rep,
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
@@ -509,4 +552,6 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    llama_kv_cache::kpool_plan kpool_cur_plan;
 };

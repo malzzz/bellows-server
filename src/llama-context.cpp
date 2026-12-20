@@ -478,7 +478,17 @@ llama_context::llama_context(
 
         // tensors of ctx_other (e.g. a shared KV cache) can be on devices that this model does not use
         if (cparams.ctx_other) {
-            for (const auto & dev_other : llama_get_model(cparams.ctx_other)->devices) {
+            const llama_model * model_other = llama_get_model(cparams.ctx_other);
+            const bool dflash_is_meta = std::any_of(model.devices.begin(), model.devices.end(),
+                [](const llama_device & d) { return ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_META; });
+            const bool dflash_unwraps_meta =
+                model.arch == LLM_ARCH_DFLASH &&
+                !dflash_is_meta &&
+                (model.output != nullptr || ggml_backend_meta_mirrored_shard_for_dev(model_other->output, nullptr) != nullptr);
+            for (const auto & dev_other : model_other->devices) {
+                if (dflash_unwraps_meta && ggml_backend_dev_type(dev_other.dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+                    continue;
+                }
                 const bool found = std::any_of(model.devices.begin(), model.devices.end(),
                         [&](const llama_device & dev) { return dev.dev == dev_other.dev; });
                 if (found) {

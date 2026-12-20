@@ -45,10 +45,10 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     std::fill(hparams_lid.n_head_kv_arr.begin(), hparams_lid.n_head_kv_arr.end(), 1);
     hparams_lid.n_embd_head_k_full = model.hparams.indexer_head_size;
 
-    // a pooled indexer (hy_v4_flash) caches the value and the gate of each token, the pooled key is built from them in the graph
-    // the cached rows carry no position, the pooled key is rotated in the graph, so a K-shift must leave them alone
+    // a pooled indexer (hy_v4_flash) caches [value | gate | pooled] per cell so completed pools are updated incrementally
+    // the cached rows carry no position for value/gate; pooled keys are rotated at their pool's first-member position
     if (model.hparams.indexer_kpool > 0) {
-        hparams_lid.n_embd_head_k_full *= 2;
+        hparams_lid.n_embd_head_k_full *= 3;
         std::fill(hparams_lid.rope_pattern.begin(), hparams_lid.rope_pattern.end(), 0);
     }
 
@@ -61,6 +61,10 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
             model, no_alloc, hparams_lid, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
             n_swa, swa_type, nullptr, filter_lid, nullptr, nullptr, "", true);
+
+    if (model.hparams.indexer_kpool > 0) {
+        kv_lid->enable_kpool_cache();
+    }
 }
 
 void llama_kv_cache_dsa::clear(bool data) {

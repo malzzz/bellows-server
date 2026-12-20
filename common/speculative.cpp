@@ -1166,9 +1166,15 @@ protected:
 
     // false while seq_id is backed off and not due for a probe: it skips this draft
     bool backoff_allows(llama_seq_id seq_id) {
-        static const float acc_min    = getenv("TOSH_DFLASH_ACC_MIN")   ? (float) atof(getenv("TOSH_DFLASH_ACC_MIN"))   : 0.6f;
-        static const int   probe_base = getenv("TOSH_DFLASH_PROBE")     ?         atoi(getenv("TOSH_DFLASH_PROBE"))     : 8;
-        static const int   probe_cap  = getenv("TOSH_DFLASH_PROBE_CAP") ?         atoi(getenv("TOSH_DFLASH_PROBE_CAP")) : 64;
+        static const char * acc_min_env = getenv("TOSH_DFLASH_ACC_MIN");
+        static const float  acc_min_cfg = acc_min_env ? (float) atof(acc_min_env) : -1.0f;
+        static const int    probe_base  = getenv("TOSH_DFLASH_PROBE")     ? atoi(getenv("TOSH_DFLASH_PROBE"))     : 8;
+        static const int    probe_cap   = getenv("TOSH_DFLASH_PROBE_CAP") ? atoi(getenv("TOSH_DFLASH_PROBE_CAP")) : 64;
+        // Scale default fraction threshold with draft length (~0.75 accepted tokens/step floor)
+        // so long block drafters (n_max=7) with 3-4+ accepted tokens/step are not wrongly backed off.
+        const float acc_min = acc_min_cfg >= 0.0f
+            ? acc_min_cfg
+            : std::min(0.6f, 0.75f / (float) std::max(1, params.n_max));
         if ((int) acc_ewma.size() != (int) n_seq) {
             acc_ewma.assign(n_seq, 1.0f);
             n_last_draft.assign(n_seq, 0);
@@ -1511,6 +1517,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             }
             if (llama_model_meta_val_str(model_dft, "dflash.has_markov_context", buf, sizeof(buf)) >= 0) {
                 has_markov_context = std::strcmp(buf, "true") == 0;
+            } else {
+                has_markov_context = llama_model_dspark_has_markov_context(model_dft);
             }
         }
 
@@ -3861,6 +3869,11 @@ common_params common_base_params_to_speculative(const common_params & params) {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
     if (has_block_draft) {
+        // Block drafters (DFlash/DSpark/DFlash2/LiLiCorr) are small and should not inherit target -sm tensor;
+        // use layer split so the model loader can pin small drafters (<= 4 GiB) to a single free die or auto-pack by free VRAM.
+        if (result.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            result.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        }
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);
         result.n_outputs_max = params.n_parallel * per_seq;

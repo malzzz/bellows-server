@@ -941,6 +941,9 @@ struct llama_model {
     struct ggml_tensor * dspark_markov_w2_b      = nullptr;
     struct ggml_tensor * dspark_markov_ctx_mix   = nullptr; // rnn markov head: f_rnn from target features
     struct ggml_tensor * dspark_markov_ctx_norm  = nullptr;
+    struct ggml_tensor * dspark_fuse             = nullptr; // raw fuse_weight logits [n_target, n_layer + 1]
+    struct ggml_tensor * dspark_hidden_out       = nullptr; // unfolded hidden_out projection [rank, n_embd]
+    struct ggml_tensor * dspark_hidden_out_b     = nullptr;
 
     // zaya1
     struct ggml_tensor * res_scale_in   = nullptr;

@@ -366,8 +366,9 @@ extern "C" {
         bool check_tensors;   // validate model tensor data
         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
         bool no_host;         // bypass host buffer allowing extra buffers to be used
-        bool no_alloc;        // only load metadata and simulate memory allocations
-        bool load_mtp;        // whether to load MTP layers
+        bool no_alloc;           // only load metadata and simulate memory allocations
+        bool load_mtp;           // whether to load MTP layers
+        bool mirror_output_head; // replicate output.weight on every device under -sm tensor
     };
 
     struct llama_sampler_seq_config {
@@ -707,6 +708,9 @@ extern "C" {
     // DFlash2 selector: number of candidate tokens the draft keeps per block position from its logits
     // (the packed lattice also holds the top_k x top_k pairwise transition scores); 0 if the model has no selector head
     LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
+
+    // DSpark: whether the RNN Markov head takes context features from target taps (f_rnn)
+    LLAMA_API bool llama_model_dspark_has_markov_context(const struct llama_model * model);
 
     // returns pointer to the target-model layer indices
     LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);

@@ -79,11 +79,27 @@ void llama_model_dflash::load_hparams_mistral_large4(llama_model_loader & ml) {
 void llama_model_dflash::load_tensors_dspark(int64_t n_vocab_draft) {
     LLAMA_LOAD_LOCALS;
 
-    const int64_t dspark_markov_rank = ml->get_tensor_meta("markov_w1.weight")->ne[0];
+    const auto * w1_meta = ml->get_tensor_meta("markov_w1.weight");
+    const int64_t dspark_markov_rank = w1_meta->ne[0];
+    const int64_t n_vocab_w1 = (hparams.n_vocab_padded > (uint32_t) n_vocab && w1_meta->ne[1] == (int64_t) hparams.n_vocab_padded)
+        ? (int64_t) hparams.n_vocab_padded : n_vocab;
 
-    dspark_markov_w1   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), { dspark_markov_rank, n_vocab }, 0);
-    dspark_markov_w2   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), { dspark_markov_rank, n_vocab_draft }, 0);
-    dspark_markov_w2_b = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "bias"),   { n_vocab_draft }, TENSOR_NOT_REQUIRED);
+    dspark_markov_w1 = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), { dspark_markov_rank, n_vocab_w1 }, 0);
+
+    if (ml->get_tensor_meta("dspark_hidden_out.weight") != nullptr) {
+        dspark_hidden_out   = create_tensor(tn(LLM_TENSOR_DSPARK_HIDDEN_OUT, "weight"), { dspark_markov_rank, n_embd }, 0);
+        dspark_hidden_out_b = create_tensor(tn(LLM_TENSOR_DSPARK_HIDDEN_OUT, "bias"),   { n_embd }, TENSOR_NOT_REQUIRED);
+    } else {
+        int64_t n_vocab_w2 = n_vocab_draft;
+        if (!d2t && hparams.n_vocab_padded > (uint32_t) n_vocab) {
+            const auto * w2_meta = ml->get_tensor_meta("markov_w2.weight");
+            if (w2_meta && w2_meta->ne[1] == (int64_t) hparams.n_vocab_padded) {
+                n_vocab_w2 = (int64_t) hparams.n_vocab_padded;
+            }
+        }
+        dspark_markov_w2   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), { dspark_markov_rank, n_vocab_w2 }, 0);
+        dspark_markov_w2_b = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "bias"),   { n_vocab_w2 }, TENSOR_NOT_REQUIRED);
+    }
 
     dspark_conf_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "weight"), { n_embd + dspark_markov_rank, 1 }, TENSOR_NOT_REQUIRED);
     dspark_conf_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "bias"),   { 1 },             TENSOR_NOT_REQUIRED);
@@ -95,16 +111,27 @@ void llama_model_dflash::load_tensors_dspark(int64_t n_vocab_draft) {
     dspark_joint_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_JOINT_PROJ, "bias"),   { 3*dspark_markov_rank }, dspark_joint_proj ? 0 : TENSOR_NOT_REQUIRED);
 
     if (hparams.dspark_f_rnn) {
-        dspark_markov_ctx_mix  = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,  "weight"), { (int64_t) target_layer_ids.size() }, 0);
-        dspark_markov_ctx_norm = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_NORM, "weight"), { n_embd }, 0);
+        if (ml->get_tensor_meta("dspark_fuse.weight") != nullptr) {
+            dspark_fuse            = create_tensor(tn(LLM_TENSOR_DSPARK_FUSE, "weight"), { (int64_t) target_layer_ids.size(), (int64_t) hparams.n_layer() + 1 }, 0);
+            dspark_markov_ctx_norm = create_tensor(tn(LLM_TENSOR_DSPARK_NORM, "weight"), { n_embd }, 0);
+        } else {
+            dspark_markov_ctx_mix  = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,  "weight"), { (int64_t) target_layer_ids.size() }, 0);
+            dspark_markov_ctx_norm = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_NORM, "weight"), { n_embd }, 0);
+        }
     }
 
     // the ML4 backbone loads its own mask_embd
     if (backbone == BACKBONE_BASE) {
-        dspark_mask_embd = create_tensor(tn(LLM_TENSOR_DSPARK_MASK_EMBD, "weight"), { n_embd, hparams.dflash_block_size - 1 }, TENSOR_NOT_REQUIRED);
+        const auto * mask_meta = ml->get_tensor_meta("mask_embd.weight");
+        if (mask_meta && mask_meta->ne[1] == 1) {
+            dspark_mask_embd = create_tensor(tn(LLM_TENSOR_DSPARK_MASK_EMBD, "weight"), { n_embd }, 0);
+        } else {
+            dspark_mask_embd = create_tensor(tn(LLM_TENSOR_DSPARK_MASK_EMBD, "weight"), { n_embd, hparams.dflash_block_size - 1 }, TENSOR_NOT_REQUIRED);
+        }
     }
 
-    LLAMA_LOG_INFO("%s: DFlash with DSpark markov head (rank = %lld)\n", __func__, (long long) dspark_markov_rank);
+    LLAMA_LOG_INFO("%s: DFlash with DSpark markov head (rank = %lld%s)\n", __func__, (long long) dspark_markov_rank,
+            dspark_hidden_out ? ", unfolded hidden_out" : "");
 }
 
 void llama_model_dflash::load_tensors_layers_dsv4() {
@@ -208,15 +235,31 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
 
     ggml_tensor * anchors = ggml_view_2d(ctx0, inp_tokens, 1, n_blocks, (size_t) block_drafts * inp_tokens->nb[0], 0);
     anchors = ggml_get_rows(ctx0, tok_embd, ggml_cont_1d(ctx0, anchors, n_blocks));
-    if (model.tok_norm) {
-        anchors = g.build_norm(anchors, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * tok_norm = model.tok_norm;
+    if (!tok_norm && tok_embd != model.tok_embd && g.cparams.ctx_other != nullptr) {
+        tok_norm = llama_get_model(g.cparams.ctx_other)->tok_norm;
+        ggml_backend_dev_t dev = model.hparams.n_layer() > 0 ? model.dev_layer(0) : model.dev_output();
+        if (tok_norm && (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META)) {
+            if (ggml_tensor * shard = ggml_backend_meta_mirrored_shard_for_dev(tok_norm, dev)) {
+                tok_norm = shard;
+            }
+        }
+    }
+    if (tok_norm) {
+        anchors = g.build_norm(anchors, tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
 
     ggml_tensor * cur = ggml_reshape_3d(ctx0, anchors, n_embd, 1, n_blocks);
     if (block_drafts > 1) {
-        ggml_tensor * masks = ggml_view_3d(ctx0, model.dspark_mask_embd, n_embd, block_drafts - 1, 1,
-                model.dspark_mask_embd->nb[1], model.dspark_mask_embd->nb[2], 0);
-        masks = ggml_repeat_4d(ctx0, ggml_cast(ctx0, masks, GGML_TYPE_F32), n_embd, block_drafts - 1, n_blocks, 1);
+        ggml_tensor * masks = nullptr;
+        if (model.dspark_mask_embd->ne[1] == 1) {
+            masks = ggml_reshape_3d(ctx0, ggml_cast(ctx0, model.dspark_mask_embd, GGML_TYPE_F32), n_embd, 1, 1);
+        } else {
+            masks = ggml_view_3d(ctx0, model.dspark_mask_embd, n_embd, block_drafts - 1, 1,
+                    model.dspark_mask_embd->nb[1], model.dspark_mask_embd->nb[2], 0);
+            masks = ggml_cast(ctx0, masks, GGML_TYPE_F32);
+        }
+        masks = ggml_repeat_4d(ctx0, masks, n_embd, block_drafts - 1, n_blocks, 1);
         cur = ggml_concat(ctx0, cur, masks, 1);
     }
 
@@ -296,17 +339,18 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     ggml_tensor * w1 = model.dspark_markov_w1;
     ggml_tensor * w2 = model.dspark_markov_w2;
-    GGML_ASSERT(w1 && w2 && "DSpark markov weights not loaded");
+    const bool use_hidden_out = model.dspark_hidden_out != nullptr && w2 == nullptr;
+    GGML_ASSERT(w1 && (w2 || use_hidden_out) && "DSpark markov weights not loaded");
 
     // confidence head is optional
     const bool has_conf = model.dspark_conf_proj != nullptr;
 
     // rnn head: gated state carried across block positions
     const bool is_rnn = model.dspark_joint_proj != nullptr;
-    GGML_ASSERT(!is_rnn || hidden != nullptr);
+    GGML_ASSERT((!is_rnn && !use_hidden_out) || hidden != nullptr);
 
-    ggml_tensor * base = res->t_logits; // [n_vocab, n_tokens] (or [n_vocab, n_tokens - n_blocks] when anchor_cropped)
-    const int64_t n_vocab = base->ne[0];
+    ggml_tensor * base = use_hidden_out ? nullptr : res->t_logits; // [n_vocab, n_tokens] (or [n_vocab, n_tokens - n_blocks] when anchor_cropped)
+    const int64_t n_vocab = base ? base->ne[0] : (int64_t) model.vocab.n_tokens();
     const int64_t n_tok   = tokens->ne[0];
 
     const auto it = model.gguf_kv.find("dflash.block_size");
@@ -329,11 +373,25 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     GGML_ASSERT(!anchor_cropped || (!sample_from_anchor && block_drafts > 1));
     const int64_t base_drafts = anchor_cropped ? block_drafts - 1 : block_drafts;
-    GGML_ASSERT(base->ne[1] == base_drafts * n_blocks);
+    GGML_ASSERT(!base || base->ne[1] == base_drafts * n_blocks);
 
     // anchor (committed last) token of every block: token 0 of each block, i.e. a strided view
     const size_t token_stride = (size_t) block_drafts * tokens->nb[0];
-    const size_t base_stride  = (size_t) base_drafts  * base->nb[1];
+    const size_t base_stride  = base ? (size_t) base_drafts * base->nb[1] : 0;
+
+    ggml_tensor * lm_head = use_hidden_out ? llama_model_dflash::get_lm_head(g, model) : nullptr;
+    const auto project_hidden = [&](ggml_tensor * h_in) {
+        if (lm_head != model.output) {
+            h_in = g.build_hadamard_input(lm_head, h_in, &llama_get_model(g.cparams.ctx_other)->hdmd.rot);
+        }
+        ggml_tensor * logits = g.build_lora_mm(lm_head, h_in);
+        if (!model.d2t && logits->ne[0] > n_vocab) {
+            ggml_tensor * unpad = ggml_view_2d(ctx0, logits, n_vocab, logits->ne[1], logits->nb[1], 0);
+            ggml_backend_meta_view_set_prefix_split(unpad);
+            logits = ggml_cont(ctx0, unpad);
+        }
+        return logits;
+    };
 
     ggml_tensor * prev = ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0);
     prev = n_blocks == 1 ? ggml_reshape_1d(ctx0, prev, 1) : ggml_cont_1d(ctx0, prev, n_blocks);
@@ -415,13 +473,23 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     if (!sample_from_anchor) {
         if (want_logits) {
-            // bonus anchor slot: unread by caller; reuse row 0 of base to stay on the same backend
-            cat = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0);
-            if (!ggml_is_contiguous(cat)) {
-                cat = ggml_cont(ctx0, cat);
+            if (base) {
+                // bonus anchor slot: unread by caller; reuse row 0 of base to stay on the same backend
+                cat = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0);
+                if (!ggml_is_contiguous(cat)) {
+                    cat = ggml_cont(ctx0, cat);
+                }
+            } else {
+                ggml_tensor * hidden_0 = ggml_view_2d(ctx0, hidden, hidden->ne[0], n_blocks,
+                        (size_t) block_drafts * hidden->nb[1], 0);
+                if (!ggml_is_contiguous(hidden_0)) {
+                    hidden_0 = ggml_cont(ctx0, hidden_0);
+                }
+                cat = project_hidden(hidden_0);
             }
         }
         if (has_conf) {
+            GGML_ASSERT(base != nullptr);
             cat_conf = ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0));
         }
     }
@@ -434,17 +502,21 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         ggml_tensor * w1_prev = ggml_get_rows(ctx0, w1, prev); // [R, n_blocks]
         ggml_tensor * markov  = w1_prev;
 
+        ggml_tensor * hidden_i = nullptr;
+        if (is_rnn || use_hidden_out) {
+            hidden_i = ggml_view_2d(ctx0, hidden, hidden->ne[0], n_blocks,
+                                    (size_t) block_drafts * hidden->nb[1], i*hidden->nb[1]);
+            if (!ggml_is_contiguous(hidden_i)) {
+                hidden_i = ggml_cont(ctx0, hidden_i);
+            }
+        }
+
         if (is_rnn) {
             const int64_t rank = w1_prev->ne[0];
             if (state == nullptr) {
                 state = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, rank, n_blocks), 0.0f);
             }
 
-            ggml_tensor * hidden_i = ggml_view_2d(ctx0, hidden, hidden->ne[0], n_blocks,
-                                                  (size_t) block_drafts * hidden->nb[1], i*hidden->nb[1]);
-            if (!ggml_is_contiguous(hidden_i)) {
-                hidden_i = ggml_cont(ctx0, hidden_i);
-            }
             ggml_tensor * joint = ggml_concat(ctx0, ggml_concat(ctx0, state, w1_prev, 0), hidden_i, 0);
             if (f_rnn) {
                 joint = ggml_concat(ctx0, joint, f_rnn, 0);
@@ -463,24 +535,37 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             markov = ggml_tanh(ctx0, chunk(2));
         }
 
-        ggml_tensor * bias = g.build_lora_mm(w2, markov); // [n_vocab_draft, n_blocks]
-        if (model.dspark_markov_w2_b) {
-            bias = ggml_add(ctx0, bias, model.dspark_markov_w2_b);
-        }
-        if (model.d2t) {
-            // reduced draft vocab: scatter the bias to the target rows (base is -inf on the others)
-            const int64_t n_draft_vocab = bias->ne[0];
-            ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_blocks), 0.0f);
-            bias = ggml_set_rows(ctx0, full,
-                    ggml_reshape_3d(ctx0, bias,      1,             n_draft_vocab, n_blocks),
-                    ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
-            bias = ggml_reshape_2d(ctx0, bias, n_vocab, n_blocks);
-        }
+        ggml_tensor * col = nullptr;
+        if (use_hidden_out) {
+            ggml_tensor * h_bias = g.build_lora_mm(model.dspark_hidden_out, markov);
+            if (model.dspark_hidden_out_b) {
+                h_bias = ggml_add(ctx0, h_bias, model.dspark_hidden_out_b);
+            }
+            col = project_hidden(ggml_add(ctx0, hidden_i, h_bias));
+        } else {
+            ggml_tensor * bias = g.build_lora_mm(w2, markov); // [n_vocab_draft, n_blocks]
+            if (model.dspark_markov_w2_b) {
+                bias = ggml_add(ctx0, bias, model.dspark_markov_w2_b);
+            }
+            if (model.d2t) {
+                // reduced draft vocab: scatter the bias to the target rows (base is -inf on the others)
+                const int64_t n_draft_vocab = bias->ne[0];
+                ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_blocks), 0.0f);
+                bias = ggml_set_rows(ctx0, full,
+                        ggml_reshape_3d(ctx0, bias,      1,             n_draft_vocab, n_blocks),
+                        ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
+                bias = ggml_reshape_2d(ctx0, bias, n_vocab, n_blocks);
+            } else if (bias->ne[0] > n_vocab) {
+                ggml_tensor * bias_unpad = ggml_view_2d(ctx0, bias, n_vocab, bias->ne[1], bias->nb[1], 0);
+                ggml_backend_meta_view_set_prefix_split(bias_unpad);
+                bias = ggml_cont(ctx0, bias_unpad);
+            }
 
-        // position i of every block: strided view [n_vocab, n_blocks]
-        const int64_t base_i_off = anchor_cropped ? i - 1 : i;
-        ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, base_i_off*base->nb[1]);
-        ggml_tensor * col    = ggml_add(ctx0, base_i, bias);
+            // position i of every block: strided view [n_vocab, n_blocks]
+            const int64_t base_i_off = anchor_cropped ? i - 1 : i;
+            ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, base_i_off*base->nb[1]);
+            col = ggml_add(ctx0, base_i, bias);
+        }
 
         if (want_logits) {
             ggml_tensor * col_out = softcap > 0.0f
@@ -538,7 +623,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             res->t_h_nextn = ggml_reshape_2d(ctx0, draws, n_embd, n_tok);
         } else {
             // keep graph inputs live when 0 draft steps run (e.g. block_drafts <= i_draft_beg)
-            ggml_build_forward_expand(g.gf, base);
+            ggml_build_forward_expand(g.gf, base ? base : hidden);
             res->t_h_nextn = ggml_scale(ctx0, rnn_state, 0.0f);
         }
         ggml_build_forward_expand(g.gf, res->t_h_nextn);
@@ -604,7 +689,10 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
     ggml_tensor * cur = build_layers(inp_tokens);
 
     const bool run_markov  = !hparams.dspark_f_rnn || rnn_state != nullptr;
-    const bool crop_anchor = dspark_can_crop_anchor(*this, model, run_markov);
+    const bool unfolded_markov = run_markov && model.dspark_hidden_out != nullptr && model.dspark_markov_w2 == nullptr &&
+            ubatch.n_seqs_unq > 0 && n_tokens % ubatch.n_seqs_unq == 0 &&
+            (n_tokens / ubatch.n_seqs_unq) <= (int64_t) hparams.dflash_block_size;
+    const bool crop_anchor = !unfolded_markov && dspark_can_crop_anchor(*this, model, run_markov);
     ggml_tensor * cur_logits = cur;
     if (crop_anchor) {
         const int64_t n_blocks     = ubatch.n_seqs_unq;
@@ -619,7 +707,9 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
         }
     }
 
-    build_logits(cur_logits);
+    if (!unfolded_markov) {
+        build_logits(cur_logits);
+    }
 
     // bias the draft logits with the Markov head
     if (!hparams.dspark_f_rnn) {

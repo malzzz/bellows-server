@@ -30,6 +30,9 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     // drafts for M-RoPE targets carry degenerate sections [n_rot/2, 0, 0, 0]
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
 
+    ml.get_key(LLM_KV_VOCAB_SIZE,          hparams.n_vocab_padded,   false);
+    ml.get_key(LLM_KV_VOCAB_SIZE_UNPADDED, hparams.n_vocab_unpadded, false);
+
     ml.get_key(LLM_KV_DFLASH_BLOCK_SIZE,       hparams.dflash_block_size,       false);
     ml.get_key(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size, false);
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
@@ -42,8 +45,13 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     if (has_markov) {
         variant = VARIANT_DSPARK;
         ml.get_key(LLM_KV_DFLASH_HAS_MARKOV_CONTEXT, hparams.dspark_f_rnn, false);
-        if (!hparams.dspark_f_rnn && ml.get_tensor_meta("markov_ctx_norm.weight")) {
-            throw std::runtime_error("DSpark model has 'markov_ctx_norm.weight' but 'has_markov_context' is not true in GGUF metadata");
+        if (!hparams.dspark_f_rnn) {
+            if (ml.get_tensor_meta("dspark_fuse.weight") || ml.get_tensor_meta("dspark_norm.weight")) {
+                // raw Inkling2 DSpark layout carries dspark_fuse / dspark_norm without has_markov_context metadata
+                hparams.dspark_f_rnn = true;
+            } else if (ml.get_tensor_meta("markov_ctx_norm.weight")) {
+                throw std::runtime_error("DSpark model has 'markov_ctx_norm.weight' but 'has_markov_context' is not true in GGUF metadata");
+            }
         }
     } else if (has_selector) {
         variant = VARIANT_DFLASH2;
@@ -78,6 +86,10 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     } else if (ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false) && hparams.n_swa > 0) {
         // optional interleaved sliding-window attention with per-layer pattern array.
         // DFlash has a single rope, so the SWA rope == main rope.
+        if (ml.get_tensor_meta("dspark_fuse.weight") != nullptr) {
+            // raw Inkling2 DSpark exports store sliding_window_size without the +1 anchor offset
+            hparams.n_swa += 1;
+        }
         hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
         ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
         hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
@@ -112,8 +124,10 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         case VARIANT_DFLASH:                                       break;
     }
 
-    // drafts with per-layer context K/V (ctx_mix) have no shared fc
-    const int fc_flags = ml->get_tensor_meta("blk.0.ctx_mix.weight") ? TENSOR_NOT_REQUIRED : 0;
+    // drafts with per-layer context K/V (ctx_mix or dspark_fuse) have no shared fc
+    const bool has_ctx_mix = ml->get_tensor_meta("blk.0.ctx_mix.weight") != nullptr ||
+                             ml->get_tensor_meta("dspark_fuse.weight") != nullptr;
+    const int fc_flags = has_ctx_mix ? TENSOR_NOT_REQUIRED : 0;
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
@@ -179,8 +193,12 @@ void llama_model_dflash::load_tensors_layers_base() {
 
         // optional: context K/V from this layer's own mix of the target features
         layer.dflash_ctx_mix = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_MIX, "weight", i), { (int64_t) target_layer_ids.size() }, TENSOR_NOT_REQUIRED);
-        if (layer.dflash_ctx_mix) {
-            layer.dflash_ctx_norm        = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_NORM,        "weight", i), { n_embd }, 0);
+        if (layer.dflash_ctx_mix || dspark_fuse) {
+            if (layer.dflash_ctx_mix) {
+                layer.dflash_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_NORM, "weight", i), { n_embd }, 0);
+            } else {
+                layer.dflash_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_DFLARE_NORM, "weight", i), { n_embd }, 0);
+            }
             layer.dflash_wk_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX,      "weight", i), { n_embd, n_embd_k_gqa }, 0);
             layer.dflash_wv_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_V_CTX,      "weight", i), { n_embd, n_embd_v_gqa }, 0);
             layer.dflash_attn_k_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM, "weight", i), { n_embd_head_k }, 0);
@@ -262,6 +280,12 @@ ggml_tensor * llama_model_dflash::get_tok_embd(const llm_graph_context & g, cons
     const auto * model_other = llama_get_model(g.cparams.ctx_other);
 
     GGML_ASSERT(model_other->tok_embd != nullptr && "DFlash draft requires the target model's token embeddings");
+    ggml_backend_dev_t dev = model.hparams.n_layer() > 0 ? model.dev_layer(0) : model.dev_output();
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+        if (ggml_tensor * shard = ggml_backend_meta_mirrored_shard_for_dev(model_other->tok_embd, dev)) {
+            return shard;
+        }
+    }
     return model_other->tok_embd;
 }
 
@@ -274,6 +298,12 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
     const auto * model_other = llama_get_model(g.cparams.ctx_other);
 
     GGML_ASSERT(model_other->output != nullptr && "DFlash draft requires the target model's output projection");
+    ggml_backend_dev_t dev = model.dev_output();
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+        if (ggml_tensor * shard = ggml_backend_meta_mirrored_shard_for_dev(model_other->output, dev)) {
+            return shard;
+        }
+    }
     return model_other->output;
 }
 
@@ -348,7 +378,7 @@ void llama_model_dflash::graph_base::store_inject_kv(ggml_tensor * Kcur, ggml_te
 // KV cache injection
 ggml_tensor * llama_model_dflash::graph_base::build_inject() {
     // drafts without fc: each layer mixes the raw target features itself
-    if (!model.fc && model.layers[0].dflash_ctx_mix) {
+    if (!model.fc && (model.layers[0].dflash_ctx_mix || model.dspark_fuse)) {
         build_inject_ctx_mix();
         return nullptr;
     }
@@ -398,23 +428,31 @@ void llama_model_dflash::graph_base::build_inject_ctx_mix() {
     feats = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, feats, n_embd, n_target, n_tokens), 1, 0, 2, 3));
     cb(feats, "inp_target_features", -1);
 
+    ggml_tensor * fuse_alpha = model.dspark_fuse ? ggml_soft_max(ctx0, model.dspark_fuse) : nullptr;
+
     const auto build_mix = [&](ggml_tensor * mix, ggml_tensor * norm, int il) {
         ggml_tensor * cur = ggml_reshape_2d(ctx0, build_lora_mm(mix, feats), n_embd, n_tokens);
         return build_norm(cur, norm, nullptr, LLM_NORM_RMS, il);
     };
 
     // the driver keeps the f_rnn rows of the context positions
-    if (model.dspark_markov_ctx_mix) {
-        res->t_h_nextn = build_mix(model.dspark_markov_ctx_mix, model.dspark_markov_ctx_norm, -1);
+    if (model.dspark_markov_ctx_mix || (fuse_alpha && model.dspark_markov_ctx_norm)) {
+        ggml_tensor * ctx_mix = model.dspark_markov_ctx_mix
+            ? model.dspark_markov_ctx_mix
+            : ggml_view_1d(ctx0, fuse_alpha, n_target, (size_t) n_layer * fuse_alpha->nb[1]);
+        res->t_h_nextn = build_mix(ctx_mix, model.dspark_markov_ctx_norm, -1);
         cb(res->t_h_nextn, "f_rnn", -1);
         ggml_build_forward_expand(gf, res->t_h_nextn);
     }
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
-        GGML_ASSERT(layer.dflash_ctx_mix && "DFlash draft without fc requires per-layer ctx_mix");
+        ggml_tensor * ctx_mix = layer.dflash_ctx_mix
+            ? layer.dflash_ctx_mix
+            : (fuse_alpha ? ggml_view_1d(ctx0, fuse_alpha, n_target, (size_t) il * fuse_alpha->nb[1]) : nullptr);
+        GGML_ASSERT(ctx_mix && "DFlash draft without fc requires per-layer ctx_mix or dspark_fuse");
 
-        ggml_tensor * cur = build_mix(layer.dflash_ctx_mix, layer.dflash_ctx_norm, il);
+        ggml_tensor * cur = build_mix(ctx_mix, layer.dflash_ctx_norm, il);
 
         ggml_tensor * Kcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.dflash_wk_ctx, cur), n_embd_head, n_head_kv, n_tokens);
         ggml_tensor * Vcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.dflash_wv_ctx, cur), n_embd_head, n_head_kv, n_tokens);

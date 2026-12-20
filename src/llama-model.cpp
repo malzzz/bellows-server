@@ -1596,7 +1596,7 @@ static bool llama_tensor_on_meta_device(const ggml_tensor * t) {
 }
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
-    mirror_output_head = llama_mirror_output_head_env();
+    mirror_output_head = params.mirror_output_head || llama_mirror_output_head_env();
     if (params.tensor_split != nullptr) {
         // llama_model_params stores tensor_split as a borrowed pointer, but the model
         // may need it later for tensor-parallel KV-cache split metadata.
@@ -2261,9 +2261,42 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
 
             constexpr int64_t MiB = 1024 * 1024;
+            constexpr int64_t GiB = 1024 * MiB;
             constexpr int64_t target_headroom = 256 * MiB;
+            constexpr int64_t pin_max_bytes   = 4 * GiB;
+            constexpr int64_t pin_headroom    = 768 * MiB;
 
-            if (total_gpu_bytes > 0 && default_min_margin < target_headroom) {
+            // Pin small block drafters (<= 4 GiB) to a single die with sufficient free VRAM
+            // instead of splitting a few layers across all GPUs (which adds 4-5 graph splits per draft).
+            bool pinned_single_die = false;
+            if (arch == LLM_ARCH_DFLASH && total_gpu_bytes > 0 && total_gpu_bytes <= pin_max_bytes) {
+                size_t best_d = 0;
+                for (size_t d = 1; d < n_dev; ++d) {
+                    if (dev_free[d] > dev_free[best_d]) {
+                        best_d = d;
+                    }
+                }
+                if (dev_free[best_d] - total_gpu_bytes >= pin_headroom) {
+                    auto * dev = devices.at(best_d).dev;
+                    llama_model::impl::layer_dev ld = { dev, &pimpl->gpu_buft_list.at(dev) };
+                    for (int k = 0; k < act_gpu_layers; ++k) {
+                        const int il = i_gpu_start + k;
+                        if (il < n_phys) {
+                            pimpl->dev_layer[il] = ld;
+                        } else {
+                            pimpl->dev_output = ld;
+                        }
+                    }
+                    pinned_single_die = true;
+                    LLAMA_LOG_INFO("%s: pinned %.1f MiB block drafter (%d GPU layer(s)) to single device %s (%.1f MiB free -> %.1f MiB margin)\n",
+                            __func__, (double) total_gpu_bytes / MiB, act_gpu_layers,
+                            ggml_backend_dev_name(dev),
+                            (double) dev_free[best_d] / MiB,
+                            (double) (dev_free[best_d] - total_gpu_bytes) / MiB);
+                }
+            }
+
+            if (!pinned_single_die && total_gpu_bytes > 0 && default_min_margin < target_headroom) {
                 std::vector<size_t> whole_dev;
                 const int64_t whole_margin = llama_pack_contiguous_by_free_vram(slot_bytes, dev_free, whole_dev);
 
@@ -4210,6 +4243,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.mirror_output_head          =*/ false,
     };
 
     return result;
@@ -4266,6 +4300,10 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
 
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
+}
+
+bool llama_model_dspark_has_markov_context(const llama_model * model) {
+    return model->hparams.dspark_f_rnn;
 }
 
 int32_t llama_model_n_head(const llama_model * model) {

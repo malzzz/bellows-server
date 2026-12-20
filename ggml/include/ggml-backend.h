@@ -478,6 +478,10 @@ extern "C" {
     GGML_API bool ggml_backend_meta_tensor_split_info(
         const struct ggml_tensor * tensor, struct ggml_backend_meta_split_state * out_state, size_t * out_n_devices);
 
+    // return the simple-device shard of a MIRRORED meta-buffered tensor matching dev (or shard 0 if dev is NULL/not found)
+    GGML_API struct ggml_tensor * ggml_backend_meta_mirrored_shard_for_dev(
+        const struct ggml_tensor * tensor, ggml_backend_dev_t dev);
+
     // mark a dim-0 prefix view (view_offs == 0, ne[0] <= src->ne[0]) so the meta backend
     // clamps global elements [0..ne[0]-1] across SPLIT_AXIS_0 shards instead of slicing proportionally
     GGML_API void ggml_backend_meta_view_set_prefix_split(struct ggml_tensor * view);

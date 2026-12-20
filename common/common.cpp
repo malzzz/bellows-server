@@ -1804,6 +1804,17 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    // Block drafters (DFlash/DSpark/DFlash2/LiLiCorr) run in layer/single-die mode and share
+    // target output.weight; mirror output.weight under -sm tensor so the draft reads a local shard.
+    const bool has_block_draft = params.speculative.has_dft() && std::any_of(
+        params.speculative.types.begin(), params.speculative.types.end(),
+        [](common_speculative_type t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+        });
+    mparams.mirror_output_head          = params.split_mode == LLAMA_SPLIT_MODE_TENSOR && has_block_draft;
 
     return mparams;
 }

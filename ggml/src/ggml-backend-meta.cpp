@@ -780,6 +780,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
             return src_ss[0];
         }
+        // batched matmul with a replicated src0 broadcast over split batches of src1 (e.g. MQA/MLA K*Q, V*KQ)
+        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                src_ss[1].axis >= GGML_BACKEND_SPLIT_AXIS_2 && src_ss[1].axis < GGML_MAX_DIMS &&
+                tensor->src[0]->ne[src_ss[1].axis] == 1) {
+            return src_ss[1];
+        }
         GGML_ABORT("unsupported mul_mat split states: node=%s src0=%s axis=%d src1=%s axis=%d",
             tensor->name, tensor->src[0]->name, (int) src_ss[0].axis, tensor->src[1]->name, (int) src_ss[1].axis);
         //return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
@@ -3661,6 +3667,32 @@ bool ggml_backend_meta_tensor_split_info(
         *out_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
     }
     return true;
+}
+
+struct ggml_tensor * ggml_backend_meta_mirrored_shard_for_dev(
+        const struct ggml_tensor * tensor,
+        ggml_backend_dev_t dev) {
+    if (tensor == nullptr || tensor->buffer == nullptr || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return nullptr;
+    }
+    const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    if (ss.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+        return nullptr;
+    }
+    const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
+    if (n_bufs == 0) {
+        return nullptr;
+    }
+    const ggml_backend_meta_buffer_context * buf_ctx = (const ggml_backend_meta_buffer_context *) tensor->buffer->context;
+    if (dev != nullptr) {
+        for (size_t j = 0; j < n_bufs; ++j) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf_ctx->bufs[j].get());
+            if (buft && ggml_backend_buft_get_device(buft) == dev) {
+                return ggml_backend_meta_buffer_simple_tensor(tensor, j);
+            }
+        }
+    }
+    return ggml_backend_meta_buffer_simple_tensor(tensor, 0);
 }
 
 void ggml_backend_meta_view_set_prefix_split(struct ggml_tensor * view) {
