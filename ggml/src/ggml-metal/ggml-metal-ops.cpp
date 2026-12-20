@@ -8058,7 +8058,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_blk(const ggml_tensor * op) {
     return res;
 }
 
-size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
+size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op, int simd_width) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
@@ -8074,7 +8074,10 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
 
     // note: always reserve the temp buffer to avoid graph reallocations
     if (true) {
-        const int64_t nwg = 32;
+        const int64_t rows = (int64_t) ne01 * ne02 * ne03;
+        const int64_t nwg = (simd_width == 64)
+            ? ((rows <= 16) ? 128 : (rows <= 64 ? 64 : 32))
+            : 32;
         const int64_t ne01_max = std::min(ne01, 32);
 
         // temp buffer for writing the results from each workgroup
@@ -8614,7 +8617,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         // sparse: build the compacted index list first, on the same encoder
         ggml_metal_buffer_id bid_amd_idx = bid_tmp;
         if (amd_sparse) {
-            bid_amd_idx.offs += ggml_metal_op_flash_attn_ext_extra_tmp(op);
+            bid_amd_idx.offs += ggml_metal_op_flash_attn_ext_extra_tmp(op, props_dev->simd_width);
 
             ggml_metal_kargs_flash_attn_ext_vec_idx argsi = {
                 /*.ne30            =*/ ne30,
@@ -8642,6 +8645,202 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nthi, 1, 1);
             ggml_metal_op_concurrency_reset(ctx);
+        }
+
+        // Wave64 GQA-shared + multi-token packed decode/verify path with adaptive split-KV.
+        // Sparse mode packs only within GQA heads of the same query token (requires ne32 == 1).
+        static const bool w64_dec_disable = TOSH_ENV("TOSH_FA_W64_DEC_DISABLE") != nullptr;
+        static const int  w64_nwg_env     = []() {
+            const char * s = TOSH_ENV("TOSH_FA_W64_NWG");
+            return s ? atoi(s) : 0;
+        }();
+        const bool w64_dec_sparse_ok = !amd_sparse || ne32 == 1;
+        const int  w64_gqa           = ne02 / ne12;
+        const int  w64_packed_qg     = amd_sparse ? w64_gqa : (ne01 * w64_gqa);
+        const bool w64_dec_shape_ok  =
+            !has_rows &&
+            !(ne01 == 1 && !amd_sparse && wg_kv_eff < 512) &&
+            !(ne00 == 64 && ne01 == 1 && wg_kv_eff < 8192) &&
+            !(ne00 == 256 && ne01 == 1 && !amd_sparse && w64_gqa <= 4 && ne12 >= 8 && wg_kv_eff >= 8192);
+        if (!w64_dec_disable && props_dev->simd_width == 64 && w64_dec_sparse_ok && w64_dec_shape_ok && ne01 <= 32 && w64_packed_qg >= 2) {
+            const char * ks = ggml_metal_fa_amd_type_suffix(op->src[1]->type);
+            const char * vs = ggml_metal_fa_amd_type_suffix(op->src[2]->type);
+            if (ks && vs) {
+                const int subw   = (ne00 == 64) ? 16 : ((ne00 <= 320) ? 32 : 64);
+                const int bk     = (ne00 <= 320) ? 16 : 8;
+                const int bq_max = (ne00 >= 384) ? 8 : 16;
+
+                int bq = 8;
+                if (w64_packed_qg == 2 && ne00 != 64 && !fa_amd_turbo_kv) {
+                    bq = 2;
+                } else if (w64_packed_qg <= 4 && ne00 != 256) {
+                    bq = 4;
+                } else if (w64_packed_qg <= 8 || bq_max == 8) {
+                    bq = 8;
+                } else if (ne00 == 128 && !(ne01 == 1 && ne12 <= 2 && w64_packed_qg >= 12)) {
+                    // On dk=128, bq=8 (nt=256) keeps 2 TGs/CU to hide barrier latency across tiles.
+                    bq = 8;
+                } else if (w64_packed_qg >= 12 && ((w64_packed_qg % 16) == 0 || (w64_packed_qg % 16) >= 12)) {
+                    bq = 16;
+                }
+                if (bq > bq_max) {
+                    bq = bq_max;
+                }
+
+                auto try_gqa_pipe = [&](int bq_try, ggml_metal_pipeline_with_params & out_pipe, char * buf, size_t sz) -> bool {
+                    const int nt_try = bq_try * subw;
+                    if (nt_try < 64 || (nt_try % 64) != 0) {
+                        return false;
+                    }
+                    if (ne00 != ne20) {
+                        snprintf(buf, sz, "kernel_flash_attn_ext_gqa_w64_dk%d_dv%d_q%d_k%s_v%s",
+                                 (int) ne00, (int) ne20, bq_try, ks, vs);
+                    } else {
+                        snprintf(buf, sz, "kernel_flash_attn_ext_gqa_w64_dk%d_q%d_k%s_v%s",
+                                 (int) ne00, bq_try, ks, vs);
+                    }
+                    out_pipe = ggml_metal_fa_amd_pipeline(lib, buf, has_bias_idx);
+                    return out_pipe.pipeline && ggml_metal_pipeline_max_theads_per_threadgroup(out_pipe) >= nt_try;
+                };
+
+                char w64_kname[96];
+                ggml_metal_pipeline_with_params w64_pipe = {};
+                bool found_pipe = try_gqa_pipe(bq, w64_pipe, w64_kname, sizeof(w64_kname));
+                if (!found_pipe && bq == 2) {
+                    bq = 4;
+                    found_pipe = try_gqa_pipe(bq, w64_pipe, w64_kname, sizeof(w64_kname));
+                }
+                while (!found_pipe && bq > 2) {
+                    bq /= 2;
+                    found_pipe = try_gqa_pipe(bq, w64_pipe, w64_kname, sizeof(w64_kname));
+                }
+
+                if (found_pipe) {
+                    const int nt          = bq * subw;
+                    const int pipe_max_th = ggml_metal_pipeline_max_theads_per_threadgroup(w64_pipe);
+                    const int n_q_tiles   = amd_sparse
+                        ? ((w64_gqa + bq - 1) / bq)
+                        : ((ne01 * w64_gqa + bq - 1) / bq);
+                    const int grid_x = amd_sparse ? (ne01 * n_q_tiles) : n_q_tiles;
+                    const int64_t base_tgs  = (int64_t) grid_x * ne12 * ne03;
+                    const int64_t nrows     = (int64_t) ne1 * ne2 * ne3;
+                    const size_t  tmp_bytes = ggml_metal_op_flash_attn_ext_extra_tmp(op, props_dev->simd_width);
+                    const size_t  per_split = sizeof(float) * (size_t) nrows * (size_t) (ne20 + 2);
+                    const int     max_nwg_buf = per_split > 0
+                        ? (int) std::min<size_t>(128, tmp_bytes / per_split)
+                        : 1;
+
+                    int w64_nwg = 1;
+                    if (w64_nwg_env > 0) {
+                        w64_nwg = std::max(1, std::min(w64_nwg_env, max_nwg_buf));
+                    } else if (TOSH_ENV("TOSH_FA_WG_DISABLE") == nullptr && max_nwg_buf >= 2) {
+                        const int64_t min_kv_split  = (bk == 16) ? 64 : 32;
+                        const int64_t min_kv_enable = (base_tgs <= 8) ? 512 : (base_tgs <= 32 ? 1024 : 2048);
+                        if (wg_kv_eff >= min_kv_enable) {
+                            const int lds_bytes  = bk * ((int) ne00 + (int) ne20) * 2 + 12;
+                            const int tgs_by_th  = std::max(1, pipe_max_th / nt);
+                            const int tgs_by_lds = std::max(1, 65536 / lds_bytes);
+                            const int tgs_per_cu = std::min({ tgs_by_th, tgs_by_lds, 6 });
+                            const int64_t full_gpu_tgs = 64 * (int64_t) tgs_per_cu;
+                            // Target 1 full resident GPU wave (0 tail wave); never split into 2 waves when
+                            // base_tgs > full_gpu_tgs/2, which adds reduce overhead without cutting wave count.
+                            const int64_t want = full_gpu_tgs / base_tgs;
+                            if (want >= 2) {
+                                const int64_t by_kv = wg_kv_eff / min_kv_split;
+                                const int64_t sp    = std::min<int64_t>({ want, by_kv, (int64_t) max_nwg_buf });
+                                if (sp >= 2) {
+                                    w64_nwg = (int) sp;
+                                }
+                            }
+                        }
+                    }
+
+                    ggml_metal_pipeline_with_params pipe_red = {};
+                    if (w64_nwg > 1) {
+                        const char * rname = "kernel_flash_attn_ext_reduce_w64";
+                        pipe_red = ggml_metal_library_get_pipeline(lib, rname);
+                        if (!pipe_red.pipeline) {
+                            pipe_red = ggml_metal_library_compile_pipeline(lib, rname, rname, nullptr);
+                        }
+                        if (!pipe_red.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(pipe_red) < 64) {
+                            w64_nwg = 1;
+                        }
+                    }
+
+                    ggml_metal_kargs_flash_attn_ext_w64_dec dargs = {
+                        /*.ne01            =*/ ne01,
+                        /*.ne02            =*/ ne02,
+                        /*.ne03            =*/ ne03,
+                        /*.ne11            =*/ ne11,
+                        /*.nb01            =*/ nb01,
+                        /*.nb02            =*/ nb02,
+                        /*.nb03            =*/ nb03,
+                        /*.nb11            =*/ nb11,
+                        /*.nb12            =*/ nb12,
+                        /*.nb13            =*/ nb13,
+                        /*.nb21            =*/ nb21,
+                        /*.nb22            =*/ nb22,
+                        /*.nb23            =*/ nb23,
+                        /*.nb31            =*/ nb31,
+                        /*.nb32            =*/ nb32,
+                        /*.nb33            =*/ nb33,
+                        /*.nb_b1           =*/ has_bias_idx ? (uint64_t) op->src[6]->nb[1] : 0,
+                        /*.nb_b2           =*/ has_bias_idx ? (uint64_t) op->src[6]->nb[2] : 0,
+                        /*.nb_bi1          =*/ has_bias_idx ? (uint64_t) op->src[7]->nb[1] : 0,
+                        /*.ne_12_2         =*/ ne12,
+                        /*.ne_12_3         =*/ ne13,
+                        /*.ne31            =*/ ne31,
+                        /*.ne32            =*/ ne32,
+                        /*.ne33            =*/ ne33,
+                        /*.ne1             =*/ ne1,
+                        /*.ne2             =*/ ne2,
+                        /*.ne3             =*/ ne3,
+                        /*.gqa             =*/ w64_gqa,
+                        /*.n_kv_batch_div  =*/ ne03 / ne13,
+                        /*.n_q_tiles       =*/ n_q_tiles,
+                        /*.nwg             =*/ w64_nwg,
+                        /*.scale           =*/ scale,
+                        /*.logit_softcap   =*/ logit_softcap,
+                        /*.has_sinks       =*/ has_sinks ? 1 : 0,
+                        /*.has_mask        =*/ has_mask ? 1 : 0,
+                        /*.n_kv_max_padded =*/ amd_n_kv_pad,
+                        /*.n_bias_bins     =*/ has_bias_idx ? (int32_t) op->src[6]->ne[0] : 0,
+                    };
+
+                    ggml_metal_encoder_set_pipeline(enc, w64_pipe);
+                    ggml_metal_encoder_set_bytes   (enc, &dargs, sizeof(dargs), 0);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src2, 3);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
+                    ggml_metal_encoder_set_buffer  (enc, w64_nwg > 1 ? bid_tmp : bid_dst, 6);
+                    ggml_metal_encoder_set_buffer  (enc, bid_amd_idx, 7);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src6, 8);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src7, 9);
+
+                    ggml_metal_encoder_dispatch_threadgroups(enc, grid_x, ne12, ne03 * w64_nwg, nt, 1, 1);
+
+                    if (w64_nwg > 1) {
+                        ggml_metal_op_concurrency_reset(ctx);
+
+                        ggml_metal_kargs_flash_attn_ext_reduce_w64 rargs = {
+                            /*.nrows =*/ (int32_t) nrows,
+                            /*.dv    =*/ (int32_t) ne20,
+                            /*.nwg   =*/ w64_nwg,
+                        };
+
+                        ggml_metal_encoder_set_pipeline(enc, pipe_red);
+                        ggml_metal_encoder_set_bytes   (enc, &rargs, sizeof(rargs), 0);
+                        ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+                        ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
+
+                        ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, 64, 1, 1);
+                    }
+
+                    return 1;
+                }
+            }
         }
 
         auto pipeline = ggml_metal_fa_amd_pipeline(lib, fa_amd_nwg > 1 ? fa_amd_wg_pipeline : fa_amd_pipeline, has_bias_idx);
@@ -8718,7 +8917,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     GGML_ASSERT(op->src[1]->type == op->src[2]->type);
 
     ggml_metal_buffer_id bid_kv_f16 = bid_tmp;
-    bid_kv_f16.offs += ggml_metal_op_flash_attn_ext_extra_tmp(op);
+    bid_kv_f16.offs += ggml_metal_op_flash_attn_ext_extra_tmp(op, props_dev->simd_width);
 
     // sparse path: gather the finite mask entries into index lists and run the vec kernels over them
     const int n_kv_max_sparse = ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op);
@@ -9387,7 +9586,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, (ne02 + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
         } else {
             // sanity checks
-            assert(ggml_metal_op_flash_attn_ext_extra_tmp(op) != 0);
+            assert(ggml_metal_op_flash_attn_ext_extra_tmp(op, props_dev->simd_width) != 0);
 
             GGML_ASSERT(ne01*ne02*ne03 == ne1*ne2*ne3);
             GGML_ASSERT((uint64_t)ne1*ne2*ne3 <= (1u << 31));

@@ -328,7 +328,7 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
                 const ggml_metal_device_props * props = ggml_metal_device_get_props((ggml_metal_device_t) buft->device->context);
                 res += ggml_metal_op_flash_attn_ext_extra_pad(tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_blk(tensor);
-                res += ggml_metal_op_flash_attn_ext_extra_tmp(tensor);
+                res += ggml_metal_op_flash_attn_ext_extra_tmp(tensor, props->simd_width);
                 // AMD FA dequantizes quantized KV inline and never runs the F16 dequant scratch pass
                 if (props->has_simdgroup_mm || !props->use_fa_amd) {
                     res += ggml_metal_op_flash_attn_ext_extra_kv_f16(tensor);

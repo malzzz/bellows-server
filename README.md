@@ -4,7 +4,7 @@ Standalone CLI and HTTP inference server fork of [llama.cpp](https://github.com/
 
 ## Highlights
 
-- **AMD `gfx906` Wave64 Metal Kernels:** Dedicated wave64 decode/verify (`mul_mv` / `mul_mv_ext`) and tiled prefill kernels for `Q4_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `NVFP4` (branchless `e2m1_pk2`), and `BF16`; deterministic `O(T)` MoE scatter/blockmap with Tier-1 `FM=4` streaming, `TM=16` narrow tiles, and cross-projection map caching; fast wave64 Flash Attention with native indexed relative-position bias (`bias_idxs`), Gated Delta Net (fused `rs_replay` and chunk-64 WY prefill), and QSA lightning indexer with exact below-bound selection reuse.
+- **AMD `gfx906` Wave64 Metal Kernels:** Dedicated wave64 decode/verify (`mul_mv` / `mul_mv_ext`) and tiled prefill kernels for `Q4_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `NVFP4` (branchless `e2m1_pk2`), and `BF16`; deterministic `O(T)` MoE scatter/blockmap with Tier-1 `FM=4` streaming, `TM=16` narrow tiles, and cross-projection map caching; fast wave64 Flash Attention with GQA-shared and multi-token packed decode/verify (`fa_dec_w64`), adaptive wave-quantized split-KV (up to 128 splits), wave-uniform mask skipping, and native indexed relative-position bias (`bias_idxs`); Gated Delta Net (fused `rs_replay` and chunk-64 WY prefill); and QSA lightning indexer with exact below-bound selection reuse.
 - **4-Die Vega II Duo Tensor Parallelism (`TP4`):** Topology-aware hierarchical collectives across bridged Infinity Fabric pairs + PCIe 3.0 x16, F16 peer partials, auto-F16 one-shot reductions, fused peer publish, deferred wait overlap, and sharded TP4 top-k/argmax sampling.
 - **Speculative Decoding:** Optimized Qwen4 MTP (`mtp_kv_only`, layer-39 `last_kv_only` / `crop_last_attn`, `fused_dsv4_hc_pre`) and Inkling2 DSpark (anchor cropping, greedy/sampled dead-work elimination, post-topK softcap, deferred `f_rnn` readback).
 - **Dynamic MoE:** Includes `tosh-moe` dynamic expert placement and hostcache support (`-DTOSH_ENABLE_DYNAMIC_MOE=ON`).
@@ -43,6 +43,30 @@ Measured on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -ngl 99 -fa 1 -b 512 -ub 256`)
 | `-sm layer` + all-GPU DSpark (`n_max=5`, auto-packed, no `-otd`/`-ubd`) | `11.94 t/s`* | `18.64 t/s`* | **`34.73 t/s`** (`88.41%` acc) | **2.91x (+190.9%)** |
 
 *\*Initial and `79a5835d1` DSpark runs required `-cmoed` CPU-offload; all-GPU without manual `-otd`/`--spec-draft-n-ubatch` previously spilled VRAM (`0.74-1.14 t/s`).*
+
+### Wave64 GQA-Shared + Packed Verify Flash Attention with Adaptive Split-KV (`fa_dec_w64`)
+
+Measured A/B against `TOSH_FA_W64_DEC_DISABLE=1` (`vec_amd` wave64 baseline) on Vega II Duo (single-die pinned to headless GPU 3 via `GGML_METAL_DEVICE_INDEX=3`; 4-die via `GGML_METAL_DEVICES=4`). Combines cooperative LDS KV sharing across packed `(query_token, gqa_head)` rows (`BQ` in `{2, 4, 8, 16}`), branchless dense KV burst loads, packed `half2` `Q.K` scoring with 4-key butterfly reduce-scatter on `DK=128/256/320`, batched 8/16-key online softmax, wave-uniform mask skipping, cyclic split-KV for SWA load balance, and full-wave occupancy-matched split-KV up to 128 splits with a zero-LDS wave64 reduction pass:
+
+| Model / Benchmark | Context / Mode | Baseline (`vec_amd`) | `fa_dec_w64` | Speedup |
+|---|---|---:|---:|---:|
+| `Ornith-1.5-35B-A3B` (`Q5_K_S`, `Q8_0` KV, 1-die) | `AR tg32 @ d=0 / 4K` | `94.49` / `84.52 t/s` | **`94.81` / `90.51 t/s`** | `1.00x` / **`+7.1%`** |
+| `Ornith-1.5-35B-A3B` (`Q5_K_S`, `Q8_0` KV, 1-die) | `AR tg32 @ d=16K / 32K` | `72.20` / `60.37 t/s` | **`80.87` / `71.64 t/s`** | **`+12.0%` / `+18.7%`** |
+| `Ornith-1.5-35B-A3B` (`Q5_K_S`, `Q8_0` KV, 1-die) | `AR tg32 @ d=64K` | `45.41 t/s` | **`58.06 t/s`** | **`+27.9%`** |
+| `Ornith-1.5-35B-A3B` (`Q5_K_S`, `Q8_0` KV, 1-die) | `MTP (n=2)` `~16K` prompt (`--temp 0`) | `62.70 t/s` | **`76.53 t/s`** | **`+22.1%`** |
+| `MiniCPM5-2B` (`Q8_0`, `F16` KV, 1-die) | `AR tg32 @ d=0 / 4K` | `152.81` / `103.33 t/s` | **`152.17` / `122.29 t/s`** | `1.00x` / **`+18.3%`** |
+| `MiniCPM5-2B` (`Q8_0`, `F16` KV, 1-die) | `AR tg32 @ d=16K / 32K / 64K` | `76.17` / `56.23` / `36.46 t/s` | **`94.87` / `72.61` / `50.37 t/s`** | **`+24.6%` / `+29.1%` / `+38.2%`** |
+| `Gemma-4-26B-A4B` (`Q4_K_M`, `Q8_0` KV, 1-die) | `AR tg32 @ d=0 / 4K` | `72.80` / `59.23 t/s` | **`72.82` / `62.23 t/s`** | `1.00x` / **`+5.1%`** |
+| `Gemma-4-26B-A4B` (`Q4_K_M`, `Q8_0` KV, 1-die) | `AR tg32 @ d=16K / 32K` | `52.81` / `46.16 t/s` | **`57.88` / `53.36 t/s`** | **`+9.6%` / `+15.6%`** |
+| `Inkling-2-Mini-IQ4_NL` (`Q8_0` KV, `bias_idxs`, 1-die) | `AR tg32 @ d=0 / 4K / 16K / 32K` | `48.68` / `41.70` / `38.58` / `35.41 t/s` | **`48.65` / `44.34` / `40.96` / `37.22 t/s`** | `1.00x` / **`+6.3%` / `+6.2%` / `+5.1%`** |
+| `Inkling-2-Mini-IQ4_NL` + `DSpark` (`n=4`, 1-die) | `~17.5K` prompt (`--temp 0`) | `55.76 t/s` | **`65.19 t/s`** | **`+16.9%`** |
+| `Qwen4-35B-A3B` `Q4_K_M` (4-die `-sm tensor`) | `MTP (n=2)` `~16K` prompt (`--temp 0`) | `58.92 t/s` | **`63.38 t/s`** | **`+7.6%`** |
+| `test-backend-ops` `DK=256 nh=2 GQA=12 Q8_0` | `kv=4096 / 32768, nb=1` | `259.28` / `937.00 us` | **`74.75` / `447.24 us`** | **`3.47x` / `2.10x`** |
+| `test-backend-ops` `DK=256 nh=2 GQA=12 Q4_0` QSA | `kv=4096, n_kv_max=2048` | `166.66 us` | **`65.93 us`** | **`2.53x`** |
+| `test-backend-ops` `DK=576/512 nh=1 GQA=16 F16` MLA | `kv=4096, n_kv_max=512` | `103.03 us` | **`46.20 us`** | **`2.23x`** |
+| `test-backend-ops` `DK=512 nh=8 GQA=8 F16` | `kv=32768 / 65536, nb=1` | `3,641.69` / `7,228.35 us` | **`2,085.57` / `4,145.16 us`** | **`1.75x` / `1.74x`** |
+| `test-backend-ops` `DK=128 nh=4 GQA=16 F16` verify | `kv=32768, nb=5` (padded) | `27,107.89 us` | **`3,015.76 us`** | **`8.99x`** |
+| `test-backend-ops` `DK=256 nh=4 GQA=16 F16` verify | `kv=32768, nb=5` (padded) | `60,205.25 us` | **`4,407.38 us`** | **`13.66x`** |
 
 ### Native Metal `bias_idxs` Impact on `Inkling-2-Mini` at 256K Context (1-Die, `-c 262144 -ctk q8_0 -ctv q8_0`)
 
