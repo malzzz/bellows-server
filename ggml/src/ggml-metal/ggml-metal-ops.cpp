@@ -6395,6 +6395,7 @@ static bool ggml_metal_op_mul_mat_id_has_tier1(const ggml_tensor * op) {
     size_t align0 = 0;
     bool shape_ok = false;
     switch (tsrc0) {
+        case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_IQ4_NL:
             shape_ok = ne00 >= 32 && ne00 % 32 == 0;
@@ -6410,6 +6411,12 @@ static bool ggml_metal_op_mul_mat_id_has_tier1(const ggml_tensor * op) {
             align0   = 16;
             break;
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
             shape_ok = ne00 >= 256 && ne00 % 256 == 0;
             align0   = 2;
             break;
@@ -6497,8 +6504,17 @@ static ggml_metal_moe_w64_tier ggml_metal_op_mul_mat_id_w64_tier(const ggml_tens
     }
 
     const int avg_cap = is_fp ? t1_max_avg_fp : t1_max_avg;
-    const int tok_cap = t1_max_tok > 0 ? t1_max_tok :
-        ((tsrc0 == GGML_TYPE_IQ4_NL || tsrc0 == GGML_TYPE_IQ4_XS) ? 32 : 16);
+    const bool is_iq_lut =
+        tsrc0 == GGML_TYPE_IQ3_S   || tsrc0 == GGML_TYPE_IQ3_XXS ||
+        tsrc0 == GGML_TYPE_IQ2_S   || tsrc0 == GGML_TYPE_IQ2_XXS ||
+        tsrc0 == GGML_TYPE_IQ1_S   || tsrc0 == GGML_TYPE_IQ1_M;
+    const bool t1_wide_tok =
+        tsrc0 == GGML_TYPE_IQ4_NL  || tsrc0 == GGML_TYPE_IQ4_XS  ||
+        is_iq_lut || tsrc0 == GGML_TYPE_Q5_0;
+    const int tok_cap = t1_max_tok > 0 ? t1_max_tok : (t1_wide_tok ? 32 : 16);
+    if (ne21 <= tok_cap && ((is_iq_lut && T < ne02) || (tsrc0 == GGML_TYPE_Q5_0 && T * 4 < ne02))) {
+        return GGML_METAL_MOE_W64_T0_MV;
+    }
     if (has_t1 && (!can_t2 || (ne21 <= tok_cap && T <= ne02 * avg_cap))) {
         return GGML_METAL_MOE_W64_T1_FM4;
     }
@@ -6944,8 +6960,12 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_buffer  (enc, bid_sorted, 4);
                 ggml_metal_encoder_set_buffer  (enc, bid_dst,    5);
 
+                if (main_ppl.smem > 0) {
+                    ggml_metal_encoder_set_threadgroup_memory_size(enc, main_ppl.smem, 0);
+                }
+
                 const int n_y = (ne01 + main_ppl.nr0 - 1) / main_ppl.nr0;
-                ggml_metal_encoder_dispatch_threadgroups(enc, n_y, (int) map_cap, 1, 64, 1, 1);
+                ggml_metal_encoder_dispatch_threadgroups(enc, n_y, (int) map_cap, 1, 64 * main_ppl.nsg, 1, 1);
             } else {
                 ggml_metal_kargs_mul_mm_id args = {
                     /*.ne00  =*/ ne00,

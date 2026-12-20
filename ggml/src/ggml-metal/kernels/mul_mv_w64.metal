@@ -10491,3 +10491,652 @@ DECL_MV_IQ_V2_W64(iq1_s,   l16, v2_sw32r8, 32, 4)
 DECL_MV_IQ_V2_W64(iq2_xxs, l8,  v2_sw8r2,   8, 2)
 DECL_MV_IQ_V2_W64(iq2_xxs, l8,  v2_sw8r4,   8, 4)
 DECL_MV_IQ_V2_W64(iq2_xxs, l8,  v2_sw32r8, 32, 4)
+
+// IQ3_S v2: 16 lanes per super-block (2 lanes per 32-weight sub-block, 2 KiB LDS iq3s_grid).
+template<short LANES, short RPS, typename args_t = ggml_metal_kargs_mul_mv>
+void kernel_mul_mv_iq3_s_f32_v2_l16_w64_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        uint   ntg,
+        ushort tiisg,
+        ushort sgitg) {
+    constexpr short SUBS = 64 / LANES;
+    constexpr short NR0  = SUBS * RPS;
+    constexpr short NG   = LANES / 16;
+
+    const short NSG = FC_mul_mv_nsg;
+    const int   nb  = args.ne00 / QK_K;
+
+    threadgroup uint32_t * sgrid = (threadgroup uint32_t *) shmem;
+    {
+        const int gid = 64 * (int) sgitg + (int) tiisg;
+        const int gsz = 64 * (int) NSG;
+        for (int i = gid; i < 512; i += gsz) {
+            sgrid[i] = iq3s_grid[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+    const uint i12 = im % FC_mul_mv_ne12;
+    const uint i13 = im / FC_mul_mv_ne12;
+
+    const short grp  = tiisg / LANES;
+    const short lane = tiisg % LANES;
+    const short ix   = lane / 16;
+    const short sl   = lane % 16;
+    const short ib   = sl / 2;
+    const short hf   = sl % 2;
+
+    const uint64_t off0_b = (uint64_t) (i12 / FC_mul_mv_r2) * args.nb02 + (uint64_t) (i13 / FC_mul_mv_r3) * args.nb03;
+    const uint64_t off1   = (uint64_t) r1 * args.nb11 + (uint64_t) i12 * args.nb12 + (uint64_t) i13 * args.nb13;
+
+    device const float4 * y4_init = (device const float4 *) (src1 + off1) + (int) ix * (QK_K / 4) + 4 * (int) sl;
+    device float        * dst_f32 = (device float *) dst + (uint64_t) im * args.ne0 * args.ne1 + (uint64_t) r1 * args.ne0;
+
+    const int nrb    = (args.ne01 + (int) NSG * NR0 - 1) / ((int) NSG * NR0);
+    const int qs_off = 2 + 8 * (int) ib + 4 * (int) hf;
+    const int qh_off = 66 + (int) ib;
+    const int sg_off = 74 + 4 * (int) ib + 2 * (int) hf;
+    const int sc_off = 106 + (int) (ib >> 1);
+    const ushort qh_sh = 4 * hf;
+    const ushort sc_sh = 4 * (ib & 1);
+
+    for (int r0 = (int) tgpig.x; r0 < nrb; r0 += (int) ntg) {
+        const int first_row = (r0 * (int) NSG + (int) sgitg) * NR0;
+        if (first_row >= args.ne01) {
+            break;
+        }
+
+        const int row0   = first_row + (int) grp;
+        const int rr0    = min(row0, args.ne01 - 1);
+        const int rem    = args.ne01 - 1 - row0;
+        const int max_rp = rem > 0 ? rem / SUBS : 0;
+
+        device const char * x_base = src0 + (uint64_t) rr0 * args.nb01 + off0_b;
+        const uint64_t row_step    = (uint64_t) SUBS * args.nb01;
+
+        float sumf[RPS];
+        FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+            sumf[rp] = 0.0f;
+        }
+
+        device const float4 * y4 = y4_init;
+
+        #pragma clang loop unroll(disable)
+        for (int ibl = ix; ibl < nb; ibl += NG) {
+            const float4 y0 = y4[0];
+            const float4 y1 = y4[1];
+            const float4 y2 = y4[2];
+            const float4 y3 = y4[3];
+
+            device const char * xr = x_base + (uint64_t) ibl * sizeof(block_iq3_s);
+
+            uint qs4_b[RPS];
+            uint aux_b[RPS];
+            half dh_b[RPS];
+            FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+                qs4_b[rp] = mv_ld_u32(xr + qs_off);
+                const uint qh = (uint) (*(device const uint8_t *) (xr + qh_off));
+                const uint sc = (uint) (*(device const uint8_t *) (xr + sc_off));
+                const uint sg = (uint) (*(device const ushort  *) (xr + sg_off));
+                aux_b[rp] = qh | (sc << 8) | (sg << 16);
+                dh_b[rp]  = *(device const half *) xr;
+                xr += (rp < max_rp) ? row_step : 0;
+            }
+
+            FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+                const uint qs4  = qs4_b[rp];
+                const uint aux  = aux_b[rp];
+                const uint qh_h = (aux >> qh_sh) & 0xFu;
+                const uint sc_n = ((aux >> (8 + sc_sh)) & 0xFu);
+                const uint s0   = (aux >> 16) & 0xFFu;
+                const uint s1   = (aux >> 24);
+
+                const uint g0 = sgrid[( qs4        & 0xFFu) | ((qh_h & 1u) << 8)];
+                const uint g1 = sgrid[((qs4 >>  8) & 0xFFu) | ((qh_h & 2u) << 7)];
+                const uint g2 = sgrid[((qs4 >> 16) & 0xFFu) | ((qh_h & 4u) << 6)];
+                const uint g3 = sgrid[( qs4 >> 24         ) | ((qh_h & 8u) << 5)];
+
+                float sum = 0.0f;
+                sum = mv_fma4_w64(sum, mv_sign4_w64(float4(as_type<uchar4>(g0)), s0     ), y0);
+                sum = mv_fma4_w64(sum, mv_sign4_w64(float4(as_type<uchar4>(g1)), s0 >> 4), y1);
+                sum = mv_fma4_w64(sum, mv_sign4_w64(float4(as_type<uchar4>(g2)), s1     ), y2);
+                sum = mv_fma4_w64(sum, mv_sign4_w64(float4(as_type<uchar4>(g3)), s1 >> 4), y3);
+
+                const float dl = (float) dh_b[rp] * (float) (1u + 2u * sc_n);
+                sumf[rp] = fma(dl, sum, sumf[rp]);
+            }
+
+            y4 += NG * (QK_K / 4);
+        }
+
+        FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+            const float tot = w64_reduce_subwave<LANES>(sumf[rp]);
+            const int row = first_row + (int) rp * SUBS + (int) grp;
+            if (lane == 0 && row < args.ne01) {
+                dst_f32[row] = tot;
+            }
+        }
+    }
+}
+
+// IQ2_S v2: 16 lanes per super-block (1 scale per lane, 8 KiB LDS iq2s_grid as uint2).
+template<short LANES, short RPS, typename args_t = ggml_metal_kargs_mul_mv>
+void kernel_mul_mv_iq2_s_f32_v2_l16_w64_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        uint   ntg,
+        ushort tiisg,
+        ushort sgitg) {
+    constexpr short SUBS = 64 / LANES;
+    constexpr short NR0  = SUBS * RPS;
+    constexpr short NG   = LANES / 16;
+
+    const short NSG = FC_mul_mv_nsg;
+    const int   nb  = args.ne00 / QK_K;
+
+    threadgroup uint2 * sgrid = (threadgroup uint2 *) shmem;
+    {
+        const int gid = 64 * (int) sgitg + (int) tiisg;
+        const int gsz = 64 * (int) NSG;
+        for (int i = gid; i < 1024; i += gsz) {
+            sgrid[i] = as_type<uint2>(iq2s_grid[i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+    const uint i12 = im % FC_mul_mv_ne12;
+    const uint i13 = im / FC_mul_mv_ne12;
+
+    const short grp  = tiisg / LANES;
+    const short lane = tiisg % LANES;
+    const short ix   = lane / 16;
+    const short sl   = lane % 16;
+    const short ib   = sl / 2;
+    const short hf   = sl % 2;
+
+    const uint64_t off0_b = (uint64_t) (i12 / FC_mul_mv_r2) * args.nb02 + (uint64_t) (i13 / FC_mul_mv_r3) * args.nb03;
+    const uint64_t off1   = (uint64_t) r1 * args.nb11 + (uint64_t) i12 * args.nb12 + (uint64_t) i13 * args.nb13;
+
+    device const float4 * y4_init = (device const float4 *) (src1 + off1) + (int) ix * (QK_K / 4) + 4 * (int) sl;
+    device float        * dst_f32 = (device float *) dst + (uint64_t) im * args.ne0 * args.ne1 + (uint64_t) r1 * args.ne0;
+
+    const int nrb    = (args.ne01 + (int) NSG * NR0 - 1) / ((int) NSG * NR0);
+    const int qs_off = 2  + 4 * (int) ib + 2 * (int) hf;
+    const int sg_off = 34 + 4 * (int) ib + 2 * (int) hf;
+    const int qh_off = 66 + (int) ib;
+    const int sc_off = 74 + (int) ib;
+    const ushort hf_sh = 4 * hf;
+
+    for (int r0 = (int) tgpig.x; r0 < nrb; r0 += (int) ntg) {
+        const int first_row = (r0 * (int) NSG + (int) sgitg) * NR0;
+        if (first_row >= args.ne01) {
+            break;
+        }
+
+        const int row0   = first_row + (int) grp;
+        const int rr0    = min(row0, args.ne01 - 1);
+        const int rem    = args.ne01 - 1 - row0;
+        const int max_rp = rem > 0 ? rem / SUBS : 0;
+
+        device const char * x_base = src0 + (uint64_t) rr0 * args.nb01 + off0_b;
+        const uint64_t row_step    = (uint64_t) SUBS * args.nb01;
+
+        float sumf[RPS];
+        FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+            sumf[rp] = 0.0f;
+        }
+
+        device const float4 * y4 = y4_init;
+
+        #pragma clang loop unroll(disable)
+        for (int ibl = ix; ibl < nb; ibl += NG) {
+            const float4 y0 = y4[0];
+            const float4 y1 = y4[1];
+            const float4 y2 = y4[2];
+            const float4 y3 = y4[3];
+
+            device const char * xr = x_base + (uint64_t) ibl * sizeof(block_iq2_s);
+
+            uint qsg_b[RPS];
+            uint aux_b[RPS];
+            half dh_b[RPS];
+            FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+                const uint qs2 = (uint) (*(device const ushort  *) (xr + qs_off));
+                const uint sg2 = (uint) (*(device const ushort  *) (xr + sg_off));
+                const uint qh  = (uint) (*(device const uint8_t *) (xr + qh_off));
+                const uint sc  = (uint) (*(device const uint8_t *) (xr + sc_off));
+                qsg_b[rp] = qs2 | (sg2 << 16);
+                aux_b[rp] = qh  | (sc  << 8);
+                dh_b[rp]  = *(device const half *) xr;
+                xr += (rp < max_rp) ? row_step : 0;
+            }
+
+            FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+                const uint qsg  = qsg_b[rp];
+                const uint aux  = aux_b[rp];
+                const uint qh_h = (aux >> hf_sh) & 0xFu;
+                const uint sc_n = (aux >> (8 + hf_sh)) & 0xFu;
+                const uint s0   = (qsg >> 16) & 0xFFu;
+                const uint s1   = (qsg >> 24);
+
+                const uint2 g0 = sgrid[( qsg       & 0xFFu) | (( qh_h       & 3u) << 8)];
+                const uint2 g1 = sgrid[((qsg >> 8) & 0xFFu) | (((qh_h >> 2) & 3u) << 8)];
+
+                float sum = 0.0f;
+                sum = mv_fma4_w64(sum, mv_sign4_w64(float4(as_type<uchar4>(g0.x)), s0     ), y0);
+                sum = mv_fma4_w64(sum, mv_sign4_w64(float4(as_type<uchar4>(g0.y)), s0 >> 4), y1);
+                sum = mv_fma4_w64(sum, mv_sign4_w64(float4(as_type<uchar4>(g1.x)), s1     ), y2);
+                sum = mv_fma4_w64(sum, mv_sign4_w64(float4(as_type<uchar4>(g1.y)), s1 >> 4), y3);
+
+                const float dl = (float) dh_b[rp] * (0.5f + (float) sc_n);
+                sumf[rp] = fma(dl, sum, sumf[rp]);
+            }
+
+            y4 += NG * (QK_K / 4);
+        }
+
+        FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+            const float tot = w64_reduce_subwave<LANES>(sumf[rp]);
+            const int row = first_row + (int) rp * SUBS + (int) grp;
+            if (lane == 0 && row < args.ne01) {
+                dst_f32[row] = tot * 0.25f;
+            }
+        }
+    }
+}
+
+// IQ3_XXS v2: 16 lanes per super-block (1 KiB LDS iq3xxs_grid, popcount sign parity).
+template<short LANES, short RPS, typename args_t = ggml_metal_kargs_mul_mv>
+void kernel_mul_mv_iq3_xxs_f32_v2_l16_w64_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        uint   ntg,
+        ushort tiisg,
+        ushort sgitg) {
+    constexpr short SUBS = 64 / LANES;
+    constexpr short NR0  = SUBS * RPS;
+    constexpr short NG   = LANES / 16;
+
+    const short NSG = FC_mul_mv_nsg;
+    const int   nb  = args.ne00 / QK_K;
+
+    threadgroup uint32_t * sgrid = (threadgroup uint32_t *) shmem;
+    {
+        const int gid = 64 * (int) sgitg + (int) tiisg;
+        const int gsz = 64 * (int) NSG;
+        for (int i = gid; i < 256; i += gsz) {
+            sgrid[i] = iq3xxs_grid[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+    const uint i12 = im % FC_mul_mv_ne12;
+    const uint i13 = im / FC_mul_mv_ne12;
+
+    const short grp  = tiisg / LANES;
+    const short lane = tiisg % LANES;
+    const short ix   = lane / 16;
+    const short sl   = lane % 16;
+    const short ib   = sl / 2;
+    const short hf   = sl % 2;
+
+    const uint64_t off0_b = (uint64_t) (i12 / FC_mul_mv_r2) * args.nb02 + (uint64_t) (i13 / FC_mul_mv_r3) * args.nb03;
+    const uint64_t off1   = (uint64_t) r1 * args.nb11 + (uint64_t) i12 * args.nb12 + (uint64_t) i13 * args.nb13;
+
+    device const float4 * y4_init = (device const float4 *) (src1 + off1) + (int) ix * (QK_K / 4) + 4 * (int) sl;
+    device float        * dst_f32 = (device float *) dst + (uint64_t) im * args.ne0 * args.ne1 + (uint64_t) r1 * args.ne0;
+
+    const int nrb     = (args.ne01 + (int) NSG * NR0 - 1) / ((int) NSG * NR0);
+    const int qs_off  = 2  + 8 * (int) ib + 4 * (int) hf;
+    const int gas_off = 66 + 4 * (int) ib;
+    const ushort s_sh = 14 * hf;
+
+    for (int r0 = (int) tgpig.x; r0 < nrb; r0 += (int) ntg) {
+        const int first_row = (r0 * (int) NSG + (int) sgitg) * NR0;
+        if (first_row >= args.ne01) {
+            break;
+        }
+
+        const int row0   = first_row + (int) grp;
+        const int rr0    = min(row0, args.ne01 - 1);
+        const int rem    = args.ne01 - 1 - row0;
+        const int max_rp = rem > 0 ? rem / SUBS : 0;
+
+        device const char * x_base = src0 + (uint64_t) rr0 * args.nb01 + off0_b;
+        const uint64_t row_step    = (uint64_t) SUBS * args.nb01;
+
+        float sumf[RPS];
+        FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+            sumf[rp] = 0.0f;
+        }
+
+        device const float4 * y4 = y4_init;
+
+        #pragma clang loop unroll(disable)
+        for (int ibl = ix; ibl < nb; ibl += NG) {
+            const float4 y0 = y4[0];
+            const float4 y1 = y4[1];
+            const float4 y2 = y4[2];
+            const float4 y3 = y4[3];
+
+            device const char * xr = x_base + (uint64_t) ibl * sizeof(block_iq3_xxs);
+
+            uint qs4_b[RPS];
+            uint aux_b[RPS];
+            half dh_b[RPS];
+            FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+                qs4_b[rp] = mv_ld_u32(xr + qs_off);
+                aux_b[rp] = mv_ld_u32(xr + gas_off);
+                dh_b[rp]  = *(device const half *) xr;
+                xr += (rp < max_rp) ? row_step : 0;
+            }
+
+            FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+                const uint qs4   = qs4_b[rp];
+                const uint aux32 = aux_b[rp];
+                const uint s7_0  = (aux32 >> (s_sh + 0)) & 127u;
+                const uint s7_1  = (aux32 >> (s_sh + 7)) & 127u;
+                const uint s0    = s7_0 | ((popcount(s7_0) & 1u) << 7);
+                const uint s1    = s7_1 | ((popcount(s7_1) & 1u) << 7);
+
+                const uint g0 = sgrid[ qs4        & 0xFFu];
+                const uint g1 = sgrid[(qs4 >>  8) & 0xFFu];
+                const uint g2 = sgrid[(qs4 >> 16) & 0xFFu];
+                const uint g3 = sgrid[ qs4 >> 24         ];
+
+                float sum = 0.0f;
+                sum = mv_fma4_w64(sum, mv_sign4_w64(float4(as_type<uchar4>(g0)), s0     ), y0);
+                sum = mv_fma4_w64(sum, mv_sign4_w64(float4(as_type<uchar4>(g1)), s0 >> 4), y1);
+                sum = mv_fma4_w64(sum, mv_sign4_w64(float4(as_type<uchar4>(g2)), s1     ), y2);
+                sum = mv_fma4_w64(sum, mv_sign4_w64(float4(as_type<uchar4>(g3)), s1 >> 4), y3);
+
+                const float dl = (float) dh_b[rp] * (0.5f + (float) (aux32 >> 28));
+                sumf[rp] = fma(dl, sum, sumf[rp]);
+            }
+
+            y4 += NG * (QK_K / 4);
+        }
+
+        FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+            const float tot = w64_reduce_subwave<LANES>(sumf[rp]);
+            const int row = first_row + (int) rp * SUBS + (int) grp;
+            if (lane == 0 && row < args.ne01) {
+                dst_f32[row] = tot * 0.5f;
+            }
+        }
+    }
+}
+
+// IQ1_M v2: 16 lanes per super-block (2 lanes per 32-weight sub-block, 8 KiB LDS iq1s_grid_gpu).
+template<short LANES, short RPS, typename args_t = ggml_metal_kargs_mul_mv>
+void kernel_mul_mv_iq1_m_f32_v2_l16_w64_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        uint   ntg,
+        ushort tiisg,
+        ushort sgitg) {
+    constexpr short SUBS = 64 / LANES;
+    constexpr short NR0  = SUBS * RPS;
+    constexpr short NG   = LANES / 16;
+
+    const short NSG = FC_mul_mv_nsg;
+    const int   nb  = args.ne00 / QK_K;
+
+    threadgroup uint32_t * sgrid = (threadgroup uint32_t *) shmem;
+    {
+        const int gid = 64 * (int) sgitg + (int) tiisg;
+        const int gsz = 64 * (int) NSG;
+        for (int i = gid; i < NGRID_IQ1S; i += gsz) {
+            sgrid[i] = iq1s_grid_gpu[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+    const uint i12 = im % FC_mul_mv_ne12;
+    const uint i13 = im / FC_mul_mv_ne12;
+
+    const short grp  = tiisg / LANES;
+    const short lane = tiisg % LANES;
+    const short ix   = lane / 16;
+    const short sl   = lane % 16;
+    const short ib   = sl / 2;
+    const short hf   = sl % 2;
+
+    const uint64_t off0_b = (uint64_t) (i12 / FC_mul_mv_r2) * args.nb02 + (uint64_t) (i13 / FC_mul_mv_r3) * args.nb03;
+    const uint64_t off1   = (uint64_t) r1 * args.nb11 + (uint64_t) i12 * args.nb12 + (uint64_t) i13 * args.nb13;
+
+    device const float4 * y4_init = (device const float4 *) (src1 + off1) + (int) ix * (QK_K / 4) + 4 * (int) sl;
+    device float        * dst_f32 = (device float *) dst + (uint64_t) im * args.ne0 * args.ne1 + (uint64_t) r1 * args.ne0;
+
+    const int nrb    = (args.ne01 + (int) NSG * NR0 - 1) / ((int) NSG * NR0);
+    const int qs_off = 4 * (int) ib + 2 * (int) hf;
+    const int qh_off = 32 + 2 * (int) ib + (int) hf;
+    const int sc_idx = (int) (ib >> 1);
+    const ushort sc_sh = 6 * (ib & 1) + 3 * hf;
+
+    for (int r0 = (int) tgpig.x; r0 < nrb; r0 += (int) ntg) {
+        const int first_row = (r0 * (int) NSG + (int) sgitg) * NR0;
+        if (first_row >= args.ne01) {
+            break;
+        }
+
+        const int row0   = first_row + (int) grp;
+        const int rr0    = min(row0, args.ne01 - 1);
+        const int rem    = args.ne01 - 1 - row0;
+        const int max_rp = rem > 0 ? rem / SUBS : 0;
+
+        device const char * x_base = src0 + (uint64_t) rr0 * args.nb01 + off0_b;
+        const uint64_t row_step    = (uint64_t) SUBS * args.nb01;
+
+        float sumf[RPS];
+        FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+            sumf[rp] = 0.0f;
+        }
+
+        device const float4 * y4 = y4_init;
+
+        #pragma clang loop unroll(disable)
+        for (int ibl = ix; ibl < nb; ibl += NG) {
+            const float4 y0 = y4[0];
+            const float4 y1 = y4[1];
+            const float4 y2 = y4[2];
+            const float4 y3 = y4[3];
+            const float4 ys0 = y0 + y1;
+            const float4 ys1 = y2 + y3;
+            const float sumy0 = (ys0.x + ys0.y) + (ys0.z + ys0.w);
+            const float sumy1 = (ys1.x + ys1.y) + (ys1.z + ys1.w);
+
+            device const char * xr = x_base + (uint64_t) ibl * sizeof(block_iq1_m);
+
+            uint  q_b[RPS];
+            float dl_b[RPS];
+            FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+                const uint qs2 = (uint) (*(device const ushort  *) (xr + qs_off));
+                const uint qh  = (uint) (*(device const uint8_t *) (xr + qh_off));
+                device const ushort * sc = (device const ushort *) (xr + 48);
+                const ushort sc0 = sc[0], sc1 = sc[1], sc2 = sc[2], sc3 = sc[3];
+                const ushort d_u16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+                const ushort sc_ib = sc_idx == 0 ? sc0 : (sc_idx == 1 ? sc1 : (sc_idx == 2 ? sc2 : sc3));
+                q_b[rp]  = qs2 | (qh << 16);
+                dl_b[rp] = (float) as_type<half>(d_u16) * (float) (2u * ((sc_ib >> sc_sh) & 7u) + 1u);
+                xr += (rp < max_rp) ? row_step : 0;
+            }
+
+            FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+                const uint q   = q_b[rp];
+                const uint qh  = q >> 16;
+
+                const uint g0 = sgrid[( q       & 0xFFu) | (( qh       & 7u) << 8)];
+                const uint g1 = sgrid[((q >> 8) & 0xFFu) | (((qh >> 4) & 7u) << 8)];
+
+                float sum = 0.0f;
+                sum = mv_fma4_w64(sum, float4(as_type<uchar4>( g0       & 0x0F0F0F0Fu)), y0);
+                sum = mv_fma4_w64(sum, float4(as_type<uchar4>((g0 >> 4) & 0x0F0F0F0Fu)), y1);
+                sum = mv_fma4_w64(sum, float4(as_type<uchar4>( g1       & 0x0F0F0F0Fu)), y2);
+                sum = mv_fma4_w64(sum, float4(as_type<uchar4>((g1 >> 4) & 0x0F0F0F0Fu)), y3);
+
+                const float delta0 = (qh & 0x08u) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
+                const float delta1 = (qh & 0x80u) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
+                sumf[rp] = fma(dl_b[rp], fma(sumy1, delta1, fma(sumy0, delta0, sum)), sumf[rp]);
+            }
+
+            y4 += NG * (QK_K / 4);
+        }
+
+        FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+            const float tot = w64_reduce_subwave<LANES>(sumf[rp]);
+            const int row = first_row + (int) rp * SUBS + (int) grp;
+            if (lane == 0 && row < args.ne01) {
+                dst_f32[row] = tot;
+            }
+        }
+    }
+}
+
+// Q5_0 v2: 4 lanes per 32-weight block (8 weights/lane, 0 LDS, burst prefetch, persistent row loop).
+template<short LANES, short RPS, typename args_t = ggml_metal_kargs_mul_mv>
+void kernel_mul_mv_q5_0_f32_v2_l4_w64_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * /*shmem*/,
+        uint3  tgpig,
+        uint   ntg,
+        ushort tiisg,
+        ushort sgitg) {
+    constexpr short SUBS = 64 / LANES;
+    constexpr short NR0  = SUBS * RPS;
+    constexpr short NG   = LANES / 4;
+
+    const short NSG = FC_mul_mv_nsg;
+    const int   nb  = args.ne00 / QK5_0;
+
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+    const uint i12 = im % FC_mul_mv_ne12;
+    const uint i13 = im / FC_mul_mv_ne12;
+
+    const short grp  = tiisg / LANES;
+    const short lane = tiisg % LANES;
+    const short ix   = lane / 4;
+    const short hl   = lane % 4;
+
+    const uint64_t off0_b = (uint64_t) (i12 / FC_mul_mv_r2) * args.nb02 + (uint64_t) (i13 / FC_mul_mv_r3) * args.nb03;
+    const uint64_t off1   = (uint64_t) r1 * args.nb11 + (uint64_t) i12 * args.nb12 + (uint64_t) i13 * args.nb13;
+
+    device const float4 * y4_init = (device const float4 *) (src1 + off1) + (int) ix * 8 + (int) hl;
+    device float        * dst_f32 = (device float *) dst + (uint64_t) im * args.ne0 * args.ne1 + (uint64_t) r1 * args.ne0;
+
+    const int nrb    = (args.ne01 + (int) NSG * NR0 - 1) / ((int) NSG * NR0);
+    const int qs_off = 6 + 4 * (int) hl;
+    const ushort qh_lo_sh = 4 * hl;
+    const ushort qh_hi_sh = 16 + 4 * hl;
+
+    for (int r0 = (int) tgpig.x; r0 < nrb; r0 += (int) ntg) {
+        const int first_row = (r0 * (int) NSG + (int) sgitg) * NR0;
+        if (first_row >= args.ne01) {
+            break;
+        }
+
+        const int row0   = first_row + (int) grp;
+        const int rr0    = min(row0, args.ne01 - 1);
+        const int rem    = args.ne01 - 1 - row0;
+        const int max_rp = rem > 0 ? rem / SUBS : 0;
+
+        device const char * x_base = src0 + (uint64_t) rr0 * args.nb01 + off0_b;
+        const uint64_t row_step    = (uint64_t) SUBS * args.nb01;
+
+        float sumf[RPS];
+        FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+            sumf[rp] = 0.0f;
+        }
+
+        device const float4 * y4 = y4_init;
+
+        #pragma clang loop unroll(disable)
+        for (int ibl = ix; ibl < nb; ibl += NG) {
+            const float4 y_lo = y4[0];
+            const float4 y_hi = y4[4];
+
+            device const char * xr = x_base + (uint64_t) ibl * sizeof(block_q5_0);
+
+            uint qs4_b[RPS];
+            uint qh_b[RPS];
+            half dh_b[RPS];
+            FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+                qs4_b[rp] = mv_ld_u32(xr + qs_off);
+                qh_b[rp]  = mv_ld_u32(xr + 2);
+                dh_b[rp]  = *(device const half *) xr;
+                xr += (rp < max_rp) ? row_step : 0;
+            }
+
+            FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+                const uint qs4   = qs4_b[rp];
+                const uint qh    = qh_b[rp];
+                const uint qh_lo = (qh >> qh_lo_sh) & 0xFu;
+                const uint qh_hi = (qh >> qh_hi_sh) & 0xFu;
+
+                const float4 w_lo = float4(as_type<uchar4>( qs4       & 0x0F0F0F0Fu)) +
+                    select(float4(-16.0f), float4(0.0f), bool4(qh_lo & 1u, qh_lo & 2u, qh_lo & 4u, qh_lo & 8u));
+                const float4 w_hi = float4(as_type<uchar4>((qs4 >> 4) & 0x0F0F0F0Fu)) +
+                    select(float4(-16.0f), float4(0.0f), bool4(qh_hi & 1u, qh_hi & 2u, qh_hi & 4u, qh_hi & 8u));
+
+                float sum = mv_fma4_w64(0.0f, w_lo, y_lo);
+                sum = mv_fma4_w64(sum, w_hi, y_hi);
+                sumf[rp] = fma((float) dh_b[rp], sum, sumf[rp]);
+            }
+
+            y4 += NG * 8;
+        }
+
+        FOR_UNROLL (short rp = 0; rp < RPS; ++rp) {
+            const float tot = w64_reduce_subwave<LANES>(sumf[rp]);
+            const int row = first_row + (int) rp * SUBS + (int) grp;
+            if (lane == 0 && row < args.ne01) {
+                dst_f32[row] = tot;
+            }
+        }
+    }
+}
+
+DECL_MV_IQ_V2_W64(iq3_s,   l16, v2_sw16r4, 16, 4)
+DECL_MV_IQ_V2_W64(iq3_s,   l16, v2_sw16r8, 16, 8)
+DECL_MV_IQ_V2_W64(iq3_s,   l16, v2_sw32r8, 32, 4)
+DECL_MV_IQ_V2_W64(iq2_s,   l16, v2_sw16r4, 16, 4)
+DECL_MV_IQ_V2_W64(iq2_s,   l16, v2_sw16r8, 16, 8)
+DECL_MV_IQ_V2_W64(iq2_s,   l16, v2_sw32r8, 32, 4)
+DECL_MV_IQ_V2_W64(iq3_xxs, l16, v2_sw16r4, 16, 4)
+DECL_MV_IQ_V2_W64(iq3_xxs, l16, v2_sw16r8, 16, 8)
+DECL_MV_IQ_V2_W64(iq3_xxs, l16, v2_sw32r8, 32, 4)
+DECL_MV_IQ_V2_W64(iq1_m,   l16, v2_sw16r4, 16, 4)
+DECL_MV_IQ_V2_W64(iq1_m,   l16, v2_sw16r8, 16, 8)
+DECL_MV_IQ_V2_W64(iq1_m,   l16, v2_sw32r8, 32, 4)
+DECL_MV_IQ_V2_W64(q5_0,    l4,  v2_sw8r4,   8, 4)
+DECL_MV_IQ_V2_W64(q5_0,    l4,  v2_sw16r4, 16, 4)
+DECL_MV_IQ_V2_W64(q5_0,    l4,  v2_sw32r8, 32, 4)

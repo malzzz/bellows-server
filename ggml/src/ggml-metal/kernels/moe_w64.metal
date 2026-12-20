@@ -418,6 +418,47 @@ static inline bool moe_t1_prologue(
     return true;
 }
 
+template<short ROWS_PER_TG>
+static inline bool moe_t1_prologue_nsg4(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const uint32_t * map,
+        device const int32_t  * sorted,
+        device       char     * dst,
+        uint3  tgpig,
+        ushort tiitg,
+        thread int   & im,
+        thread short & nr,
+        thread uint32_t & r_start,
+        thread int   & tg_first_row) {
+    const uint32_t n_blks = map[0];
+    if (tgpig.y >= n_blks) {
+        return false;
+    }
+    const uint32_t tag = map[4 + 2 * tgpig.y + 0];
+    r_start      = map[4 + 2 * tgpig.y + 1];
+    nr           = (short) ((tag >> 16) & 0x7FFFu);
+    tg_first_row = (int) tgpig.x * ROWS_PER_TG;
+
+    if ((tag & MOE_MAP_TAIL_BIT) != 0u) {
+        for (short c = 0; c < nr; ++c) {
+            const int f   = sorted[r_start + c];
+            const int ide = f % args.ne20;
+            const int idt = f / args.ne20;
+            device float * dst_row = (device float *) dst + (int64_t) ide * args.ne0 + (int64_t) idt * args.ne1 * args.ne0;
+            if ((int) tiitg < ROWS_PER_TG && tg_first_row + (int) tiitg < args.ne0) {
+                dst_row[tg_first_row + (int) tiitg] = 0.0f;
+            }
+        }
+        return false;
+    }
+
+    if (tg_first_row >= args.ne01) {
+        return false;
+    }
+    im = (int) (tag & 0xFFFFu);
+    return true;
+}
+
 template<short LANES, short NC>
 static inline void moe_t1_store_sw(
         constant ggml_metal_kargs_moe_t1 & args,
@@ -1298,3 +1339,756 @@ kernel void kernel_moe_t1_##TNAME##_f32_sw32_w64( \
 DECL_MOE_T1_T_W64(f32,   float)
 DECL_MOE_T1_T_W64(f16,   half)
 DECL_MOE_T1_T_W64(bf16e, bf16e)
+
+static inline float4 moe_sign4_w64(float4 v, uint s) {
+    const uint4 m = uint4(s << 31, s << 30, s << 29, s << 28) & 0x80000000u;
+    return as_type<float4>(as_type<uint4>(v) | m);
+}
+
+// --- Q5_0 Tier 1 FM=4 (16 lanes/row, 4 lanes/block, 2 row-passes = 8 rows/wave64) ---
+
+template<short NC>
+static inline void moe_t1_q5_0_core(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0_im,
+        thread device const char * const (&y_base)[4],
+        thread const int (&f_slot)[4],
+        device char * dst,
+        int first_row,
+        ushort tiisg) {
+    const short grp  = tiisg / 16;
+    const short lane = tiisg % 16;
+    const short ix   = lane / 4;
+    const short hl   = lane % 4;
+    const int   nb   = args.ne00 / QK5_0;
+    const int   qs_off = 6 + 4 * (int) hl;
+    const ushort qh_lo_sh = 4 * hl;
+    const ushort qh_hi_sh = 16 + 4 * hl;
+
+    for (int rp = 0; rp < 2; ++rp) {
+        const int row_base = first_row + 4 * rp;
+        if (row_base >= args.ne01) {
+            break;
+        }
+        const int row = row_base + (int) grp;
+        const int rr  = min(row, args.ne01 - 1);
+        device const char * ax = src0_im + (uint64_t) rr * args.nb01;
+
+        float sumf[NC];
+        FOR_UNROLL (short c = 0; c < NC; ++c) {
+            sumf[c] = 0.0f;
+        }
+
+        int y4_off = (int) ix * 8 + (int) hl;
+        for (int ib = ix; ib < nb; ib += 4) {
+            device const char * xb = ax + (uint64_t) ib * sizeof(block_q5_0);
+            const float d  = (float) (*(device const half *) xb);
+            const uint qh  = moe_ld_u32(xb + 2);
+            const uint qs4 = moe_ld_u32(xb + qs_off);
+            const uint qh_lo = (qh >> qh_lo_sh) & 0xFu;
+            const uint qh_hi = (qh >> qh_hi_sh) & 0xFu;
+
+            const float4 w0 = (float4(as_type<uchar4>( qs4       & 0x0F0F0F0Fu)) +
+                select(float4(-16.0f), float4(0.0f), bool4(qh_lo & 1u, qh_lo & 2u, qh_lo & 4u, qh_lo & 8u))) * d;
+            const float4 w1 = (float4(as_type<uchar4>((qs4 >> 4) & 0x0F0F0F0Fu)) +
+                select(float4(-16.0f), float4(0.0f), bool4(qh_hi & 1u, qh_hi & 2u, qh_hi & 4u, qh_hi & 8u))) * d;
+
+            FOR_UNROLL (short c = 0; c < NC; ++c) {
+                device const float4 * y4 = (device const float4 *) y_base[c] + y4_off;
+                sumf[c] += dot(w0, y4[0]) + dot(w1, y4[4]);
+            }
+            y4_off += 4 * 8;
+        }
+
+        moe_t1_store_sw<16, NC>(args, dst, f_slot, sumf, row, lane);
+    }
+}
+
+[[host_name("kernel_moe_t1_q5_0_f32_w64")]]
+kernel void kernel_moe_t1_q5_0_f32_w64(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0, device const char * src1,
+        device const uint32_t * map, device const int32_t * sorted, device char * dst,
+        uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]]) {
+    int im, first_row;
+    short nr;
+    uint32_t r_start;
+    if (!moe_t1_prologue<8>(args, map, sorted, dst, tgpig, tiisg, im, nr, r_start, first_row)) {
+        return;
+    }
+
+    int f_slot[4];
+    device const char * y_base[4];
+    moe_t1_load_slots(args, src1, sorted, r_start, nr, f_slot, y_base);
+    device const char * src0_im = src0 + (uint64_t) im * args.nb02;
+
+    if (nr == 1) {
+        moe_t1_q5_0_core<1>(args, src0_im, y_base, f_slot, dst, first_row, tiisg);
+    } else if (nr == 2) {
+        moe_t1_q5_0_core<2>(args, src0_im, y_base, f_slot, dst, first_row, tiisg);
+    } else if (nr == 3) {
+        moe_t1_q5_0_core<3>(args, src0_im, y_base, f_slot, dst, first_row, tiisg);
+    } else {
+        moe_t1_q5_0_core<4>(args, src0_im, y_base, f_slot, dst, first_row, tiisg);
+    }
+}
+
+// --- IQ3_S Tier 1 FM=4 (16 lanes/row = 1 super-block, 2 KiB LDS iq3s_grid, 8 rows/wave64) ---
+
+template<short NC>
+static inline void moe_t1_iq3_s_core(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0_im,
+        thread device const char * const (&y_base)[4],
+        thread const int (&f_slot)[4],
+        device char * dst,
+        threadgroup const uint32_t * sgrid,
+        int first_row,
+        ushort tiisg) {
+    const short grp  = tiisg / 16;
+    const short lane = tiisg % 16;
+    const short ib   = lane / 2;
+    const short hf   = lane % 2;
+    const int   nb   = args.ne00 / QK_K;
+    const int   qs_off = 2  + 8 * (int) ib + 4 * (int) hf;
+    const int   qh_off = 66 + (int) ib;
+    const int   sg_off = 74 + 4 * (int) ib + 2 * (int) hf;
+    const int   sc_off = 106 + (int) (ib >> 1);
+    const ushort qh_sh = 4 * hf;
+    const ushort sc_sh = 4 * (ib & 1);
+
+    for (int rp = 0; rp < 2; ++rp) {
+        const int row_base = first_row + 4 * rp;
+        if (row_base >= args.ne01) {
+            break;
+        }
+        const int row = row_base + (int) grp;
+        const int rr  = min(row, args.ne01 - 1);
+        device const char * ax = src0_im + (uint64_t) rr * args.nb01;
+
+        float sumf[NC];
+        FOR_UNROLL (short c = 0; c < NC; ++c) {
+            sumf[c] = 0.0f;
+        }
+
+        int y4_off = 4 * (int) lane;
+        for (int ibl = 0; ibl < nb; ++ibl) {
+            device const char * xb = ax + (uint64_t) ibl * sizeof(block_iq3_s);
+            const uint qs4  = moe_ld_u32(xb + qs_off);
+            const uint qh_h = ((uint) (*(device const uint8_t *) (xb + qh_off)) >> qh_sh) & 0xFu;
+            const uint sc_n = ((uint) (*(device const uint8_t *) (xb + sc_off)) >> sc_sh) & 0xFu;
+            const uint sg2  = (uint) (*(device const ushort *) (xb + sg_off));
+            const uint s0   = sg2 & 0xFFu;
+            const uint s1   = sg2 >> 8;
+            const float dl  = (float) (*(device const half *) xb) * (float) (1u + 2u * sc_n);
+
+            const uint g0 = sgrid[( qs4        & 0xFFu) | ((qh_h & 1u) << 8)];
+            const uint g1 = sgrid[((qs4 >>  8) & 0xFFu) | ((qh_h & 2u) << 7)];
+            const uint g2 = sgrid[((qs4 >> 16) & 0xFFu) | ((qh_h & 4u) << 6)];
+            const uint g3 = sgrid[( qs4 >> 24         ) | ((qh_h & 8u) << 5)];
+
+            const float4 w0 = moe_sign4_w64(float4(as_type<uchar4>(g0)), s0     ) * dl;
+            const float4 w1 = moe_sign4_w64(float4(as_type<uchar4>(g1)), s0 >> 4) * dl;
+            const float4 w2 = moe_sign4_w64(float4(as_type<uchar4>(g2)), s1     ) * dl;
+            const float4 w3 = moe_sign4_w64(float4(as_type<uchar4>(g3)), s1 >> 4) * dl;
+
+            FOR_UNROLL (short c = 0; c < NC; ++c) {
+                device const float4 * y4 = (device const float4 *) y_base[c] + y4_off;
+                sumf[c] += dot(w0, y4[0]) + dot(w1, y4[1]) + dot(w2, y4[2]) + dot(w3, y4[3]);
+            }
+            y4_off += QK_K / 4;
+        }
+
+        moe_t1_store_sw<16, NC>(args, dst, f_slot, sumf, row, lane);
+    }
+}
+
+[[host_name("kernel_moe_t1_iq3_s_f32_w64")]]
+kernel void kernel_moe_t1_iq3_s_f32_w64(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0, device const char * src1,
+        device const uint32_t * map, device const int32_t * sorted, device char * dst,
+        threadgroup char * shmem [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    int im, tg_first_row;
+    short nr;
+    uint32_t r_start;
+    if (!moe_t1_prologue_nsg4<32>(args, map, sorted, dst, tgpig, tiitg, im, nr, r_start, tg_first_row)) {
+        return;
+    }
+
+    threadgroup uint32_t * sgrid = (threadgroup uint32_t *) shmem;
+    for (int i = (int) tiitg; i < 512; i += 256) {
+        sgrid[i] = iq3s_grid[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int first_row = tg_first_row + (int) sgitg * 8;
+    if (first_row >= args.ne01) {
+        return;
+    }
+
+    int f_slot[4];
+    device const char * y_base[4];
+    moe_t1_load_slots(args, src1, sorted, r_start, nr, f_slot, y_base);
+    device const char * src0_im = src0 + (uint64_t) im * args.nb02;
+
+    if (nr == 1) {
+        moe_t1_iq3_s_core<1>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else if (nr == 2) {
+        moe_t1_iq3_s_core<2>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else if (nr == 3) {
+        moe_t1_iq3_s_core<3>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else {
+        moe_t1_iq3_s_core<4>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    }
+}
+
+// --- IQ2_S Tier 1 FM=4 (16 lanes/row = 1 super-block, 8 KiB LDS iq2s_grid, 8 rows/wave64) ---
+
+template<short NC>
+static inline void moe_t1_iq2_s_core(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0_im,
+        thread device const char * const (&y_base)[4],
+        thread const int (&f_slot)[4],
+        device char * dst,
+        threadgroup const uint2 * sgrid,
+        int first_row,
+        ushort tiisg) {
+    const short grp  = tiisg / 16;
+    const short lane = tiisg % 16;
+    const short ib   = lane / 2;
+    const short hf   = lane % 2;
+    const int   nb   = args.ne00 / QK_K;
+    const int   qs_off = 2  + 4 * (int) ib + 2 * (int) hf;
+    const int   sg_off = 34 + 4 * (int) ib + 2 * (int) hf;
+    const int   qh_off = 66 + (int) ib;
+    const int   sc_off = 74 + (int) ib;
+    const ushort hf_sh = 4 * hf;
+
+    for (int rp = 0; rp < 2; ++rp) {
+        const int row_base = first_row + 4 * rp;
+        if (row_base >= args.ne01) {
+            break;
+        }
+        const int row = row_base + (int) grp;
+        const int rr  = min(row, args.ne01 - 1);
+        device const char * ax = src0_im + (uint64_t) rr * args.nb01;
+
+        float sumf[NC];
+        FOR_UNROLL (short c = 0; c < NC; ++c) {
+            sumf[c] = 0.0f;
+        }
+
+        int y4_off = 4 * (int) lane;
+        for (int ibl = 0; ibl < nb; ++ibl) {
+            device const char * xb = ax + (uint64_t) ibl * sizeof(block_iq2_s);
+            const uint qs2  = (uint) (*(device const ushort  *) (xb + qs_off));
+            const uint sg2  = (uint) (*(device const ushort  *) (xb + sg_off));
+            const uint qh_h = ((uint) (*(device const uint8_t *) (xb + qh_off)) >> hf_sh) & 0xFu;
+            const uint sc_n = ((uint) (*(device const uint8_t *) (xb + sc_off)) >> hf_sh) & 0xFu;
+            const uint s0   = sg2 & 0xFFu;
+            const uint s1   = sg2 >> 8;
+            const float dl  = (float) (*(device const half *) xb) * (0.5f + (float) sc_n) * 0.25f;
+
+            const uint2 g0 = sgrid[(qs2 & 0xFFu) | (( qh_h       & 3u) << 8)];
+            const uint2 g1 = sgrid[(qs2 >> 8)    | (((qh_h >> 2) & 3u) << 8)];
+
+            const float4 w0 = moe_sign4_w64(float4(as_type<uchar4>(g0.x)), s0     ) * dl;
+            const float4 w1 = moe_sign4_w64(float4(as_type<uchar4>(g0.y)), s0 >> 4) * dl;
+            const float4 w2 = moe_sign4_w64(float4(as_type<uchar4>(g1.x)), s1     ) * dl;
+            const float4 w3 = moe_sign4_w64(float4(as_type<uchar4>(g1.y)), s1 >> 4) * dl;
+
+            FOR_UNROLL (short c = 0; c < NC; ++c) {
+                device const float4 * y4 = (device const float4 *) y_base[c] + y4_off;
+                sumf[c] += dot(w0, y4[0]) + dot(w1, y4[1]) + dot(w2, y4[2]) + dot(w3, y4[3]);
+            }
+            y4_off += QK_K / 4;
+        }
+
+        moe_t1_store_sw<16, NC>(args, dst, f_slot, sumf, row, lane);
+    }
+}
+
+[[host_name("kernel_moe_t1_iq2_s_f32_w64")]]
+kernel void kernel_moe_t1_iq2_s_f32_w64(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0, device const char * src1,
+        device const uint32_t * map, device const int32_t * sorted, device char * dst,
+        threadgroup char * shmem [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    int im, tg_first_row;
+    short nr;
+    uint32_t r_start;
+    if (!moe_t1_prologue_nsg4<32>(args, map, sorted, dst, tgpig, tiitg, im, nr, r_start, tg_first_row)) {
+        return;
+    }
+
+    threadgroup uint2 * sgrid = (threadgroup uint2 *) shmem;
+    for (int i = (int) tiitg; i < 1024; i += 256) {
+        sgrid[i] = as_type<uint2>(iq2s_grid[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int first_row = tg_first_row + (int) sgitg * 8;
+    if (first_row >= args.ne01) {
+        return;
+    }
+
+    int f_slot[4];
+    device const char * y_base[4];
+    moe_t1_load_slots(args, src1, sorted, r_start, nr, f_slot, y_base);
+    device const char * src0_im = src0 + (uint64_t) im * args.nb02;
+
+    if (nr == 1) {
+        moe_t1_iq2_s_core<1>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else if (nr == 2) {
+        moe_t1_iq2_s_core<2>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else if (nr == 3) {
+        moe_t1_iq2_s_core<3>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else {
+        moe_t1_iq2_s_core<4>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    }
+}
+
+// --- IQ3_XXS Tier 1 FM=4 (16 lanes/row = 1 super-block, 1 KiB LDS iq3xxs_grid, 8 rows/wave64) ---
+
+template<short NC>
+static inline void moe_t1_iq3_xxs_core(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0_im,
+        thread device const char * const (&y_base)[4],
+        thread const int (&f_slot)[4],
+        device char * dst,
+        threadgroup const uint32_t * sgrid,
+        int first_row,
+        ushort tiisg) {
+    const short grp  = tiisg / 16;
+    const short lane = tiisg % 16;
+    const short ib   = lane / 2;
+    const short hf   = lane % 2;
+    const int   nb   = args.ne00 / QK_K;
+    const int   qs_off  = 2  + 8 * (int) ib + 4 * (int) hf;
+    const int   gas_off = 66 + 4 * (int) ib;
+    const ushort s_sh   = 14 * hf;
+
+    for (int rp = 0; rp < 2; ++rp) {
+        const int row_base = first_row + 4 * rp;
+        if (row_base >= args.ne01) {
+            break;
+        }
+        const int row = row_base + (int) grp;
+        const int rr  = min(row, args.ne01 - 1);
+        device const char * ax = src0_im + (uint64_t) rr * args.nb01;
+
+        float sumf[NC];
+        FOR_UNROLL (short c = 0; c < NC; ++c) {
+            sumf[c] = 0.0f;
+        }
+
+        int y4_off = 4 * (int) lane;
+        for (int ibl = 0; ibl < nb; ++ibl) {
+            device const char * xb = ax + (uint64_t) ibl * sizeof(block_iq3_xxs);
+            const uint qs4   = moe_ld_u32(xb + qs_off);
+            const uint aux32 = moe_ld_u32(xb + gas_off);
+            const uint s7_0  = (aux32 >> (s_sh + 0)) & 127u;
+            const uint s7_1  = (aux32 >> (s_sh + 7)) & 127u;
+            const uint s0    = s7_0 | ((popcount(s7_0) & 1u) << 7);
+            const uint s1    = s7_1 | ((popcount(s7_1) & 1u) << 7);
+            const float dl   = (float) (*(device const half *) xb) * (0.5f + (float) (aux32 >> 28)) * 0.5f;
+
+            const uint g0 = sgrid[ qs4        & 0xFFu];
+            const uint g1 = sgrid[(qs4 >>  8) & 0xFFu];
+            const uint g2 = sgrid[(qs4 >> 16) & 0xFFu];
+            const uint g3 = sgrid[ qs4 >> 24         ];
+
+            const float4 w0 = moe_sign4_w64(float4(as_type<uchar4>(g0)), s0     ) * dl;
+            const float4 w1 = moe_sign4_w64(float4(as_type<uchar4>(g1)), s0 >> 4) * dl;
+            const float4 w2 = moe_sign4_w64(float4(as_type<uchar4>(g2)), s1     ) * dl;
+            const float4 w3 = moe_sign4_w64(float4(as_type<uchar4>(g3)), s1 >> 4) * dl;
+
+            FOR_UNROLL (short c = 0; c < NC; ++c) {
+                device const float4 * y4 = (device const float4 *) y_base[c] + y4_off;
+                sumf[c] += dot(w0, y4[0]) + dot(w1, y4[1]) + dot(w2, y4[2]) + dot(w3, y4[3]);
+            }
+            y4_off += QK_K / 4;
+        }
+
+        moe_t1_store_sw<16, NC>(args, dst, f_slot, sumf, row, lane);
+    }
+}
+
+[[host_name("kernel_moe_t1_iq3_xxs_f32_w64")]]
+kernel void kernel_moe_t1_iq3_xxs_f32_w64(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0, device const char * src1,
+        device const uint32_t * map, device const int32_t * sorted, device char * dst,
+        threadgroup char * shmem [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    int im, tg_first_row;
+    short nr;
+    uint32_t r_start;
+    if (!moe_t1_prologue_nsg4<32>(args, map, sorted, dst, tgpig, tiitg, im, nr, r_start, tg_first_row)) {
+        return;
+    }
+
+    threadgroup uint32_t * sgrid = (threadgroup uint32_t *) shmem;
+    sgrid[tiitg] = iq3xxs_grid[tiitg];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int first_row = tg_first_row + (int) sgitg * 8;
+    if (first_row >= args.ne01) {
+        return;
+    }
+
+    int f_slot[4];
+    device const char * y_base[4];
+    moe_t1_load_slots(args, src1, sorted, r_start, nr, f_slot, y_base);
+    device const char * src0_im = src0 + (uint64_t) im * args.nb02;
+
+    if (nr == 1) {
+        moe_t1_iq3_xxs_core<1>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else if (nr == 2) {
+        moe_t1_iq3_xxs_core<2>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else if (nr == 3) {
+        moe_t1_iq3_xxs_core<3>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else {
+        moe_t1_iq3_xxs_core<4>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    }
+}
+
+// --- IQ1_M Tier 1 FM=4 (16 lanes/row = 1 super-block, 8 KiB LDS iq1s_grid_gpu, 8 rows/wave64) ---
+
+template<short NC>
+static inline void moe_t1_iq1_m_core(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0_im,
+        thread device const char * const (&y_base)[4],
+        thread const int (&f_slot)[4],
+        device char * dst,
+        threadgroup const uint32_t * sgrid,
+        int first_row,
+        ushort tiisg) {
+    const short grp  = tiisg / 16;
+    const short lane = tiisg % 16;
+    const short ib   = lane / 2;
+    const short hf   = lane % 2;
+    const int   nb   = args.ne00 / QK_K;
+    const int   qs_off = 4 * (int) ib + 2 * (int) hf;
+    const int   qh_off = 32 + 2 * (int) ib + (int) hf;
+    const int   sc_idx = (int) (ib >> 1);
+    const ushort sc_sh = 6 * (ib & 1) + 3 * hf;
+
+    for (int rp = 0; rp < 2; ++rp) {
+        const int row_base = first_row + 4 * rp;
+        if (row_base >= args.ne01) {
+            break;
+        }
+        const int row = row_base + (int) grp;
+        const int rr  = min(row, args.ne01 - 1);
+        device const char * ax = src0_im + (uint64_t) rr * args.nb01;
+
+        float sumf[NC];
+        FOR_UNROLL (short c = 0; c < NC; ++c) {
+            sumf[c] = 0.0f;
+        }
+
+        int y4_off = 4 * (int) lane;
+        for (int ibl = 0; ibl < nb; ++ibl) {
+            device const char * xb = ax + (uint64_t) ibl * sizeof(block_iq1_m);
+            const uint qs2 = (uint) (*(device const ushort  *) (xb + qs_off));
+            const uint qh  = (uint) (*(device const uint8_t *) (xb + qh_off));
+            device const ushort * sc = (device const ushort *) (xb + 48);
+            const ushort sc0 = sc[0], sc1 = sc[1], sc2 = sc[2], sc3 = sc[3];
+            const ushort d_u16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+            const ushort sc_ib = sc_idx == 0 ? sc0 : (sc_idx == 1 ? sc1 : (sc_idx == 2 ? sc2 : sc3));
+            const float dl     = (float) as_type<half>(d_u16) * (float) (2u * ((sc_ib >> sc_sh) & 7u) + 1u);
+            const float delta0 = (qh & 0x08u) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
+            const float delta1 = (qh & 0x80u) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
+
+            const uint g0 = sgrid[(qs2 & 0xFFu) | (( qh       & 7u) << 8)];
+            const uint g1 = sgrid[(qs2 >> 8)    | (((qh >> 4) & 7u) << 8)];
+
+            const float4 w0 = (float4(as_type<uchar4>( g0       & 0x0F0F0F0Fu)) + delta0) * dl;
+            const float4 w1 = (float4(as_type<uchar4>((g0 >> 4) & 0x0F0F0F0Fu)) + delta0) * dl;
+            const float4 w2 = (float4(as_type<uchar4>( g1       & 0x0F0F0F0Fu)) + delta1) * dl;
+            const float4 w3 = (float4(as_type<uchar4>((g1 >> 4) & 0x0F0F0F0Fu)) + delta1) * dl;
+
+            FOR_UNROLL (short c = 0; c < NC; ++c) {
+                device const float4 * y4 = (device const float4 *) y_base[c] + y4_off;
+                sumf[c] += dot(w0, y4[0]) + dot(w1, y4[1]) + dot(w2, y4[2]) + dot(w3, y4[3]);
+            }
+            y4_off += QK_K / 4;
+        }
+
+        moe_t1_store_sw<16, NC>(args, dst, f_slot, sumf, row, lane);
+    }
+}
+
+[[host_name("kernel_moe_t1_iq1_m_f32_w64")]]
+kernel void kernel_moe_t1_iq1_m_f32_w64(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0, device const char * src1,
+        device const uint32_t * map, device const int32_t * sorted, device char * dst,
+        threadgroup char * shmem [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    int im, tg_first_row;
+    short nr;
+    uint32_t r_start;
+    if (!moe_t1_prologue_nsg4<32>(args, map, sorted, dst, tgpig, tiitg, im, nr, r_start, tg_first_row)) {
+        return;
+    }
+
+    threadgroup uint32_t * sgrid = (threadgroup uint32_t *) shmem;
+    for (int i = (int) tiitg; i < NGRID_IQ1S; i += 256) {
+        sgrid[i] = iq1s_grid_gpu[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int first_row = tg_first_row + (int) sgitg * 8;
+    if (first_row >= args.ne01) {
+        return;
+    }
+
+    int f_slot[4];
+    device const char * y_base[4];
+    moe_t1_load_slots(args, src1, sorted, r_start, nr, f_slot, y_base);
+    device const char * src0_im = src0 + (uint64_t) im * args.nb02;
+
+    if (nr == 1) {
+        moe_t1_iq1_m_core<1>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else if (nr == 2) {
+        moe_t1_iq1_m_core<2>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else if (nr == 3) {
+        moe_t1_iq1_m_core<3>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else {
+        moe_t1_iq1_m_core<4>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    }
+}
+
+// --- IQ1_S Tier 1 FM=4 (16 lanes/row = 1 super-block, 8 KiB LDS iq1s_grid_gpu, 8 rows/wave64) ---
+
+template<short NC>
+static inline void moe_t1_iq1_s_core(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0_im,
+        thread device const char * const (&y_base)[4],
+        thread const int (&f_slot)[4],
+        device char * dst,
+        threadgroup const uint32_t * sgrid,
+        int first_row,
+        ushort tiisg) {
+    const short grp  = tiisg / 16;
+    const short lane = tiisg % 16;
+    const short ib   = lane / 2;
+    const short hf   = lane % 2;
+    const int   nb   = args.ne00 / QK_K;
+    const int   qs_off = 2  + 4 * (int) ib + 2 * (int) hf;
+    const int   qh_off = 34 + 2 * (int) ib;
+    const ushort qh_sh = 6 * hf;
+
+    for (int rp = 0; rp < 2; ++rp) {
+        const int row_base = first_row + 4 * rp;
+        if (row_base >= args.ne01) {
+            break;
+        }
+        const int row = row_base + (int) grp;
+        const int rr  = min(row, args.ne01 - 1);
+        device const char * ax = src0_im + (uint64_t) rr * args.nb01;
+
+        float sumf[NC];
+        FOR_UNROLL (short c = 0; c < NC; ++c) {
+            sumf[c] = 0.0f;
+        }
+
+        int y4_off = 4 * (int) lane;
+        for (int ibl = 0; ibl < nb; ++ibl) {
+            device const char * xb = ax + (uint64_t) ibl * sizeof(block_iq1_s);
+            const uint qs2  = (uint) (*(device const ushort *) (xb + qs_off));
+            const uint qh   = (uint) (*(device const ushort *) (xb + qh_off));
+            const uint qhs  = qh >> qh_sh;
+            const float delta = (qh & 0x8000u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+            const float dl    = (float) (*(device const half *) xb) * (float) (2u * ((qh >> 12) & 7u) + 1u);
+
+            const uint g0 = sgrid[(qs2 & 0xFFu) | (( qhs       & 7u) << 8)];
+            const uint g1 = sgrid[(qs2 >> 8)    | (((qhs >> 3) & 7u) << 8)];
+
+            const float4 w0 = (float4(as_type<uchar4>( g0       & 0x0F0F0F0Fu)) + delta) * dl;
+            const float4 w1 = (float4(as_type<uchar4>((g0 >> 4) & 0x0F0F0F0Fu)) + delta) * dl;
+            const float4 w2 = (float4(as_type<uchar4>( g1       & 0x0F0F0F0Fu)) + delta) * dl;
+            const float4 w3 = (float4(as_type<uchar4>((g1 >> 4) & 0x0F0F0F0Fu)) + delta) * dl;
+
+            FOR_UNROLL (short c = 0; c < NC; ++c) {
+                device const float4 * y4 = (device const float4 *) y_base[c] + y4_off;
+                sumf[c] += dot(w0, y4[0]) + dot(w1, y4[1]) + dot(w2, y4[2]) + dot(w3, y4[3]);
+            }
+            y4_off += QK_K / 4;
+        }
+
+        moe_t1_store_sw<16, NC>(args, dst, f_slot, sumf, row, lane);
+    }
+}
+
+[[host_name("kernel_moe_t1_iq1_s_f32_w64")]]
+kernel void kernel_moe_t1_iq1_s_f32_w64(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0, device const char * src1,
+        device const uint32_t * map, device const int32_t * sorted, device char * dst,
+        threadgroup char * shmem [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    int im, tg_first_row;
+    short nr;
+    uint32_t r_start;
+    if (!moe_t1_prologue_nsg4<32>(args, map, sorted, dst, tgpig, tiitg, im, nr, r_start, tg_first_row)) {
+        return;
+    }
+
+    threadgroup uint32_t * sgrid = (threadgroup uint32_t *) shmem;
+    for (int i = (int) tiitg; i < NGRID_IQ1S; i += 256) {
+        sgrid[i] = iq1s_grid_gpu[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int first_row = tg_first_row + (int) sgitg * 8;
+    if (first_row >= args.ne01) {
+        return;
+    }
+
+    int f_slot[4];
+    device const char * y_base[4];
+    moe_t1_load_slots(args, src1, sorted, r_start, nr, f_slot, y_base);
+    device const char * src0_im = src0 + (uint64_t) im * args.nb02;
+
+    if (nr == 1) {
+        moe_t1_iq1_s_core<1>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else if (nr == 2) {
+        moe_t1_iq1_s_core<2>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else if (nr == 3) {
+        moe_t1_iq1_s_core<3>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else {
+        moe_t1_iq1_s_core<4>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    }
+}
+
+// --- IQ2_XXS Tier 1 FM=4 (16 lanes/row = 1 super-block, 2 KiB LDS iq2xxs_grid, 8 rows/wave64) ---
+
+template<short NC>
+static inline void moe_t1_iq2_xxs_core(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0_im,
+        thread device const char * const (&y_base)[4],
+        thread const int (&f_slot)[4],
+        device char * dst,
+        threadgroup const uint2 * sgrid,
+        int first_row,
+        ushort tiisg) {
+    const short grp  = tiisg / 16;
+    const short lane = tiisg % 16;
+    const short ib   = lane / 2;
+    const short hf   = lane % 2;
+    const int   nb   = args.ne00 / QK_K;
+    const int   qs_off  = 2 + 8 * (int) ib + 2 * (int) hf;
+    const int   aux_off = 6 + 8 * (int) ib;
+    const ushort s_sh   = 14 * hf;
+
+    for (int rp = 0; rp < 2; ++rp) {
+        const int row_base = first_row + 4 * rp;
+        if (row_base >= args.ne01) {
+            break;
+        }
+        const int row = row_base + (int) grp;
+        const int rr  = min(row, args.ne01 - 1);
+        device const char * ax = src0_im + (uint64_t) rr * args.nb01;
+
+        float sumf[NC];
+        FOR_UNROLL (short c = 0; c < NC; ++c) {
+            sumf[c] = 0.0f;
+        }
+
+        int y4_off = 4 * (int) lane;
+        for (int ibl = 0; ibl < nb; ++ibl) {
+            device const char * xb = ax + (uint64_t) ibl * sizeof(block_iq2_xxs);
+            const uint qs2   = (uint) (*(device const ushort *) (xb + qs_off));
+            const uint aux32 = moe_ld_u32(xb + aux_off);
+            const uint s7_0  = (aux32 >> (s_sh + 0)) & 127u;
+            const uint s7_1  = (aux32 >> (s_sh + 7)) & 127u;
+            const uint s0    = s7_0 | ((popcount(s7_0) & 1u) << 7);
+            const uint s1    = s7_1 | ((popcount(s7_1) & 1u) << 7);
+            const float dl   = (float) (*(device const half *) xb) * (0.5f + (float) (aux32 >> 28)) * 0.25f;
+
+            const uint2 g0 = sgrid[qs2 & 0xFFu];
+            const uint2 g1 = sgrid[qs2 >> 8];
+
+            const float4 w0 = moe_sign4_w64(float4(as_type<uchar4>(g0.x)), s0     ) * dl;
+            const float4 w1 = moe_sign4_w64(float4(as_type<uchar4>(g0.y)), s0 >> 4) * dl;
+            const float4 w2 = moe_sign4_w64(float4(as_type<uchar4>(g1.x)), s1     ) * dl;
+            const float4 w3 = moe_sign4_w64(float4(as_type<uchar4>(g1.y)), s1 >> 4) * dl;
+
+            FOR_UNROLL (short c = 0; c < NC; ++c) {
+                device const float4 * y4 = (device const float4 *) y_base[c] + y4_off;
+                sumf[c] += dot(w0, y4[0]) + dot(w1, y4[1]) + dot(w2, y4[2]) + dot(w3, y4[3]);
+            }
+            y4_off += QK_K / 4;
+        }
+
+        moe_t1_store_sw<16, NC>(args, dst, f_slot, sumf, row, lane);
+    }
+}
+
+[[host_name("kernel_moe_t1_iq2_xxs_f32_w64")]]
+kernel void kernel_moe_t1_iq2_xxs_f32_w64(
+        constant ggml_metal_kargs_moe_t1 & args,
+        device const char * src0, device const char * src1,
+        device const uint32_t * map, device const int32_t * sorted, device char * dst,
+        threadgroup char * shmem [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    int im, tg_first_row;
+    short nr;
+    uint32_t r_start;
+    if (!moe_t1_prologue_nsg4<32>(args, map, sorted, dst, tgpig, tiitg, im, nr, r_start, tg_first_row)) {
+        return;
+    }
+
+    threadgroup uint2 * sgrid = (threadgroup uint2 *) shmem;
+    sgrid[tiitg] = as_type<uint2>(iq2xxs_grid[tiitg]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int first_row = tg_first_row + (int) sgitg * 8;
+    if (first_row >= args.ne01) {
+        return;
+    }
+
+    int f_slot[4];
+    device const char * y_base[4];
+    moe_t1_load_slots(args, src1, sorted, r_start, nr, f_slot, y_base);
+    device const char * src0_im = src0 + (uint64_t) im * args.nb02;
+
+    if (nr == 1) {
+        moe_t1_iq2_xxs_core<1>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else if (nr == 2) {
+        moe_t1_iq2_xxs_core<2>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else if (nr == 3) {
+        moe_t1_iq2_xxs_core<3>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    } else {
+        moe_t1_iq2_xxs_core<4>(args, src0_im, y_base, f_slot, dst, sgrid, first_row, tiisg);
+    }
+}

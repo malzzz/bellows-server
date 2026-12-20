@@ -8089,7 +8089,17 @@ static int run_iq_q5k_w64_cases() {
             }
             const float d0 = ((float) (xorshift(st) & 1023u) / 512.0f) - 1.0f;
             const ggml_fp16_t h0 = ggml_fp32_to_fp16(d0);
-            std::memcpy(p, &h0, sizeof(h0));
+            if (type == GGML_TYPE_IQ1_M) {
+                uint16_t sc[4];
+                std::memcpy(sc, p + 48, sizeof(sc));
+                sc[0] = (sc[0] & 0x0FFFu) | (((uint16_t) h0 & 0x000Fu) << 12);
+                sc[1] = (sc[1] & 0x0FFFu) | (((uint16_t) h0 & 0x00F0u) << 8);
+                sc[2] = (sc[2] & 0x0FFFu) | (((uint16_t) h0 & 0x0F00u) << 4);
+                sc[3] = (sc[3] & 0x0FFFu) | (((uint16_t) h0 & 0xF000u));
+                std::memcpy(p + 48, sc, sizeof(sc));
+            } else {
+                std::memcpy(p, &h0, sizeof(h0));
+            }
             if (type == GGML_TYPE_Q5_K) {
                 const float d1 = ((float) (xorshift(st) & 1023u) / 512.0f) - 1.0f;
                 const ggml_fp16_t h1 = ggml_fp32_to_fp16(d1);
@@ -8266,15 +8276,25 @@ static int run_iq_q5k_w64_cases() {
         }
     };
 
-    for (ggml_type t : { GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q5_K }) {
+    for (ggml_type t : { GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S,
+                         GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_Q5_0, GGML_TYPE_Q5_K }) {
         check_id("m17_skip1_zero",    t, 512,  17,    1, 6, 4, true,  1, false);
         check_id("m129_skip2_zero",   t, 512,  129,   1, 6, 4, false, 2, false);
         check_id("m577_sw32_skip1",   t, 2048, 577,   1, 8, 6, true,  1, false);
         check_id("m577_sw32_dmoe",    t, 2048, 577,   1, 8, 6, false, 1, true);
         check_id("m33025_pers_zero",  t, 256,  33025, 1, 6, 6, true,  1, false);
         check_id("m33025_pers_dmoe",  t, 256,  33025, 1, 6, 6, false, 1, true);
+        // Tier 1 FM=4 streaming (T = n_tok * n_used > 16, avg <= 2, covers nr=1..4 + odd M + tail -1 zeroing)
+        check_id("t1_fm4_m17_bcast",  t, 512,  17,    4, 32, 8, true,  0, false);
+        check_id("t1_fm4_m129_nb",    t, 768,  129,   6, 32, 8, false, 0, false);
+        check_id("t1_fm4_m577_skip1", t, 1024, 577,   8, 64, 8, true,  1, false);
     }
-    for (ggml_type t : { GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS }) {
+    // Q5_0 short-K edge cases (ne00 = 32, 64, 128 < 256)
+    check_mm("q5_0_k32_m17",     GGML_TYPE_Q5_0, 32,  17,  1);
+    check_mm("q5_0_k64_m513",    GGML_TYPE_Q5_0, 64,  513, 1);
+    check_id("q5_0_t1_k64_m33",  GGML_TYPE_Q5_0, 64,  33,  4, 32, 8, true, 0, false);
+    for (ggml_type t : { GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S,
+                         GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_Q5_0 }) {
         check_mm("iq_m1_n1",       t, 768,  1,     1);
         check_mm("iq_m577_sw32",   t, 2048, 577,   2);
         check_mm("iq_m2049_n5",    t, 1280, 2049,  5);
