@@ -179,15 +179,13 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
     const int64_t state_slots     = ssm_states_all->ne[1];
 
-    ggml_tensor * conv = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
-    conv               = ggml_reshape_3d(ctx0, conv, d_conv - 1, d_inner + 2 * n_group * d_state, n_seqs);
-
     // d_in_proj = 2 * self.d_inner + 2 * self.ngroups * self.d_state + self.nheads
 
     // Keep the projection 2D: with a {n_embd, 1, n_seqs} batch the CUDA backend
     // dispatches a column-batched GEMV for what is a large dense GEMM.
     // {n_embd, d_in_proj} @ {n_embd, n_tokens} => {d_in_proj, n_tokens}
     ggml_tensor * zxBCdt = build_lora_mm(model.layers[il].ssm_in, cur);
+    ggml_build_forward_expand(gf, zxBCdt);
     // {d_in_proj, n_tokens} => {d_in_proj, n_seq_tokens, n_seqs}
     zxBCdt = ggml_reshape_3d(ctx0, zxBCdt, zxBCdt->ne[0], n_seq_tokens, n_seqs);
 
@@ -198,6 +196,9 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
                                      zxBCdt->nb[2], d_inner * ggml_element_size(zxBCdt));
     ggml_tensor * dt  = ggml_view_3d(ctx0, zxBCdt, n_head, n_seq_tokens, n_seqs, zxBCdt->nb[1], zxBCdt->nb[2],
                                      (2 * d_inner + 2 * n_group * d_state) * ggml_element_size(zxBCdt));
+
+    ggml_tensor * conv = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
+    conv               = ggml_reshape_3d(ctx0, conv, d_conv - 1, d_inner + 2 * n_group * d_state, n_seqs);
 
     // conv
     {
@@ -221,6 +222,7 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
         xBC = ggml_add(ctx0, xBC, model.layers[il].ssm_conv1d_b);
 
         xBC = ggml_silu(ctx0, xBC);
+        ggml_build_forward_expand(gf, xBC);
     }
 
     // ssm

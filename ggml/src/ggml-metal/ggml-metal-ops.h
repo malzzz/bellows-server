@@ -53,6 +53,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_idx(const struct ggml_tensor * op);
 size_t ggml_metal_op_gated_delta_net_extra(const struct ggml_tensor * op, size_t max_tg_mem);
 size_t ggml_metal_op_gated_delta_net_back_extra(const struct ggml_tensor * op);
+size_t ggml_metal_op_ssm_scan_extra(const struct ggml_tensor * op, int simd_width, size_t max_tg_mem);
 size_t ggml_metal_op_out_prod_extra(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_rows(const struct ggml_tensor * op);
 

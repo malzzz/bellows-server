@@ -761,7 +761,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_decode(ggml_metal_library_t lib, const ggml_tensor * op, bool silu) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_decode(ggml_metal_library_t lib, const ggml_tensor * op, bool silu, bool use_bias) {
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
 
@@ -777,18 +777,29 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_decode(
     }
 
     snprintf(base, 256, "kernel_ssm_conv_%s_%s_decode%s%s", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type), silu ? "_silu" : "", suffix);
-    snprintf(name, 256, "%s", base);
+    if (silu) {
+        snprintf(name, 256, "%s_bias=%d", base, use_bias ? 1 : 0);
+    } else {
+        snprintf(name, 256, "%s", base);
+    }
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+        if (silu) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_bool(cv, use_bias, FC_SSM_CONV + 3);
+            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+            ggml_metal_cv_free(cv);
+        } else {
+            res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+        }
     }
 
     return res;
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched(
-        ggml_metal_library_t lib, const ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu) {
+        ggml_metal_library_t lib, const ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu, bool use_bias) {
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
 
@@ -804,7 +815,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched
     }
 
     snprintf(base, 256, "kernel_ssm_conv_%s_%s_batched%s", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type), suffix);
-    snprintf(name, 256, "%s_ssm_conv_bs=%d_nc=%d_silu=%d", base, ssm_conv_bs, nc, use_silu ? 1 : 0);
+    snprintf(name, 256, "%s_ssm_conv_bs=%d_nc=%d_silu=%d_bias=%d", base, ssm_conv_bs, nc, use_silu ? 1 : 0, use_bias ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -813,6 +824,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched
         ggml_metal_cv_set_int16(cv, ssm_conv_bs, FC_SSM_CONV + 0);
         ggml_metal_cv_set_bool(cv, use_silu,     FC_SSM_CONV + 1);
         ggml_metal_cv_set_int32(cv, nc,          FC_SSM_CONV + 2);
+        ggml_metal_cv_set_bool(cv, use_bias,     FC_SSM_CONV + 3);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

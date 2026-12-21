@@ -1296,6 +1296,56 @@ typedef struct {
 } ggml_metal_kargs_ssm_scan;
 
 typedef struct {
+    int64_t  d_state;
+    int64_t  d_inner;
+    int64_t  n_head;
+    int64_t  n_group;
+    int64_t  n_seq_tokens;
+    int64_t  n_seq_tokens_total;
+    int64_t  token_offset;
+    int64_t  n_seqs;
+    int64_t  K;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t sd_nb_seq;
+    uint64_t sd_nb_slot;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb20;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb31;
+    uint64_t nb41;
+    uint64_t nb42;
+    uint64_t nb43;
+    uint64_t nb51;
+    uint64_t nb52;
+    uint64_t nb53;
+    uint64_t nb_z1;
+    uint64_t nb_z2;
+    uint64_t nb_z3;
+    uint64_t cb_offs;
+    int32_t  use_dt_fuse;
+    int32_t  use_post_fuse;
+} ggml_metal_kargs_ssm_scan_w64;
+
+typedef struct {
+    int32_t  d_state;
+    int32_t  n_group;
+    int32_t  n_seq_tokens;
+    int32_t  NT;
+    uint64_t nb41;
+    uint64_t nb42;
+    uint64_t nb43;
+    uint64_t nb51;
+    uint64_t nb52;
+    uint64_t nb53;
+    uint64_t cb_offs;
+} ggml_metal_kargs_ssm_scan_ssd_cb;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
@@ -1956,6 +2006,24 @@ typedef struct {
     float    scale;
     int32_t  has_res2;
 } ggml_metal_kargs_conv_decode;
+
+typedef struct {
+    int64_t  ne01;
+    int64_t  nc;
+    int32_t  n_tok;
+    int32_t  n_slots;
+    int32_t  has_bias;
+    int32_t  has_rows;
+    uint64_t past_nb1;
+    uint64_t past_nb2;
+    uint64_t cur_nb0;
+    uint64_t cur_nb1;
+    uint64_t cur_nb2;
+    uint64_t cell_nb_slot;
+    uint64_t cell_nb_ch;
+    uint64_t cell_nb_seq;
+    uint64_t w_nb1;
+} ggml_metal_kargs_conv_silu_decode;
 
 typedef struct {
     int32_t  channels;

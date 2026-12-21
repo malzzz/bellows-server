@@ -344,6 +344,11 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 res += ggml_metal_op_gated_delta_net_back_extra(tensor);
             } break;
+        case GGML_OP_SSM_SCAN:
+            {
+                const ggml_metal_device_props * props = ggml_metal_device_get_props((ggml_metal_device_t) buft->device->context);
+                res += ggml_metal_op_ssm_scan_extra(tensor, props->simd_width, props->max_theadgroup_memory_size);
+            } break;
         case GGML_OP_OUT_PROD:
             {
                 res += ggml_metal_op_out_prod_extra(tensor);

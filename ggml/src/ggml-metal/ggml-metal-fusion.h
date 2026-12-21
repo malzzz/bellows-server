@@ -41,8 +41,9 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_GDN_CACHE,    // GATED_DELTA_NET + CPY (write snapshots into the recurrent cache)
     GGML_METAL_FUSION_TOPK_MOE,     // SOFT_MAX + ARGSORT + GET_ROWS + norm/scale (MoE routing)
     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
-    GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
-    GGML_METAL_FUSION_SSM_CONV_RES,  // SSM_CONV + ADD + SCALE [+ ADD]
+    GGML_METAL_FUSION_SSM_CONV_SILU,      // SSM_CONV + UNARY (silu)
+    GGML_METAL_FUSION_SSM_CONV_BIAS_SILU, // SSM_CONV + ADD(bias) + UNARY (silu)
+    GGML_METAL_FUSION_SSM_CONV_RES,       // SSM_CONV + ADD + SCALE [+ ADD]
     GGML_METAL_FUSION_CONVOLVE_DEC,  // CONCAT + CPY(state) + SSM_CONV + ADD + SCALE [+ ADD]
     GGML_METAL_FUSION_CONVOLVE_DYN_DEC,  // CONCAT + CPY(state) + SSM_CONV + dynamic taps + ADD + SCALE
     GGML_METAL_FUSION_CONVOLVE_SILU_DEC, // CONCAT + CPY(state) + SSM_CONV + SILU
@@ -129,6 +130,30 @@ typedef struct ggml_metal_gdn_plan {
 } ggml_metal_gdn_plan;
 
 struct ggml_metal_gdn_plan ggml_metal_gdn_analyze(const struct ggml_cgraph * gf, int gidx, bool check_mem);
+
+// unified analysis for ssm_scan dt/state-fold/post-swiglu fusions; shared by alloc-deps, skip, and dispatch
+typedef struct ggml_metal_ssm_scan_plan {
+    const struct ggml_tensor * dt_cont;
+    const struct ggml_tensor * dt_add;
+    const struct ggml_tensor * dt_raw;
+    const struct ggml_tensor * dt_b;
+    bool                       use_dt_fuse;
+
+    const struct ggml_tensor * fold_cpy;
+    const struct ggml_tensor * fold_dst;
+
+    const struct ggml_tensor * post_mul;
+    const struct ggml_tensor * post_add;
+    const struct ggml_tensor * post_z_cont;
+    const struct ggml_tensor * post_glu;
+    const struct ggml_tensor * post_d;
+    const struct ggml_tensor * post_z_raw;
+    bool                       use_post_fuse;
+
+    int                        last_idx;
+} ggml_metal_ssm_scan_plan;
+
+struct ggml_metal_ssm_scan_plan ggml_metal_ssm_scan_analyze(const struct ggml_cgraph * gf, int gidx, bool check_mem);
 
 // ---- shared fusion info ---------------------------------------------------
 
