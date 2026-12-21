@@ -13,6 +13,20 @@ Standalone CLI and HTTP inference server fork of [llama.cpp](https://github.com/
 
 Measured on Intel Mac Pro (`MacPro7,1`), 16-core Xeon W, 176 GiB RAM, dual AMD Radeon Pro Vega II Duo (4x `gfx906` dies, 32 GiB HBM2 each = 128 GiB total), macOS Metal wave64 (`-ngl 99 -fa 1`).
 
+### Upstream Backport U3: DeepSeek-V4.1-Flash Backbone Prefill Pruning (`#33578`, 4-Die Vega II Duo)
+
+Measured paired A/B (`TOSH_DSV41_PREFILL_PRUNE=0` vs `1`) on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -ngl 99 -fa 1 -b 2048 -ub 256`) running 748B `DeepSeek-V4.1-Flash-1214-UD-IQ1_S` (`prune_layer_id=20`, pruning layers `21..39` outside the `n_swa=128 + n_rs_seq` window while keeping compressed KV mirrors and DSpark `swa_bound` replay synchronized):
+
+| Mode & Workload | `PRUNE=0` (Ref) | `PRUNE=1` (U3) | Speedup |
+|---|---:|---:|---:|
+| `-sm tensor` (`TP4`) `llama-bench` `pp512` (`-b 2048 -ub 256`) | `169.88 +/- 2.31 t/s` | **`288.80 +/- 3.14 t/s`** | **`1.70x` (`+70.0%`)** |
+| `-sm tensor` (`TP4`) `llama-bench` `pp1024` (`-b 2048 -ub 256`) | `184.62 +/- 0.81 t/s` | **`338.51 +/- 3.58 t/s`** | **`1.83x` (`+83.4%`)** |
+| `-sm tensor` (`TP4`) `llama-bench` `pp2048` (`-b 2048 -ub 256`) | `190.53 +/- 0.07 t/s` | **`371.64 +/- 8.11 t/s`** | **`1.95x` (`+95.1%`)** |
+| `-sm tensor` (`TP4`) `llama-bench` `tg32` (`-b 2048 -ub 256`) | `33.87 +/- 0.04 t/s` | `33.68 +/- 0.09 t/s` | `0.99x` (flat) |
+| `-sm layer` `llama-bench` `pp512` / `pp1024` / `pp2048` | `86.77` / `116.51` / `143.29 t/s` | **`147.57` / `195.76` / `233.88 t/s`** | **`1.70x` / `1.68x` / `1.63x`** |
+| `-sm tensor` server 2-turn (`653` / `663` tok) `pp` | `172.91` / `181.76 t/s` | **`234.58` / `238.93 t/s`** | **`+35.7%` / `+31.5%`** |
+| `-sm layer` + all-GPU auto-packed `DSpark` (`706`-tok code, `n_max=5`) | `pp 107.19` / `tg 38.37 t/s` (`88.0%` acc) | **`pp 148.07` / `tg 39.20 t/s`** (`88.0%` acc, `128/128` exact) | **`+38.1%` pp (`+2.2%` tg)** |
+
 ### Upstream Backport U2: Multi-Slot Unified KV Sizing, Strided Attention Gates, & Speculative Fixes (1-Die & 4-Die Vega II Duo)
 
 Measured on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -sm tensor -ngl 99 -fa 1`) and 1-die GPU 3 (`GGML_METAL_DEVICE_INDEX=3 -ngl 99 -fa 1`). Backports stream-sized k-pool graph reservation (`#34964`), strided 3D attention-gate sigmoid (`#35118`, keeping Metal 2-op `UNARY_MUL` fusion), last-layer crop before `wo` (`#34046`), `qwen4exp` DFlash2 `attn_input` tap (`#33695`/`#34791`), `n_embd_nextn` embedding separation (`#34462`), `dspark` single-block anchor view (`#34357`), `spark2-5` `GELU_ERF` + DFlash `fc_norm`/head-gate (`#34316`), `qwen35moe` fused QKV+gate/beta+alpha (`#35001`), and a zero-slice Meta TP4 `SIGFPE` fix across Metal fusion broadcast-modulo checkers:
@@ -131,9 +145,8 @@ Measured on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -ngl 99 -fa 1 -b 512 -ub 256`)
 | `-sm layer` live `tg64` (`d=4096`, `llama-bench -p 0`) | -- | `14.26 t/s` | **`24.97 t/s`** | **+75.1%** vs `79a5835d1` |
 | `-sm layer` 200-tok LRU cache AR (`--temp 0`) | `9.75 t/s` | `18.42 t/s` | **`26.53 t/s`** | **2.72x (+172.1%)** |
 | `-sm tensor -ub 64 -c 8192` 64-tok LRU cache AR (`--temp 0`) | broken (`8.29 t/s`) | `23.04 t/s` | **`30.81 t/s`** | **+33.7%** vs `79a5835d1` |
-| `-sm tensor -ub 256` `llama-bench` `pp512` / `tg32` (Wave 1+C1, zero workarounds) | aborted (`kq-0`) | aborted (`kq-0`) | **`186.04` / `34.15 t/s`** | **+50.0% pp / +29.3% tg vs layer** |
-| `-sm layer` + all-GPU DSpark (`n_max=4`, auto-packed, no `-otd`/`-ubd`) | `11.94 t/s`* | `18.64 t/s`* | **`32.99 t/s`** (`88.55%` acc) | **2.76x (+176.3%)** |
-| `-sm layer` + all-GPU DSpark (`n_max=5`, auto-packed, no `-otd`/`-ubd`) | `11.94 t/s`* | `18.64 t/s`* | **`34.73 t/s`** (`88.41%` acc) | **2.91x (+190.9%)** |
+| `-sm tensor -ub 256` `llama-bench` `pp512` / `pp2048` / `tg32` (Wave 1+C1+U3, zero workarounds) | aborted (`kq-0`) | aborted (`kq-0`) | **`288.80` / `371.64` / `33.68 t/s`** | **`1.95x` pp2048 vs ref (`190.5`)** |
+| `-sm layer` + all-GPU DSpark (`n_max=5`, `706`-tok code, auto-packed, U3) | `11.94 t/s`* | `18.64 t/s`* | **`39.20 t/s`** (`pp 148.1`, `88.0%` acc) | **`3.28x` tg / `+38.1%` pp vs ref** |
 
 *\*Initial and `79a5835d1` DSpark runs required `-cmoed` CPU-offload; all-GPU without manual `-otd`/`--spec-draft-n-ubatch` previously spilled VRAM (`0.74-1.14 t/s`).*
 

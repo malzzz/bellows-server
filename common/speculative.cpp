@@ -1023,6 +1023,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // non-zero only when every draft layer uses sliding-window attention (safe to skip unreachable prefix chunks)
     int32_t                swa_window_all = 0;
+    // when positive, use SWA Bounded Replay (e.g. DeepSeek-V4.1 DSpark with pruned target prefill)
+    int32_t                swa_bound      = 0;
     std::vector<llama_pos> seq_prompt_end;
 
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
@@ -1096,6 +1098,15 @@ protected:
         auto * ctx_dft = this->params.ctx_dft;
 
         const llama_model * model_dft = llama_get_model(ctx_dft);
+
+        const int32_t n_swa_dft = llama_model_n_swa(model_dft);
+        {
+            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            if (is_swa_bounded) {
+                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
+                swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+            }
+        }
 
         const int32_t n_draft_max = opt.n_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
@@ -1315,10 +1326,32 @@ public:
             if (seq_prompt_end[seq_id] > target_end) {
                 target_end = seq_prompt_end[seq_id];
             }
-            const int32_t   swa_margin      = std::max<int32_t>(64, block_size + 1);
-            const llama_pos pos_skip_before = swa_window_all > 0 ? target_end - (swa_window_all + swa_margin) : -1;
 
-            for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+            int32_t start_offset = 0;
+            if (swa_bound > 0) {
+                // Skip rows outside the SWA replay bound (which may be zero-padded by target prefill pruning)
+                // and wipe stale draft KV whenever a gap is introduced before the first injected row.
+                start_offset = n_rows;
+                while (start_offset > 0 &&
+                        (int64_t) target_end - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
+                    --start_offset;
+                }
+                if (start_offset >= n_rows) {
+                    continue;
+                }
+                {
+                    const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                    const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                    if (p_last >= 0 && p_first != p_last + 1) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    }
+                }
+            }
+
+            const int32_t   swa_margin      = std::max<int32_t>(64, block_size + 1);
+            const llama_pos pos_skip_before = (swa_bound == 0 && swa_window_all > 0) ? target_end - (swa_window_all + swa_margin) : -1;
+
+            for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
                 if (pos_skip_before > 0) {
