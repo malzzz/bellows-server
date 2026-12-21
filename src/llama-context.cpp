@@ -16,6 +16,7 @@ static inline size_t tosh_dmoe_private_bytes(void) { return 0; }
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-msa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -331,8 +332,9 @@ llama_context::llama_context(
     cparams.auto_fhc           = true;
 
     // only the indexer models build this mask, skip the probe for the others
-    cparams.fused_top_k_mask = true;
-    cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+    const char * ftkm_env    = getenv("TOSH_FUSED_TOP_K_MASK");
+    cparams.fused_top_k_mask = ftkm_env == nullptr || atoi(ftkm_env) != 0;
+    cparams.auto_ftkm        = cparams.fused_top_k_mask && hparams.indexer_top_k > 0;
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -1122,6 +1124,82 @@ void llama_context::sched_reserve() {
             }
             if (qwen4_crop_split && !graph_reserve(n_tokens, n_seqs, n_seqs, mctx.get(), false)) {
                 throw std::runtime_error("failed to allocate compute cropped pp buffers");
+            }
+        }
+        // pre-reserve below-bound tg and pp topologies for glm5-next (trunk and MTP) and minimax-m3
+        // so crossing the sparse-selection bound never triggers buffer reallocation
+        if (model.arch == LLM_ARCH_GLM5_NEXT && !model.no_alloc() && model.hparams.indexer_kpool > 0) {
+            const char * eager_env = getenv("TOSH_GLM5_DSA_EAGER");
+            const bool eager = eager_env != nullptr && atoi(eager_env) != 0;
+            if (!eager) {
+                if (auto * hyb = dynamic_cast<llama_memory_hybrid_idx_context *>(mctx.get())) {
+                    if (hyb->get_idx() != nullptr) {
+                        const uint32_t saved_seq_max = hyb->get_n_kpool_seq_max();
+                        const bool     saved_contig  = hyb->get_kpool_ub_contiguous();
+                        std::vector<size_t> buf_sizes(backend_ptrs.size(), 0);
+                        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                            buf_sizes[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+                        }
+                        hyb->set_n_kpool_seq_max(0);
+                        hyb->set_kpool_ub_contiguous(true);
+                        auto * gf_below_tg = cparams.training ? nullptr : graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false);
+                        auto * gf_below_pp = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false);
+                        bool grew = false;
+                        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                            if (ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) > buf_sizes[i]) {
+                                grew = true;
+                                break;
+                            }
+                        }
+                        if (grew && !cparams.training && gf_below_tg && gf_below_pp) {
+                            gf_below_tg = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false);
+                            gf_below_pp = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false);
+                        }
+                        hyb->set_n_kpool_seq_max(saved_seq_max);
+                        hyb->set_kpool_ub_contiguous(saved_contig);
+                        if ((!cparams.training && !gf_below_tg) || !gf_below_pp) {
+                            throw std::runtime_error("failed to allocate compute below-bound buffers");
+                        }
+                        if (grew && !cparams.training && !graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false)) {
+                            throw std::runtime_error("failed to re-cache compute tg buffers");
+                        }
+                    }
+                }
+            }
+        }
+        if (model.arch == LLM_ARCH_MINIMAX_M3 && !model.no_alloc() && cparams.flash_attn &&
+            (cparams.n_seq_max == 1 || !cparams.kv_unified)) {
+            const char * eager_env = getenv("TOSH_MSA_EAGER");
+            const bool eager = eager_env != nullptr && atoi(eager_env) != 0;
+            if (!eager) {
+                if (auto * msa = dynamic_cast<llama_kv_cache_msa_context *>(mctx.get())) {
+                    const int32_t saved_reserve = msa->get_reserve_below_bound();
+                    std::vector<size_t> buf_sizes(backend_ptrs.size(), 0);
+                    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                        buf_sizes[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+                    }
+                    msa->set_reserve_below_bound(1);
+                    auto * gf_below_tg = cparams.training ? nullptr : graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false);
+                    auto * gf_below_pp = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false);
+                    bool grew = false;
+                    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                        if (ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) > buf_sizes[i]) {
+                            grew = true;
+                            break;
+                        }
+                    }
+                    if (grew && !cparams.training && gf_below_tg && gf_below_pp) {
+                        gf_below_tg = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false);
+                        gf_below_pp = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), false);
+                    }
+                    msa->set_reserve_below_bound(saved_reserve);
+                    if ((!cparams.training && !gf_below_tg) || !gf_below_pp) {
+                        throw std::runtime_error("failed to allocate compute below-bound buffers");
+                    }
+                    if (grew && !cparams.training && !graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), false)) {
+                        throw std::runtime_error("failed to re-cache compute tg buffers");
+                    }
+                }
             }
         }
 

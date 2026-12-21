@@ -3550,7 +3550,7 @@ struct llama_model_glm5_next : public llama_model_base {
                 ggml_tensor * comb,
                 int il) const;
 
-        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool is_mtp);
 
         ggml_tensor * build_kda_layer(ggml_tensor * cur, const llama_layer & layer,
                                       llm_graph_input_rs * inp_rs,
@@ -3575,6 +3575,8 @@ struct llama_model_glm5_next : public llama_model_base {
                                 const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_attn_k * inp_attn,
                                 llm_graph_input_kpool * inp_kpool, ggml_tensor * prev_sel, int il);
 
+        ggml_tensor *      kpool_pzero     = nullptr;
+        ggml_backend_dev_t kpool_pzero_dev = nullptr;
     };
 
     // the NextN / MTP draft head: one DSA block appended after the trunk

@@ -195,6 +195,8 @@ public:
     uint32_t get_n_kpool_new    () const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     uint32_t get_n_kpool_seq_max() const; // Max complete pools in any sequence present in this ubatch.
     void     set_n_kpool_seq_max(uint32_t n); // Reserve-only override for below-bound graph pre-allocation.
+    bool     get_kpool_ub_contiguous() const; // True when every ubatch sequence has strictly contiguous unique positions.
+    void     set_kpool_ub_contiguous(bool v); // Reserve-only override paired with set_n_kpool_seq_max.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time

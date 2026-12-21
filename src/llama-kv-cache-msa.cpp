@@ -52,6 +52,7 @@ llama_kv_cache_msa::llama_kv_cache_msa(
 void llama_kv_cache_msa::clear(bool data) {
     kv_base->clear(data);
     kv_idx ->clear(data);
+    mark_seq_pos_dirty(-1);
 }
 
 bool llama_kv_cache_msa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -59,6 +60,7 @@ bool llama_kv_cache_msa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1)
 
     res = res & kv_base->seq_rm(seq_id, p0, p1);
     res = res & kv_idx ->seq_rm(seq_id, p0, p1);
+    mark_seq_pos_dirty(seq_id);
 
     return res;
 }
@@ -66,21 +68,25 @@ bool llama_kv_cache_msa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1)
 void llama_kv_cache_msa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     kv_base->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_idx ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    mark_seq_pos_dirty(seq_id_dst);
 }
 
 void llama_kv_cache_msa::seq_keep(llama_seq_id seq_id) {
     kv_base->seq_keep(seq_id);
     kv_idx ->seq_keep(seq_id);
+    mark_seq_pos_dirty(-1);
 }
 
 void llama_kv_cache_msa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
     kv_base->seq_add(seq_id, p0, p1, shift);
     kv_idx ->seq_add(seq_id, p0, p1, shift);
+    mark_seq_pos_dirty(seq_id);
 }
 
 void llama_kv_cache_msa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     kv_base->seq_div(seq_id, p0, p1, d);
     kv_idx ->seq_div(seq_id, p0, p1, d);
+    mark_seq_pos_dirty(seq_id);
 }
 
 llama_pos llama_kv_cache_msa::seq_pos_min(llama_seq_id seq_id) const {
@@ -165,6 +171,58 @@ void llama_kv_cache_msa::state_write(llama_io_write_i & io, llama_seq_id seq_id,
 void llama_kv_cache_msa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     kv_base->state_read(io, seq_id, flags);
     kv_idx ->state_read(io, seq_id, flags);
+    mark_seq_pos_dirty(seq_id);
+}
+
+void llama_kv_cache_msa::mark_seq_pos_dirty(llama_seq_id seq_id) const {
+    if (seq_id < 0) {
+        for (auto & tr : pos_track) {
+            tr.dirty = true;
+        }
+        return;
+    }
+    if (seq_id < (llama_seq_id) LLAMA_MAX_SEQ) {
+        pos_track[seq_id].dirty = true;
+    }
+}
+
+bool llama_kv_cache_msa::check_seq_unique_pos(
+        llama_seq_id seq_id,
+        llama_pos    ub_min,
+        llama_pos    ub_max,
+        bool         ub_strict_inc,
+        uint32_t     ub_count) const {
+    GGML_ASSERT(seq_id >= 0 && seq_id < (llama_seq_id) LLAMA_MAX_SEQ);
+
+    const auto & cells = kv_base->get_cells(seq_id);
+    const auto & sp    = cells.seq_pos_get(seq_id);
+    auto & tr          = pos_track[seq_id];
+
+    // O(1) append fast path when the new ubatch strictly extends a verified unique sequence
+    if (!tr.dirty && tr.unique && ub_strict_inc && ub_count > 0 &&
+            ub_min > tr.pmax && sp.size() == tr.size + ub_count &&
+            !sp.empty() && sp.rbegin()->first == ub_max) {
+        tr.pmax = ub_max;
+        tr.size = sp.size();
+        return true;
+    }
+
+    bool unique = true;
+    llama_pos prev = -1;
+    for (const auto & e : sp) {
+        if (e.first < 0 || e.first == prev) {
+            unique = false;
+            break;
+        }
+        prev = e.first;
+    }
+
+    tr.dirty  = false;
+    tr.unique = unique;
+    tr.pmax   = sp.empty() ? -1 : sp.rbegin()->first;
+    tr.size   = sp.size();
+
+    return unique;
 }
 
 llama_kv_cache * llama_kv_cache_msa::get_base() const {
@@ -234,7 +292,109 @@ bool llama_kv_cache_msa_context::apply() {
     res = res & ctx_base->apply();
     res = res & ctx_idx ->apply();
 
+    if (res) {
+        if (ubatches.empty()) {
+            // cache update (shift/copy) may mutate positions or cells
+            if (kv != nullptr) {
+                kv->mark_seq_pos_dirty(-1);
+            }
+        } else {
+            update_ubatch_msa_info(ubatches[i_next]);
+        }
+    } else if (kv != nullptr) {
+        kv->mark_seq_pos_dirty(-1);
+    }
+
     return res;
+}
+
+void llama_kv_cache_msa_context::update_ubatch_msa_info(const llama_ubatch & ubatch) {
+    const uint32_t blk = kv->get_blk();
+    GGML_ASSERT(blk > 0);
+
+    ub_max_blks   = 0;
+    ub_unique_pos = true;
+    ub_single_seq = ubatch.n_tokens > 0 && ubatch.pos != nullptr && ubatch.seq_id != nullptr && ubatch.n_seq_id != nullptr;
+
+    if (!ub_single_seq) {
+        ub_max_blks   = UINT32_MAX;
+        ub_unique_pos = false;
+        kv->mark_seq_pos_dirty(-1);
+        return;
+    }
+
+    const uint32_t ns = kv->get_base()->get_n_stream() == 1 ? 1u : ubatch.n_seqs_unq;
+    if (ns == 0 || ubatch.n_tokens % ns != 0) {
+        ub_max_blks   = UINT32_MAX;
+        ub_unique_pos = false;
+        ub_single_seq = false;
+        kv->mark_seq_pos_dirty(-1);
+        return;
+    }
+
+    const uint32_t n_tps = ubatch.n_tokens / ns;
+
+    for (uint32_t s = 0; s < ns; ++s) {
+        if (ubatch.n_seq_id[s * n_tps] <= 0 || ubatch.seq_id[s * n_tps] == nullptr) {
+            ub_max_blks   = UINT32_MAX;
+            ub_unique_pos = false;
+            ub_single_seq = false;
+            kv->mark_seq_pos_dirty(-1);
+            return;
+        }
+        const llama_seq_id seq_id = ubatch.seq_id[s * n_tps][0];
+        if (seq_id < 0 || seq_id >= (llama_seq_id) LLAMA_MAX_SEQ) {
+            ub_max_blks   = UINT32_MAX;
+            ub_unique_pos = false;
+            ub_single_seq = false;
+            kv->mark_seq_pos_dirty(-1);
+            return;
+        }
+        bool      strict_inc = true;
+        llama_pos prev_p     = -1;
+        llama_pos ub_min     = INT32_MAX;
+        llama_pos ub_max     = -1;
+
+        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t i = s * n_tps + ii;
+            if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i] == nullptr || ubatch.seq_id[i][0] != seq_id) {
+                ub_single_seq = false;
+            }
+            const llama_pos p = ubatch.pos[i];
+            if (p < 0) {
+                ub_single_seq = false;
+                strict_inc    = false;
+            }
+            if (ii > 0 && p <= prev_p) {
+                strict_inc = false;
+            }
+            prev_p = p;
+            ub_min = std::min(ub_min, p);
+            ub_max = std::max(ub_max, p);
+        }
+
+        if (!ub_single_seq) {
+            ub_max_blks   = UINT32_MAX;
+            ub_unique_pos = false;
+            kv->mark_seq_pos_dirty(-1);
+            return;
+        }
+
+        const auto & cells = kv->get_base()->get_cells(seq_id);
+        const llama_pos pmin = cells.seq_pos_min(seq_id);
+        const llama_pos pmax = cells.seq_pos_max(seq_id);
+        if (pmin < 0 || pmax < pmin) {
+            ub_max_blks   = UINT32_MAX;
+            ub_unique_pos = false;
+            ub_single_seq = false;
+            kv->mark_seq_pos_dirty(-1);
+            return;
+        }
+
+        const uint32_t span_blks = (uint32_t) (pmax / (llama_pos) blk - pmin / (llama_pos) blk + 1);
+        ub_max_blks = std::max(ub_max_blks, span_blks);
+        ub_unique_pos &= kv->check_seq_unique_pos(seq_id, ub_min, ub_max, strict_inc, n_tps);
+    }
 }
 
 llama_memory_status llama_kv_cache_msa_context::get_status() const {
@@ -341,6 +501,41 @@ void llama_kv_cache_msa_context::set_input_pos_slot(ggml_tensor * dst, const lla
             for (int64_t p = 0; p < n_pos; ++p) {
                 data[p] = (float) map[p];
             }
+        }
+    }
+}
+
+void llama_kv_cache_msa_context::set_input_pos_cell(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+
+    const int64_t n_tokens    = ubatch->n_tokens;
+    const int64_t n_pos       = dst->ne[0] * dst->ne[1];
+    const int64_t n_stream_ub = dst->ne[2];
+
+    GGML_ASSERT(n_tokens % n_stream_ub == 0);
+    const int64_t n_tps = n_tokens / n_stream_ub;
+
+    int32_t * data = (int32_t *) dst->data;
+
+    for (int64_t s = 0; s < n_stream_ub; ++s) {
+        const llama_seq_id seq_id = ubatch->seq_id[s*n_tps][0];
+        const auto & cells = kv->get_base()->get_cells(seq_id);
+
+        int32_t * row = data + s * n_pos;
+        std::fill(row, row + n_pos, -1);
+
+        for (uint32_t j = 0; j < cells.size(); ++j) {
+            if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+                continue;
+            }
+
+            const llama_pos p0 = cells.pos_get(j);
+            if (p0 < 0 || p0 >= n_pos) {
+                continue;
+            }
+
+            row[p0] = (int32_t) j;
         }
     }
 }

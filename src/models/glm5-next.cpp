@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
+#include <cstdlib>
 
 // GLM5-Next (GLM-5.3-Flash): hybrid KDA (linear) + nope MLA with a k-pool DSA indexer,
 // mHC residual streams, DeepSeek-style MoE.
@@ -227,6 +228,108 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_conv1d(
 }
 
 
+static bool glm5_next_env_bool(const char * name, bool def_val) {
+    const char * v = getenv(name);
+    if (v == nullptr || v[0] == '\0') {
+        return def_val;
+    }
+    return atoi(v) != 0;
+}
+
+static bool glm5_next_dsa_eager() {
+    return glm5_next_env_bool("TOSH_GLM5_DSA_EAGER", false);
+}
+
+static bool glm5_next_dsa_skip_trunk() {
+    return glm5_next_env_bool("TOSH_GLM5_DSA_SKIP_TRUNK", true);
+}
+
+static bool glm5_next_dsa_skip_mtp() {
+    return glm5_next_env_bool("TOSH_GLM5_DSA_SKIP_MTP", true);
+}
+
+static bool glm5_next_dsa_dense_fa() {
+    return glm5_next_env_bool("TOSH_GLM5_DSA_DENSE_FA", true);
+}
+
+static bool glm5_next_c3_stats() {
+    return glm5_next_env_bool("TOSH_C3_STATS", false);
+}
+
+static bool glm5_next_dsa_below_bound(
+        const llama_hparams & hparams,
+        const llama_cparams & cparams,
+        const llama_ubatch  & ubatch,
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        uint32_t top_pools,
+        bool is_mtp,
+        const char ** reason = nullptr) {
+    auto set_reason = [&](const char * r) {
+        if (reason != nullptr) {
+            *reason = r;
+        }
+    };
+    if (glm5_next_dsa_eager()) {
+        set_reason("forced_eager");
+        return false;
+    }
+    if (is_mtp ? !glm5_next_dsa_skip_mtp() : !glm5_next_dsa_skip_trunk()) {
+        set_reason(is_mtp ? "mtp_disabled" : "trunk_disabled");
+        return false;
+    }
+    if (!cparams.causal_attn) {
+        set_reason("non_causal");
+        return false;
+    }
+    if (!hparams.indexer_kpool_select_tail) {
+        set_reason("no_select_tail");
+        return false;
+    }
+    if (hparams.indexer_kpool_by_order || hparams.swa_type != LLAMA_SWA_TYPE_NONE ||
+            hparams.use_alibi || ubatch.is_pos_2d()) {
+        set_reason("unsupported_layout");
+        return false;
+    }
+    if (mctx_hyb->get_n_kpool_seq_max() > top_pools) {
+        set_reason("above_budget");
+        return false;
+    }
+    if (!mctx_hyb->get_kpool_ub_contiguous()) {
+        set_reason("non_contiguous");
+        return false;
+    }
+    set_reason("eligible");
+    return true;
+}
+
+static bool glm5_next_dsa_use_dense_fa(const llama_hparams & hparams, bool below_bound, uint32_t n_kv) {
+    if (!below_bound || !glm5_next_dsa_dense_fa()) {
+        return false;
+    }
+    const uint32_t dense_lim = (uint32_t) GGML_PAD((int64_t) hparams.indexer_top_k + hparams.indexer_kpool, 256);
+    return n_kv <= dense_lim;
+}
+
+// Below bound with dense_fa=false, can_reuse does not track n_pool; cap by the full budget (not current n_pool)
+// so Metal sparse FA compaction never truncates as a sequence grows under constant n_kv.
+static uint32_t glm5_next_dsa_n_kv_max(
+        const llama_hparams & hparams,
+        bool below_bound,
+        bool dense_fa,
+        uint32_t n_kv,
+        uint32_t n_sel) {
+    if (dense_fa) {
+        return 0;
+    }
+    if (below_bound) {
+        const uint32_t kpool     = hparams.indexer_kpool;
+        const uint32_t top_pools = hparams.indexer_top_k / kpool;
+        const uint32_t full_sel  = kpool*top_pools + (hparams.indexer_kpool_select_tail ? kpool - 1 : 0);
+        return std::min(n_kv, full_sel);
+    }
+    return n_sel;
+}
+
 // K-pool indexer inputs
 class llama_model_glm5_next::llm_graph_input_kpool : public llm_graph_input_i {
 public:
@@ -246,15 +349,36 @@ public:
             return false;
         }
 
+        const uint32_t new_n_kv  = idx->get_n_kv();
+        const char *   reason    = nullptr;
+        const bool     new_below = glm5_next_dsa_below_bound(
+                params.model->hparams, params.cparams, params.ubatch, mctx, top_pools, is_mtp, &reason);
+        const bool     new_dense = glm5_next_dsa_use_dense_fa(params.model->hparams, new_below, new_n_kv);
+
         bool res = true;
 
-        res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
-        res &= pool_cells->ne[0] == mctx->get_n_kpool();
-        res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
-        res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
+        res &= below_bound == new_below;
+        res &= dense_fa    == new_dense;
+        res &= k_idxs->ne[0] == params.ubatch.n_tokens;
         // The scatter mask shape follows n_kv.
-        res &= n_kv              == idx->get_n_kv();
-        res &= n_new             == std::max(mctx->get_n_kpool_new(), 1u);
+        res &= n_kv  == new_n_kv;
+        res &= n_new == std::max(mctx->get_n_kpool_new(), 1u);
+
+        if (below_bound && res) {
+            res &= n_kv_max == glm5_next_dsa_n_kv_max(params.model->hparams, new_below, new_dense, new_n_kv, n_sel);
+        }
+
+        if (!below_bound && res) {
+            res &= pool_cells->ne[0] == mctx->get_n_kpool();
+            res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
+            res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
+        }
+
+        if (res && glm5_next_c3_stats()) {
+            LLAMA_LOG_INFO("c3_stats: model=glm5-next event=reuse mode=%s path=%s dense_fa=%d seq_pools=%u top_pools=%u n_kv=%u n_tokens=%u reason=%s\n",
+                    is_mtp ? "mtp" : "trunk", below_bound ? "skip_below" : "sparse_ref", (int) dense_fa,
+                    mctx->get_n_kpool_seq_max(), top_pools, n_kv, params.ubatch.n_tokens, reason);
+        }
 
         return res;
     }
@@ -271,46 +395,69 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
-    uint32_t n_new = 0;
-    uint32_t n_sel = 0;
-    uint32_t n_kv  = 0;
+    uint32_t top_pools   = 0;
+    uint32_t n_new       = 0;
+    uint32_t n_sel       = 0;
+    uint32_t n_kv        = 0;
+    uint32_t n_kv_max    = 0;
+    bool     is_mtp      = false;
+    bool     below_bound = false;
+    bool     dense_fa    = false;
 };
 
-llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
+llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::build_inp_kpool(
+        const llama_memory_hybrid_idx_context * mctx_hyb, bool is_mtp) {
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
 
-    const uint32_t kpool  = hparams.indexer_kpool;
-    const uint32_t n_pool = mctx_hyb->get_n_kpool();
-    const uint32_t n_kv   = mctx_idx->get_n_kv();
+    const uint32_t kpool     = hparams.indexer_kpool;
+    const uint32_t top_pools = hparams.indexer_top_k / kpool;
+    const uint32_t n_pool    = mctx_hyb->get_n_kpool();
+    const uint32_t n_kv      = mctx_idx->get_n_kv();
     // a ubatch that completes no pool still builds one dummy entry, so the graph does not
     // change shape every kpool tokens
     const uint32_t n_new = std::max(mctx_hyb->get_n_kpool_new(), 1u);
 
+    const char * c3_reason = nullptr;
+    const bool below_bound = glm5_next_dsa_below_bound(hparams, cparams, ubatch, mctx_hyb, top_pools, is_mtp, &c3_reason);
+    const bool dense_fa    = glm5_next_dsa_use_dense_fa(hparams, below_bound, n_kv);
+
+    if (glm5_next_c3_stats()) {
+        LLAMA_LOG_INFO("c3_stats: model=glm5-next event=build mode=%s path=%s dense_fa=%d seq_pools=%u top_pools=%u n_kv=%u n_tokens=%lld reason=%s\n",
+                is_mtp ? "mtp" : "trunk", below_bound ? "skip_below" : "sparse_ref", (int) dense_fa,
+                mctx_hyb->get_n_kpool_seq_max(), top_pools, n_kv, (long long) n_tokens, c3_reason);
+    }
+
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
-    inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
-    inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
-    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
-    inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
-    ggml_set_input(inp->pool_cells);
-    ggml_set_input(inp->pool_idxs);
-    ggml_set_input(inp->pool_mask);
-    ggml_set_input(inp->tail_idxs);
-
-    ggml_build_forward_expand(gf, inp->pool_cells);
-    ggml_build_forward_expand(gf, inp->pool_idxs);
-    ggml_build_forward_expand(gf, inp->pool_mask);
-    ggml_build_forward_expand(gf, inp->tail_idxs);
-
-    inp->n_kv = n_kv;
+    inp->k_idxs      = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+    inp->top_pools   = top_pools;
+    inp->n_kv        = n_kv;
+    inp->n_new       = n_new;
+    inp->is_mtp      = is_mtp;
+    inp->below_bound = below_bound;
+    inp->dense_fa    = dense_fa;
 
     // selection width: the top pools plus the optional tail, also the sparse attention bound
-    {
-        const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-        const int64_t n_sel      = kpool*n_top_pool + (hparams.indexer_kpool_select_tail ? kpool - 1 : 0);
-        inp->n_sel = (uint32_t) n_sel;
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, top_pools);
+    const int64_t n_sel      = kpool*n_top_pool + (hparams.indexer_kpool_select_tail ? kpool - 1 : 0);
+    inp->n_sel    = (uint32_t) n_sel;
+    inp->n_kv_max = glm5_next_dsa_n_kv_max(hparams, below_bound, dense_fa, n_kv, (uint32_t) n_sel);
+
+    if (!below_bound) {
+        inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+        inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+        inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+        inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
+        ggml_set_input(inp->pool_cells);
+        ggml_set_input(inp->pool_idxs);
+        ggml_set_input(inp->pool_mask);
+        ggml_set_input(inp->tail_idxs);
+
+        ggml_build_forward_expand(gf, inp->pool_cells);
+        ggml_build_forward_expand(gf, inp->pool_idxs);
+        ggml_build_forward_expand(gf, inp->pool_mask);
+        ggml_build_forward_expand(gf, inp->tail_idxs);
 
         // the scatter maps the dead slots of this mask to dump rows, the fused mask op reads liveness from the scores instead
         if (!cparams.fused_top_k_mask) {
@@ -320,8 +467,6 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
             ggml_build_forward_expand(gf, inp->sel_mask);
         }
     }
-
-    inp->n_new = n_new;
 
     inp->new_pool_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, kpool*n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -570,7 +715,7 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     auto * inp_hyb   = build_inp_mem_hybrid_k();
     auto * inp_attn  = inp_hyb->get_attn();
-    auto * inp_kpool = build_inp_kpool(mctx_hyb);
+    auto * inp_kpool = build_inp_kpool(mctx_hyb, true);
 
     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
 
@@ -689,7 +834,7 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
     auto * inp_hyb   = build_inp_mem_hybrid_k();
     auto * inp_rs    = inp_hyb->get_recr();
     auto * inp_attn  = inp_hyb->get_attn();
-    auto * inp_kpool = build_inp_kpool(mctx_hyb);
+    auto * inp_kpool = build_inp_kpool(mctx_hyb, false);
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
@@ -895,14 +1040,9 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     const int64_t n_indexer_head = hparams.indexer_n_head;
     const int64_t n_embd_indexer = hparams.indexer_head_size;
     const int64_t kpool          = hparams.indexer_kpool;
-    const int64_t n_pool         = inp_kpool->pool_cells->ne[0];
     const int64_t n_new          = inp_kpool->n_new;
 
-    ggml_tensor * iq = build_lora_mm(layer.indexer_attn_q_b, qr);
-    iq = ggml_reshape_3d(ctx0, iq, n_embd_indexer, n_indexer_head, n_tokens);
-    cb(iq, "indexer_q", il);
-
-    // Per-token key and pool gate scores, cached together
+    // Per-token key and pool gate scores, cached together on every layer even below bound
     ggml_tensor * ik = build_lora_mm(layer.indexer_attn_k, cur);
     ik = build_norm(ik, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
     cb(ik, "indexer_k", il);
@@ -910,9 +1050,13 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     ggml_tensor * ig = build_lora_mm(layer.indexer_kpool_gate, cur);
     cb(ig, "indexer_gate", il);
 
-    // Cache rows store key | gate | pooled
-    ggml_tensor * pzero = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_indexer, n_tokens), 0.0f);
-    ggml_tensor * packed = ggml_concat(ctx0, ggml_concat(ctx0, ik, ig, 0), pzero, 0);
+    // Cache rows store key | gate | pooled; hoist the zero pad per layer device to avoid cross-GPU copies in -sm layer
+    ggml_backend_dev_t dev_il = model.dev_layer(il);
+    if (kpool_pzero == nullptr || kpool_pzero_dev != dev_il) {
+        kpool_pzero     = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_indexer, n_tokens), 0.0f);
+        kpool_pzero_dev = dev_il;
+    }
+    ggml_tensor * packed = ggml_concat(ctx0, ggml_concat(ctx0, ik, ig, 0), kpool_pzero, 0);
     packed = ggml_reshape_3d(ctx0, packed, 3*n_embd_indexer, 1, n_tokens);
     ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
 
@@ -940,9 +1084,19 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, n_embd_indexer, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
 
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
+    // scatter the fresh pooled keys into their rep rows; below the bound all visible cells are selected
+    // directly by the causal attention mask, so scoring, ranking and mask scatter are omitted
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    if (inp_kpool->below_bound) {
+        return nullptr;
+    }
+
+    const int64_t n_pool = inp_kpool->pool_cells->ne[0];
+
+    ggml_tensor * iq = build_lora_mm(layer.indexer_attn_q_b, qr);
+    iq = ggml_reshape_3d(ctx0, iq, n_embd_indexer, n_indexer_head, n_tokens);
+    cb(iq, "indexer_q", il);
+
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, n_embd_indexer, 1, n_pool);
     cb(pooled, "indexer_pool_k", il);
@@ -1067,10 +1221,16 @@ llama_model_glm5_next::graph::build_dsa_layer(
     if (il >= (int) hparams.n_layer() || hparams.is_indexer_full(il)) { // the NextN block always has a full indexer
         sel = build_kpool_select(cur, qr, layer, mctx_hyb, inp_kpool, il);
 
-        // the selection replaces the kq_mask: split it into the streams of the K view
-        const int64_t n_stream = k->ne[3];
-        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
-        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        if (inp_kpool->below_bound) {
+            GGML_ASSERT(sel == nullptr);
+            sel = inp_attn->self_attn_mask.raw;
+            GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[3] == k->ne[3]);
+        } else {
+            // the selection replaces the kq_mask: split it into the streams of the K view
+            const int64_t n_stream = k->ne[3];
+            GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+            sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        }
     } else {
         GGML_ASSERT(sel != nullptr && "shared indexer layer must follow a full indexer layer");
     }
@@ -1079,9 +1239,12 @@ llama_model_glm5_next::graph::build_dsa_layer(
     ggml_build_forward_expand(gf, kv_cmpr);
     ggml_build_forward_expand(gf, mctx_mla->cpy_k(ctx0, kv_cmpr, inp_attn->get_k_idxs(), il));
 
-    cb(sel, "kq_mask_dsa", il);
+    if (!inp_kpool->below_bound) {
+        cb(sel, "kq_mask_dsa", il);
+    }
 
-    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+    const int64_t n_kv_max = (int64_t) inp_kpool->n_kv_max;
+    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, n_kv_max, kq_scale, il);
     cb(out, "kqv_out", il);
 
     out = build_lora_mm(layer.wo, out);
