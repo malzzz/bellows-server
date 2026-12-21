@@ -152,6 +152,7 @@
 #define FC_FWHT                        2700
 #define FC_MOE_W64                     2800
 #define FC_FLASH_ATTN_EXT_AMD          2900
+#define FC_DENSE_GU_W64                3000
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -420,6 +421,42 @@ typedef struct {
     bool     src2;
     bool     inplace;
 } ggml_metal_kargs_rope;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  w_ne1;
+    int32_t  w_ne2;
+    int32_t  w_ne3;
+    int32_t  pad0;
+    uint64_t nb_w1;
+    uint64_t nb_w2;
+    uint64_t nb_w3;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    eps;
+    int32_t  n_dims;
+    int32_t  n_offs;
+    int32_t  n_ctx_orig;
+    float    freq_base;
+    float    freq_scale;
+    float    ext_factor;
+    float    attn_factor;
+    float    beta_fast;
+    float    beta_slow;
+    int32_t  sect_0;
+    int32_t  sect_1;
+    int32_t  sect_2;
+    int32_t  sect_3;
+    int32_t  has_src2;
+    int32_t  pad1;
+} ggml_metal_kargs_rms_norm_mul_rope;
 
 typedef struct {
     int32_t  ne0;
@@ -1742,6 +1779,8 @@ typedef struct {
     uint64_t nb_d2;
     float    eps;
     float    pre_eps;
+    float    post_eps;
+    int32_t  pad0;
 } ggml_metal_kargs_dsv4_hc_comb;
 
 typedef struct {
@@ -1855,6 +1894,14 @@ typedef struct {
     float    eps;
     float    out_scale;
     int32_t  has_mul;
+    int32_t  has_tau;
+    int32_t  ne21;
+    int32_t  ne22;
+    int32_t  ne23;
+    int32_t  pad0;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
 } ggml_metal_kargs_l2_norm_scale;
 
 typedef struct {
@@ -1993,6 +2040,41 @@ typedef struct {
 } ggml_metal_kargs_attn_res_mix;
 
 typedef struct {
+    int32_t  ne00;
+    int32_t  d_orig;
+    int32_t  n_prev;
+    int32_t  n_qry;
+    uint64_t prev_nb1;
+    uint64_t prev_nb2;
+    uint64_t cur_nb2;
+    uint64_t q_nb1;
+    uint64_t q_nb2;
+    uint64_t dst0_nb1;
+    uint64_t dst1_nb1;
+    uint64_t dst2_nb1;
+    float    eps;
+    float    scale;
+    int32_t  do_rms;
+    float    out_eps;
+} ggml_metal_kargs_attn_res_mix_norm;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  d_orig;
+    int32_t  n_head;
+    int32_t  n_tok;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_i0;
+    uint64_t nb_d1;
+    uint64_t head_bytes;
+    float    eps;
+    float    out_scale;
+    int32_t  is_l2;
+    int32_t  is_i32;
+} ggml_metal_kargs_kv_norm_store;
+
+typedef struct {
     int32_t  ne0;
     int32_t  ne1;
     int32_t  ne2;
@@ -2023,6 +2105,8 @@ typedef struct {
     uint64_t nb_d1;
     uint64_t nb_d2;
     uint64_t nb_d3;
+    int32_t  g_bcast0;
+    int32_t  pad0;
 } ggml_metal_kargs_unary_mul;
 
 typedef struct {
@@ -2042,6 +2126,44 @@ typedef struct {
     float    post_scale;
     int32_t  has_peer;
 } ggml_metal_kargs_dsv4_hc_post_sig;
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  ne00_t;
+    int32_t  n_tokens;
+    int32_t  has_peer;
+    int32_t  w_ne1;
+    int32_t  w_ne2;
+    uint64_t nb_x1;
+    uint64_t nb_r1;
+    uint64_t nb_r2;
+    uint64_t nb_p0;
+    uint64_t nb_p1;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    uint64_t nb_w1;
+    uint64_t nb_w2;
+    uint64_t nb_xn1;
+    uint64_t nb_xn2;
+    float    pre_scale;
+    float    post_scale;
+    float    eps;
+    int32_t  pad0;
+} ggml_metal_kargs_dsv4_hc_post_norm;
+
+typedef struct {
+    int32_t  lr;
+    int32_t  n_embd;
+    int32_t  n_tokens;
+    int32_t  pad0;
+    uint64_t nb_w1;
+    uint64_t nb_lo1;
+    uint64_t nb_xn1;
+    uint64_t nb_xn2;
+    uint64_t nb_d1;
+    float    in_scale;
+    float    pre_scale;
+} ggml_metal_kargs_hc_up_pre_gated;
 
 typedef struct {
     int32_t  ne00;

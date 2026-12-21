@@ -2737,6 +2737,7 @@ struct llama_model_inkling2 : public llama_model_base {
         std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
 
         std::map<int64_t, ggml_tensor *> zero_sinks; // by head count
+        std::map<std::tuple<int64_t, int64_t, int64_t, int, const void *, const void *>, ggml_tensor *> zero_sinks_tp; // -sm tensor split-matching zero sinks
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

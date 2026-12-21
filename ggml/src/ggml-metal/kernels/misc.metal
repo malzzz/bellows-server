@@ -1316,6 +1316,34 @@ kernel void kernel_dsv4_hc_mix_f32_w64(
     }
 }
 
+// Non-Sinkhorn iHC affine+sigmoid pre and post: planar [pre(4*nt), post(4*nt)]
+kernel void kernel_dsv4_hc_mix_ihc_f32(
+        constant ggml_metal_kargs_dsv4_hc_comb & args,
+        device const char * mixes,
+        device const char * scale,
+        device const char * base,
+        device       char * dst,
+        uint gid [[thread_position_in_grid]]) {
+    constexpr uint hc = 4;
+    const uint total = 2 * hc * (uint) args.n_tokens;
+    if (gid >= total) {
+        return;
+    }
+    const uint it   = gid / (2 * hc);
+    const uint lane = gid % (2 * hc);
+    const float mv  = *(device const float *) (mixes + (uint64_t) lane * args.nb_m0 + (uint64_t) it * args.nb_m1);
+    const float bv  = *(device const float *) (base  + (uint64_t) lane * args.nb_b0);
+    const float sc  = *(device const float *) (scale + (uint64_t) (lane < hc ? 0 : 1) * args.nb_s0);
+    const float sig = 1.0f / (1.0f + exp(-(mv * sc + bv)));
+    if (lane < hc) {
+        const uint64_t off = ((uint64_t) it * hc + lane) * args.nb_d0;
+        *(device float *) (dst + off) = sig + args.pre_eps;
+    } else {
+        const uint64_t off = ((uint64_t) args.n_tokens * hc + (uint64_t) it * hc + (lane - hc)) * args.nb_d0;
+        *(device float *) (dst + off) = sig * args.eps + args.post_eps;
+    }
+}
+
 kernel void kernel_dsv4_hc_pre_f32_w64(
         constant ggml_metal_kargs_dsv4_hc_pre & args,
         device const char * x,
@@ -1495,6 +1523,94 @@ kernel void kernel_dsv4_hc_post_nocomb_sig_f32(
         *(device float *) (dst + (uint64_t) i0 * args.nb_d0 + (uint64_t) idst * args.nb_d1 + (uint64_t) it * args.nb_d2) = xv * pv + rv;
     }
 }
+
+// Fused [SCALE +] SIGMOID + SCALE + DSV4_HC_POST(nocomb) + RMS_NORM + MUL(w)
+// 1 threadgroup per (stream s in 0..3, token it), outputs both dst_hc and dst_xn.
+template <typename T, typename TH>
+kernel void kernel_dsv4_hc_post_norm_mul_impl(
+        constant ggml_metal_kargs_dsv4_hc_post_norm & args,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device const char * w_norm,
+        device       char * dst_hc,
+        device       char * dst_xn,
+        device const char * peer0,
+        device const char * peer1,
+        device const char * peer2,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort  sgitg [[simdgroup_index_in_threadgroup]],
+        ushort  tiisg [[thread_index_in_simdgroup]],
+        ushort3   ntg [[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int s  = (int) tgpig.x;
+    const int it = (int) tgpig.y;
+
+    const float raw = (*(device const float *) (post + (uint64_t) s * args.nb_p0 + (uint64_t) it * args.nb_p1)) * args.pre_scale;
+    const float pv  = args.post_scale / (1.0f + exp(-raw));
+
+    device const T * xp   = (device const T *) (x        + (uint64_t) it * args.nb_x1);
+    device const T * rp   = (device const T *) (residual + (uint64_t) it * args.nb_r2  + (uint64_t) s * args.nb_r1);
+    device       T * dhp  = (device       T *) (dst_hc   + (uint64_t) it * args.nb_d2  + (uint64_t) s * args.nb_d1);
+    device const T * wp   = (device const T *) (w_norm   + (uint64_t) (it % args.w_ne2) * args.nb_w2
+                                                         + (uint64_t) (s  % args.w_ne1) * args.nb_w1);
+    device       T * dxp  = (device       T *) (dst_xn   + (uint64_t) it * args.nb_xn2 + (uint64_t) s * args.nb_xn1);
+
+    const int n_peers = args.has_peer & 3;
+    const bool peer_f16 = (args.has_peer & 4) != 0;
+    const uint64_t peer_base = (uint64_t) it * (uint64_t) args.ne00_t;
+
+    T reg0(0.0f);
+    T reg1(0.0f);
+    float sumf = 0.0f;
+
+    int iter = 0;
+    for (int d = (int) tpitg.x; d < args.ne00_t; d += (int) ntg.x, ++iter) {
+        T xv = xp[d];
+        if (n_peers > 0) {
+            const uint64_t po = peer_base + (uint64_t) d;
+            if (peer_f16) {
+                xv += T(((device const TH *) peer0)[po]);
+                if (n_peers > 1) { xv += T(((device const TH *) peer1)[po]); }
+                if (n_peers > 2) { xv += T(((device const TH *) peer2)[po]); }
+            } else {
+                xv += ((device const T *) peer0)[po];
+                if (n_peers > 1) { xv += ((device const T *) peer1)[po]; }
+                if (n_peers > 2) { xv += ((device const T *) peer2)[po]; }
+            }
+        }
+        const T rv = xv * pv + rp[d];
+        dhp[d] = rv;
+        if (iter == 0) { reg0 = rv; }
+        else if (iter == 1) { reg1 = rv; }
+        sumf += dot(rv, rv);
+    }
+
+    sumf = simd_sum(sumf);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sumf = simd_sum(shmem_f32[tiisg]);
+
+    const float inv_rms = 1.0f / sqrt(sumf / (float) args.n_embd + args.eps);
+
+    iter = 0;
+    for (int d = (int) tpitg.x; d < args.ne00_t; d += (int) ntg.x, ++iter) {
+        const T rv = (iter == 0) ? reg0 : ((iter == 1) ? reg1 : dhp[d]);
+        dxp[d] = (rv * inv_rms) * wp[d];
+    }
+}
+
+typedef decltype(kernel_dsv4_hc_post_norm_mul_impl<float, half>) kernel_dsv4_hc_post_norm_mul_t;
+template [[host_name("kernel_dsv4_hc_post_norm_mul_f32")]]   kernel kernel_dsv4_hc_post_norm_mul_t kernel_dsv4_hc_post_norm_mul_impl<float,  half>;
+template [[host_name("kernel_dsv4_hc_post_norm_mul_f32_4")]] kernel kernel_dsv4_hc_post_norm_mul_t kernel_dsv4_hc_post_norm_mul_impl<float4, half4>;
 
 kernel void kernel_dsv4_hc_post_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,

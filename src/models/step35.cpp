@@ -220,6 +220,15 @@ llama_model_step35::graph::graph(const llm_graph_params & params) : llm_graph_co
                     n_embd_head_v, n_head_kv_l,
                     il, false);
 
+            ggml_tensor * gate = model.layers[il].wqkv_gate ? build_lora_mm(model.layers[il].wqkv_gate, cur) : nullptr;
+            ggml_build_forward_expand(gf, Qcur);
+            ggml_build_forward_expand(gf, Kcur);
+            ggml_build_forward_expand(gf, Vcur);
+            if (gate) {
+                ggml_build_forward_expand(gf, gate);
+                cb(gate, "attn_gate", il);
+            }
+
             cb(Qcur, "Qcur", il);
             cb(Kcur, "Kcur", il);
             cb(Vcur, "Vcur", il);
@@ -250,16 +259,11 @@ llama_model_step35::graph::graph(const llm_graph_params & params) : llm_graph_co
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(attn_out, "attn_out", il);
             // head-wise attention gate: sigmoid(g_proj(x)) in torch
-            if (model.layers[il].wqkv_gate) {
-                ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, cur); // [n_head_l, n_tokens]
-                cb(gate, "attn_gate", il);
-
-                gate = ggml_sigmoid(ctx0, gate);
-                cb(gate, "attn_gate_sigmoid", il);
-
-                // reshape + broadcast to [n_embd_head_v, n_head_l, n_tokens]
+            if (gate) {
+                // reshape before sigmoid so SIGMOID + broadcast MUL stay adjacent for fusion
                 ggml_tensor * attn_3d = ggml_reshape_3d(ctx0, attn_out, n_embd_head_v, n_head_l, n_tokens);
-                ggml_tensor * gate_3d = ggml_reshape_3d(ctx0, gate,       1,          n_head_l, n_tokens);
+                ggml_tensor * gate_3d = ggml_reshape_3d(ctx0, gate,       1,           n_head_l, n_tokens);
+                gate_3d = ggml_sigmoid(ctx0, gate_3d);
                 cb(gate_3d, "attn_gate_3d", il);
 
                 attn_3d = ggml_mul(ctx0, attn_3d, gate_3d);
@@ -415,6 +419,14 @@ llama_model_step35::graph_mtp::graph_mtp(const llm_graph_params & params)
             n_embd_head_k, n_head_kv_l,
             n_embd_head_v, n_head_kv_l,
             il, false);
+    ggml_tensor * gate = (!mtp_kv_only() && layer.wqkv_gate) ? build_lora_mm(layer.wqkv_gate, cur) : nullptr;
+    ggml_build_forward_expand(gf, Qcur);
+    ggml_build_forward_expand(gf, Kcur);
+    ggml_build_forward_expand(gf, Vcur);
+    if (gate) {
+        ggml_build_forward_expand(gf, gate);
+        cb(gate, "mtp_attn_gate", il);
+    }
     cb(Qcur, "mtp_Qcur", il);
     cb(Kcur, "mtp_Kcur", il);
     cb(Vcur, "mtp_Vcur", il);
@@ -449,15 +461,10 @@ llama_model_step35::graph_mtp::graph_mtp(const llm_graph_params & params)
     cb(attn_out, "mtp_attn_out", il);
 
     // head-wise attention gate: sigmoid(g_proj(x))
-    if (layer.wqkv_gate) {
-        ggml_tensor * gate = build_lora_mm(layer.wqkv_gate, cur); // [n_head_l, n_tokens]
-        cb(gate, "mtp_attn_gate", il);
-
-        gate = ggml_sigmoid(ctx0, gate);
-        cb(gate, "mtp_attn_gate_sigmoid", il);
-
+    if (gate) {
         ggml_tensor * attn_3d = ggml_reshape_3d(ctx0, attn_out, n_embd_head_v, n_head_l, n_tokens);
         ggml_tensor * gate_3d = ggml_reshape_3d(ctx0, gate,       1,           n_head_l, n_tokens);
+        gate_3d = ggml_sigmoid(ctx0, gate_3d);
         cb(gate_3d, "mtp_attn_gate_3d", il);
 
         attn_3d = ggml_mul(ctx0, attn_3d, gate_3d);

@@ -12058,6 +12058,45 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
     const int64_t n_tokens = mixes->ne[1];
     const int32_t mode     = ggml_get_op_params_i32(dst, 2);
 
+    GGML_TENSOR_LOCALS(size_t, nbm, mixes, nb);
+    GGML_TENSOR_LOCALS(size_t, nbs, scale, nb);
+    GGML_TENSOR_LOCALS(size_t, nbb, base,  nb);
+    GGML_TENSOR_LOCALS(size_t, nbd, dst,   nb);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t dr  = (n_tokens + nth - 1) / nth;
+    const int64_t it0 = dr * ith;
+    const int64_t it1 = MIN(it0 + dr, n_tokens);
+
+    if (mode == 2) {
+        GGML_ASSERT(mixes->ne[0] == 2*hc);
+        GGML_ASSERT(scale->ne[0] >= 2);
+        GGML_ASSERT(base->ne[0] == 2*hc);
+        GGML_ASSERT(dst->ne[0] == 2*hc * n_tokens && ggml_is_contiguous(dst));
+
+        const float post_scale = ggml_get_op_params_f32(dst, 0);
+        const float pre_eps    = ggml_get_op_params_f32(dst, 3);
+        const float post_eps   = ggml_get_op_params_f32(dst, 4);
+        const float scale_pre  = *(const float *) ((const char *) scale->data + 0*nbs0);
+        const float scale_post = *(const float *) ((const char *) scale->data + 1*nbs0);
+        float * dst_f32 = (float *) dst->data;
+
+        for (int64_t it = it0; it < it1; ++it) {
+            for (int64_t i = 0; i < hc; ++i) {
+                const float xv_pre  = *(const float *) ((const char *) mixes->data + i*nbm0 + it*nbm1);
+                const float bv_pre  = *(const float *) ((const char *) base->data  + i*nbb0);
+                dst_f32[it*hc + i]  = 1.0f / (1.0f + expf(-(xv_pre * scale_pre + bv_pre))) + pre_eps;
+
+                const float xv_post = *(const float *) ((const char *) mixes->data + (hc + i)*nbm0 + it*nbm1);
+                const float bv_post = *(const float *) ((const char *) base->data  + (hc + i)*nbb0);
+                dst_f32[n_tokens*hc + it*hc + i] = post_scale / (1.0f + expf(-(xv_post * scale_post + bv_post))) + post_eps;
+            }
+        }
+        return;
+    }
+
     GGML_ASSERT(mixes->ne[0] == hc_mix_dim);
     if (mode != 0) {
         GGML_ASSERT(mode == 1);
@@ -12070,22 +12109,10 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
     GGML_ASSERT(scale->ne[0] >= 3);
     GGML_ASSERT(base->ne[0] == hc_mix_dim);
 
-    GGML_TENSOR_LOCALS(size_t, nbm, mixes, nb);
-    GGML_TENSOR_LOCALS(size_t, nbs, scale, nb);
-    GGML_TENSOR_LOCALS(size_t, nbb, base,  nb);
-    GGML_TENSOR_LOCALS(size_t, nbd, dst,   nb);
-
     const float eps = ggml_get_op_params_f32(dst, 0);
     const int32_t n_iter = ggml_get_op_params_i32(dst, 1);
     const float pre_eps = mode != 0 ? ggml_get_op_params_f32(dst, 3) : 0.0f;
     GGML_ASSERT(n_iter > 0);
-
-    const int ith = params->ith;
-    const int nth = params->nth;
-
-    const int64_t dr  = (n_tokens + nth - 1) / nth;
-    const int64_t it0 = dr * ith;
-    const int64_t it1 = MIN(it0 + dr, n_tokens);
 
     const float scale_pre  = *(const float *) ((const char *) scale->data + 0*nbs0);
     const float scale_post = *(const float *) ((const char *) scale->data + 1*nbs0);

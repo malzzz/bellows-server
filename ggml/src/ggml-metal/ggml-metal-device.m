@@ -200,6 +200,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(TURBO,           turbo)          \
     X(TOSH_MOE,        tosh_moe)       \
     X(MOE_W64,         moe_w64)        \
+    X(DENSE_GU_W64,    dense_gu_w64)   \
     X(MISC,            misc)
 
 enum ggml_metal_lib_kind {
@@ -3851,18 +3852,22 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_DSV4_HC_COMB:
             {
                 const int32_t mode = ggml_get_op_params_i32(op, 2);
-                const bool shape_ok = op->src[0]->ne[1] > 0 && (mode == 0
-                    ? (op->ne[0] == 4 && op->ne[1] == 4 && op->ne[2] == op->src[0]->ne[1])
-                    : (mode == 1 && op->ne[0] == 24*op->src[0]->ne[1] && op->ne[1] == 1 && op->ne[2] == 1 && op->ne[3] == 1 && ggml_is_contiguous(op)));
+                const bool shape_ok = op->src[0]->ne[1] > 0 && (
+                    mode == 0 ? (op->ne[0] == 4 && op->ne[1] == 4 && op->ne[2] == op->src[0]->ne[1] &&
+                                 op->src[0]->ne[0] == 24 && op->src[1]->ne[0] >= 3 && op->src[2]->ne[0] == 24) :
+                    mode == 1 ? (op->ne[0] == 24*op->src[0]->ne[1] && op->ne[1] == 1 && op->ne[2] == 1 && op->ne[3] == 1 &&
+                                 ggml_is_contiguous(op) &&
+                                 op->src[0]->ne[0] == 24 && op->src[1]->ne[0] >= 3 && op->src[2]->ne[0] == 24) :
+                    mode == 2 ? (op->ne[0] == 8*op->src[0]->ne[1] && op->ne[1] == 1 && op->ne[2] == 1 && op->ne[3] == 1 &&
+                                 ggml_is_contiguous(op) &&
+                                 op->src[0]->ne[0] == 8 && op->src[1]->ne[0] >= 2 && op->src[2]->ne[0] == 8) :
+                    false);
                 return (has_simdgroup_reduction || (dev->props.simd_width == 64 && wave64_decode)) &&
                     shape_ok &&
                     op->src[0]->type == GGML_TYPE_F32 &&
                     op->src[1]->type == GGML_TYPE_F32 &&
                     op->src[2]->type == GGML_TYPE_F32 &&
                     op->type         == GGML_TYPE_F32 &&
-                    op->src[0]->ne[0] == 24 &&
-                    op->src[1]->ne[0] >= 3 &&
-                    op->src[2]->ne[0] == 24 &&
                     ggml_is_contiguous_rows(op->src[0]) &&
                     ggml_is_contiguous_rows(op->src[1]) &&
                     ggml_is_contiguous_rows(op->src[2]);

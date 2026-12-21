@@ -520,14 +520,22 @@ kernel void kernel_unary_mul_impl(
         return;
     }
 
-    device const T * g_row = (device const T *) (src_g + (uint64_t) i3 * args.nb_g3 + (uint64_t) i2 * args.nb_g2 + (uint64_t) i1 * args.nb_g1);
-    device const T * x_row = (device const T *) (src_x + (uint64_t) i3 * args.nb_x3 + (uint64_t) i2 * args.nb_x2 + (uint64_t) i1 * args.nb_x1);
-    device       T * d_row = (device       T *) (dst   + (uint64_t) i3 * args.nb_d3 + (uint64_t) i2 * args.nb_d2 + (uint64_t) i1 * args.nb_d1);
+    device const float * g_scalar = (device const float *) (src_g + (uint64_t) i3 * args.nb_g3 + (uint64_t) i2 * args.nb_g2 + (uint64_t) i1 * args.nb_g1);
+    device const T     * g_row    = (device const T *) g_scalar;
+    device const T     * x_row    = (device const T *) (src_x + (uint64_t) i3 * args.nb_x3 + (uint64_t) i2 * args.nb_x2 + (uint64_t) i1 * args.nb_x1);
+    device       T     * d_row    = (device       T *) (dst   + (uint64_t) i3 * args.nb_d3 + (uint64_t) i2 * args.nb_d2 + (uint64_t) i1 * args.nb_d1);
 
-    const T g  = g_row[i0];
-    const T sg = T(1.0f) / (T(1.0f) + exp(-g));
-    const T a  = args.is_silu ? (g * sg) : sg;
-    d_row[i0]  = x_row[i0] * a;
+    T a;
+    if (args.g_bcast0) {
+        const float gs = g_scalar[0];
+        const float ss = 1.0f / (1.0f + exp(-gs));
+        a = T(args.is_silu ? (gs * ss) : ss);
+    } else {
+        const T g  = g_row[i0];
+        const T sg = T(1.0f) / (T(1.0f) + exp(-g));
+        a = args.is_silu ? (g * sg) : sg;
+    }
+    d_row[i0] = x_row[i0] * a;
 }
 
 typedef decltype(kernel_unary_mul_impl<float>) kernel_unary_mul_t;

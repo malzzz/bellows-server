@@ -2675,6 +2675,19 @@ extern "C" {
             float                 pre_eps,
             int32_t               n_iter);
 
+    // hc_mix_ihc: non-Sinkhorn iHC affine+sigmoid pre and post from mixes [2*hc, n_tokens]
+    //             -> planar 1D [2*hc * n_tokens]:
+    //                [0 .. hc*nt)       pre[h, t]  = sigmoid(mixes[h, t]*scale[0] + base[h]) + pre_eps
+    //                [hc*nt .. 2*hc*nt) post[h, t] = post_scale*sigmoid(mixes[hc + h, t]*scale[1] + base[hc + h]) + post_eps
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_mix_ihc(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mixes,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * base,
+            float                 pre_eps,
+            float                 post_scale,
+            float                 post_eps);
+
     // hc_pre: x [n_embd, hc, n_tokens], weights [hc, n_tokens] -> [n_embd, n_tokens]
     //   result[i, t] = sum_h x[i, h, t]*weights[h, t]
     //

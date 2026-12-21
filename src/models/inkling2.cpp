@@ -278,7 +278,9 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
     // cur and message as two rows of one rms_norm, then side by side: [norm(cur); norm(message)]
-    ggml_tensor * gate = ggml_concat(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1);
+    ggml_tensor * cur_3d = ggml_view_3d(ctx0, cur,     n_embd, 1, n_tokens, cur->nb[1],     cur->nb[1],     0);
+    ggml_tensor * msg_3d = ggml_view_3d(ctx0, message, n_embd, 1, n_tokens, message->nb[1], message->nb[1], 0);
+    ggml_tensor * gate = ggml_concat(ctx0, cur_3d, msg_3d, 1);
     gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
 
@@ -322,12 +324,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     const int64_t n_head_kv    = hparams.n_head_kv(il);
     const int64_t n_embd_head  = hparams.n_embd_head_k(il);
 
-    // the message of controller ctrl, [n_embd, n_tokens]
+    // the message of controller ctrl, [n_embd, n_tokens] (strided view avoids M>1 cont copies)
     auto message = [&](int ctrl) {
         if (n_tokens == 1) {
             return ggml_view_2d(ctx0, messages, n_embd, 1, messages->nb[1], ctrl*messages->nb[1]);
         }
-        return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
+        return ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]);
     };
 
     ggml_tensor * state_kv     = recr->mctx->get_r_l(il);
@@ -351,7 +353,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 if (n_tokens == 1) {
                     inputs[j] = ggml_view_2d(ctx0, mixed, n_embd, 1, mixed->nb[1], j*mixed->nb[1]);
                 } else {
-                    inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], j*mixed->nb[1]));
+                    inputs[j] = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], j*mixed->nb[1]);
                 }
             }
         }
@@ -375,6 +377,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         inputs[0] = build_norm(inputs[0], layer.attn_q_inp_norm, nullptr, LLM_NORM_RMS, il);
         inputs[1] = build_norm(inputs[1], layer.attn_k_inp_norm, nullptr, LLM_NORM_RMS, il);
         inputs[2] = build_norm(inputs[2], layer.attn_v_inp_norm, nullptr, LLM_NORM_RMS, il);
+        if (!messages && layer.attn_res_query) {
+            // keep the three per-query norms consecutive right after mix() for 3Q ATTN_RES_MIX+NORM fusion
+            ggml_build_forward_expand(gf, inputs[0]);
+            ggml_build_forward_expand(gf, inputs[1]);
+            ggml_build_forward_expand(gf, inputs[2]);
+        }
     }
 
     // self-attention
@@ -428,9 +436,15 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
 
-        // one zero tensor per head count for the whole graph; under -sm tensor derive per layer because uneven head splits can differ across layers
+        // one zero tensor per matching head-split signature and backend buffer for the whole graph
         if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-            sinks = ggml_scale(ctx0, ggml_view_1d(ctx0, sinks, n_head, 0), 0.0f);
+            const auto key = std::make_tuple(n_head, n_head_kv, n_embd_head, (int) layer.wo->type,
+                    (const void *) layer.attn_sink_proj->buffer, (const void *) layer.wo->buffer);
+            ggml_tensor *& zero = zero_sinks_tp[key];
+            if (!zero) {
+                zero = ggml_scale(ctx0, ggml_view_1d(ctx0, sinks, n_head, 0), 0.0f);
+            }
+            sinks = zero;
         } else {
             ggml_tensor *& zero = zero_sinks[n_head];
             if (!zero) {

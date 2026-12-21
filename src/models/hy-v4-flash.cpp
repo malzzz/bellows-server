@@ -555,25 +555,40 @@ llama_model_hy_v4_flash::graph::build_hc_pre(
     ggml_tensor * mixes = build_lora_mm(hc_fn, flat_norm);
     cb(mixes, "hc_mixes", il);
 
-    ggml_tensor * scale_pre  = hy_v4_flash_view_1d(ctx0, hc_scale, 1, 0);
-    ggml_tensor * scale_post = hy_v4_flash_view_1d(ctx0, hc_scale, 1, 1);
-    ggml_tensor * base_pre   = hy_v4_flash_view_1d(ctx0, hc_base, hc, 0);
-    ggml_tensor * base_post  = hy_v4_flash_view_1d(ctx0, hc_base, hc, hc);
+    ggml_tensor * pre  = nullptr;
+    ggml_tensor * post = nullptr;
 
-    ggml_tensor * pre = hy_v4_flash_view_2d(ctx0, mixes, hc, nt, 0);
-    pre = ggml_mul(ctx0, pre, scale_pre);
-    pre = ggml_add(ctx0, pre, base_pre);
-    pre = ggml_sigmoid(ctx0, pre);
-    pre = ggml_scale_bias(ctx0, pre, 1.0f, hparams.dsv4_hc_eps);
-    cb(pre, "hc_pre", il);
+    static const bool ihc_mix_disable = getenv("TOSH_IHC_MIX_DISABLE") != nullptr;
+    if (cparams.fused_dsv4_hc_mix && hc == 4 && !ihc_mix_disable) {
+        ggml_tensor * packed = ggml_dsv4_hc_mix_ihc(
+                ctx0, mixes, hc_scale, hc_base,
+                hparams.dsv4_hc_eps, hparams.hc_magnitude, hparams.dsv4_hc_eps);
+        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_MIX, packed, il});
+        pre  = ggml_view_2d(ctx0, packed, hc, nt, hc * sizeof(float), 0);
+        post = ggml_view_2d(ctx0, packed, hc, nt, hc * sizeof(float), (size_t) hc * (size_t) nt * sizeof(float));
+        cb(pre,  "hc_pre",       il);
+        cb(post, "hc_post_gate", il);
+    } else {
+        ggml_tensor * scale_pre  = hy_v4_flash_view_1d(ctx0, hc_scale, 1, 0);
+        ggml_tensor * scale_post = hy_v4_flash_view_1d(ctx0, hc_scale, 1, 1);
+        ggml_tensor * base_pre   = hy_v4_flash_view_1d(ctx0, hc_base, hc, 0);
+        ggml_tensor * base_post  = hy_v4_flash_view_1d(ctx0, hc_base, hc, hc);
 
-    ggml_tensor * post = hy_v4_flash_view_2d(ctx0, mixes, hc, nt, hc);
-    post = ggml_mul(ctx0, post, scale_post);
-    post = ggml_add(ctx0, post, base_post);
-    post = ggml_sigmoid(ctx0, post);
-    post = ggml_scale(ctx0, post, hparams.hc_magnitude);
-    post = ggml_scale_bias(ctx0, post, 1.0f, hparams.dsv4_hc_eps);
-    cb(post, "hc_post_gate", il);
+        pre = hy_v4_flash_view_2d(ctx0, mixes, hc, nt, 0);
+        pre = ggml_mul(ctx0, pre, scale_pre);
+        pre = ggml_add(ctx0, pre, base_pre);
+        pre = ggml_sigmoid(ctx0, pre);
+        pre = ggml_scale_bias(ctx0, pre, 1.0f, hparams.dsv4_hc_eps);
+        cb(pre, "hc_pre", il);
+
+        post = hy_v4_flash_view_2d(ctx0, mixes, hc, nt, hc);
+        post = ggml_mul(ctx0, post, scale_post);
+        post = ggml_add(ctx0, post, base_post);
+        post = ggml_sigmoid(ctx0, post);
+        post = ggml_scale(ctx0, post, hparams.hc_magnitude);
+        post = ggml_scale_bias(ctx0, post, 1.0f, hparams.dsv4_hc_eps);
+        cb(post, "hc_post_gate", il);
+    }
 
     return { build_hc_reduce(x, pre, il), post };
 }

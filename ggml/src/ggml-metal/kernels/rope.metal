@@ -58,8 +58,10 @@ kernel void kernel_rope_norm(
     const int i2 = tgpig[1];
     const int i1 = tgpig[0];
 
-    float corr_dims[2];
-    rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+    float corr_dims[2] = { 0.0f, 0.0f };
+    if (args.ext_factor != 0.0f) {
+        rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+    }
 
     device const int32_t * pos = (device const int32_t *) src1;
 
@@ -116,8 +118,10 @@ kernel void kernel_rope_neox(
     const int i2 = tgpig[1];
     const int i1 = tgpig[0];
 
-    float corr_dims[2];
-    rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+    float corr_dims[2] = { 0.0f, 0.0f };
+    if (args.ext_factor != 0.0f) {
+        rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+    }
 
     device const int32_t * pos = (device const int32_t *) src1;
 
@@ -174,8 +178,10 @@ kernel void kernel_rope_multi(
     const int i2 = tgpig[1];
     const int i1 = tgpig[0];
 
-    float corr_dims[2];
-    rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+    float corr_dims[2] = { 0.0f, 0.0f };
+    if (args.ext_factor != 0.0f) {
+        rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+    }
 
     device const int32_t * pos = (device const int32_t *) src1;
 
@@ -262,8 +268,10 @@ kernel void kernel_rope_vision(
     const int i2 = tgpig[1];
     const int i1 = tgpig[0];
 
-    float corr_dims[2];
-    rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+    float corr_dims[2] = { 0.0f, 0.0f };
+    if (args.ext_factor != 0.0f) {
+        rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+    }
 
     device const int32_t * pos = (device const int32_t *) src1;
 
@@ -331,3 +339,130 @@ template [[host_name("kernel_rope_multi_f16")]] kernel kernel_rope_multi_t kerne
 
 template [[host_name("kernel_rope_vision_f32")]] kernel kernel_rope_vision_t kernel_rope_vision<float>;
 template [[host_name("kernel_rope_vision_f16")]] kernel kernel_rope_vision_t kernel_rope_vision<half>;
+
+// Fused RMS_NORM + MUL(w) + ROPE (single SIMD-group, zero LDS, zero barriers; ne00 <= 256)
+// MODE: 0 = norm, 1 = neox, 2 = multi (mrope / imrope via FC_rope_is_imrope)
+template <int MODE>
+kernel void kernel_rms_norm_mul_rope_f32(
+        constant ggml_metal_kargs_rms_norm_mul_rope & args,
+        device const char * src_x,
+        device const char * src_w,
+        device const char * src_pos,
+        device const char * src_ff,
+        device       char * dst,
+        ushort  tiitg [[thread_index_in_threadgroup]],
+        ushort3 tptg  [[threads_per_threadgroup]],
+        uint3   tgpig [[threadgroup_position_in_grid]]) {
+    const int i1 = (int) tgpig.x;
+    const int i2 = (int) tgpig.y;
+    const int i3 = (int) tgpig.z;
+
+    device const float * x = (device const float *) (src_x + (uint64_t) i3 * args.nb03 + (uint64_t) i2 * args.nb02 + (uint64_t) i1 * args.nb01);
+    device const float * w = (device const float *) (src_w + (uint64_t) (i3 % args.w_ne3) * args.nb_w3
+                                                           + (uint64_t) (i2 % args.w_ne2) * args.nb_w2
+                                                           + (uint64_t) (i1 % args.w_ne1) * args.nb_w1);
+    device       float * y = (device       float *) (dst   + (uint64_t) i3 * args.nb3  + (uint64_t) i2 * args.nb2  + (uint64_t) i1 * args.nb1);
+
+    const int n_pairs  = args.ne00 >> 1;
+    const int half_rot = args.n_dims >> 1;
+
+    float xa[4];
+    float xb[4];
+    float sumf = 0.0f;
+
+    int k = 0;
+    for (int p = (int) tiitg; p < n_pairs; p += (int) tptg.x, ++k) {
+        const int i0 = 2 * p;
+        int ia, ib;
+        if (MODE != 0 && i0 >= args.n_offs && i0 < args.n_offs + args.n_dims) {
+            const int ic = (i0 - args.n_offs) >> 1;
+            ia = args.n_offs + ic;
+            ib = ia + half_rot;
+        } else {
+            ia = i0;
+            ib = i0 + 1;
+        }
+        const float va = x[ia];
+        const float vb = x[ib];
+        xa[k] = va;
+        xb[k] = vb;
+        sumf += va * va + vb * vb;
+    }
+
+    sumf = simd_sum(sumf);
+    const float rscale = 1.0f / sqrt(sumf / (float) args.ne00 + args.eps);
+
+    float corr_dims[2] = { 0.0f, 0.0f };
+    if (args.ext_factor != 0.0f) {
+        rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+    }
+
+    device const int32_t * pos = (device const int32_t *) src_pos;
+    const float inv_ndims = -1.0f / (float) args.n_dims;
+
+    k = 0;
+    for (int p = (int) tiitg; p < n_pairs; p += (int) tptg.x, ++k) {
+        const int i0 = 2 * p;
+        if (i0 >= args.n_offs && i0 < args.n_offs + args.n_dims) {
+            const int iw = i0 - args.n_offs;
+            const int ic = iw >> 1;
+            const int ia = (MODE != 0) ? (args.n_offs + ic) : i0;
+            const int ib = (MODE != 0) ? (ia + half_rot)    : (i0 + 1);
+
+            const float v0 = (xa[k] * rscale) * w[ia];
+            const float v1 = (xb[k] * rscale) * w[ib];
+
+            float theta_base;
+            if (MODE == 2) {
+                const int sect_dims = args.sect_0 + args.sect_1 + args.sect_2 + args.sect_3;
+                const int sec_w01   = args.sect_0 + args.sect_1;
+                const int sec_w012  = args.sect_0 + args.sect_1 + args.sect_2;
+                const int sector    = ic % sect_dims;
+                if (FC_rope_is_imrope) {
+                    if (sector % 3 == 1 && sector < 3 * args.sect_1) {
+                        theta_base = (float) pos[i2 + args.ne02 * 1];
+                    } else if (sector % 3 == 2 && sector < 3 * args.sect_2) {
+                        theta_base = (float) pos[i2 + args.ne02 * 2];
+                    } else if (sector % 3 == 0 && sector < 3 * args.sect_0) {
+                        theta_base = (float) pos[i2 + args.ne02 * 0];
+                    } else {
+                        theta_base = (float) pos[i2 + args.ne02 * 3];
+                    }
+                } else {
+                    if (sector < args.sect_0) {
+                        theta_base = (float) pos[i2];
+                    } else if (sector < sec_w01) {
+                        theta_base = (float) pos[i2 + args.ne02 * 1];
+                    } else if (sector < sec_w012) {
+                        theta_base = (float) pos[i2 + args.ne02 * 2];
+                    } else {
+                        theta_base = (float) pos[i2 + args.ne02 * 3];
+                    }
+                }
+            } else {
+                theta_base = (float) pos[i2];
+            }
+
+            const float theta = theta_base * pow(args.freq_base, inv_ndims * (float) iw);
+            const float freq_factor = args.has_src2 ? ((device const float *) src_ff)[ic] : 1.0f;
+
+            float cos_theta;
+            float sin_theta;
+            rope_yarn(theta / freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
+
+            y[ia] = v0 * cos_theta - v1 * sin_theta;
+            y[ib] = v0 * sin_theta + v1 * cos_theta;
+        } else {
+            const int ia = i0;
+            const int ib = i0 + 1;
+            y[ia] = (xa[k] * rscale) * w[ia];
+            y[ib] = (xb[k] * rscale) * w[ib];
+        }
+    }
+}
+
+typedef decltype(kernel_rms_norm_mul_rope_f32<0>) kernel_rms_norm_mul_rope_t;
+
+template [[host_name("kernel_rms_norm_mul_rope_norm_f32")]]  kernel kernel_rms_norm_mul_rope_t kernel_rms_norm_mul_rope_f32<0>;
+template [[host_name("kernel_rms_norm_mul_rope_neox_f32")]]  kernel kernel_rms_norm_mul_rope_t kernel_rms_norm_mul_rope_f32<1>;
+template [[host_name("kernel_rms_norm_mul_rope_multi_f32")]] kernel kernel_rms_norm_mul_rope_t kernel_rms_norm_mul_rope_f32<2>;
