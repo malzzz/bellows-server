@@ -1402,6 +1402,8 @@ typedef struct {
     uint64_t nb41;   // beta
     uint64_t nb42;
     uint64_t nb43;
+    float    raw_lb;   // KDA lower_bound when raw_mode == 1
+    int32_t  raw_mode; // 0: a * softplus(g + dt), 1: raw_lb / (1 + exp((g + dt) * a))
 } ggml_metal_kargs_gated_delta_net;
 
 typedef struct {
@@ -1441,6 +1443,8 @@ typedef struct {
     uint64_t nb71, nb72, nb73; // pend_v
     uint64_t nb81, nb82, nb83; // pend_gb
     uint64_t offs;             // scratch byte offset after start of dst
+    float    raw_lb;           // KDA lower_bound when raw_mode == 1
+    int32_t  raw_mode;         // 0: a * softplus(g + dt), 1: raw_lb / (1 + exp((g + dt) * a))
 } ggml_metal_kargs_gated_delta_net_chunk;
 
 typedef struct {
@@ -1453,7 +1457,9 @@ typedef struct {
     int32_t  n_seqs;
     int32_t  use_l2k;
     int32_t  use_raw;
+    int32_t  raw_mode;
     float    eps_k;
+    float    raw_lb;
     uint64_t nb_k1, nb_k2, nb_k3;
     uint64_t nb_v1, nb_v2, nb_v3;
     uint64_t nb_g1, nb_g2, nb_g3;

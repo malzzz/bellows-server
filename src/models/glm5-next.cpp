@@ -191,16 +191,15 @@ std::unique_ptr<llm_graph_context> llama_model_glm5_next::build_arch_graph(const
     return std::make_unique<graph>(params);
 }
 
-// Causal conv1d over one of Q/K/V
+// Causal conv1d over one of Q/K/V (takes pre-projected x_proj so wq/wk/wv can fuse via MUL_MAT_MULTI)
 ggml_tensor * llama_model_glm5_next::graph::build_kda_conv1d(
         llm_graph_input_rs * inp_rs, ggml_tensor * conv_states_all, ggml_tensor * conv_state_all,
-        int64_t qkv, ggml_tensor * x, ggml_tensor * proj_w, ggml_tensor * conv_w,
+        int64_t qkv, ggml_tensor * x_proj, ggml_tensor * conv_w,
         int64_t d_conv, int64_t head_dim, int64_t n_head_kda, int64_t n_seq_tokens, int64_t n_seqs, int il) {
     const int64_t d_inner         = head_dim * n_head_kda;
     const int64_t conv_state_size = (d_conv - 1) * d_inner;
     const int64_t n_embd_r_total  = 3 * conv_state_size;
 
-    ggml_tensor * x_proj = build_lora_mm(proj_w, x);
     ggml_tensor * x_3d   = ggml_reshape_3d(ctx0, x_proj, d_inner, n_seq_tokens, n_seqs);
 
     ggml_tensor * conv_x = nullptr;
@@ -223,6 +222,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_conv1d(
     ggml_tensor * Xcur = ggml_ssm_conv(ctx0, conv_x, conv_weight);
     Xcur = ggml_reshape_2d(ctx0, Xcur, d_inner, n_tokens);
     Xcur = ggml_silu(ctx0, Xcur);
+    ggml_build_forward_expand(gf, Xcur);
 
     return ggml_reshape_4d(ctx0, Xcur, head_dim, n_head_kda, n_seq_tokens, n_seqs);
 }
@@ -962,19 +962,33 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
 
     const auto * mctx_cur = inp_rs->mctx;
 
+    // Emit Q/K/V projections adjacently for 3-way MUL_MAT_MULTI, followed by low-rank gate/beta projections
+    ggml_tensor * q_proj = build_lora_mm(layer.wq, cur);
+    ggml_tensor * k_proj = build_lora_mm(layer.wk, cur);
+    ggml_tensor * v_proj = build_lora_mm(layer.wv, cur);
+    ggml_build_forward_expand(gf, q_proj);
+    ggml_build_forward_expand(gf, k_proj);
+    ggml_build_forward_expand(gf, v_proj);
+
+    ggml_tensor * f_a      = build_lora_mm(layer.ssm_f_a,  cur);
+    ggml_tensor * g_a      = build_lora_mm(layer.ssm_g_a,  cur);
+    ggml_tensor * beta_raw = build_lora_mm(layer.ssm_beta, cur);
+    ggml_build_forward_expand(gf, f_a);
+    ggml_build_forward_expand(gf, g_a);
+    ggml_build_forward_expand(gf, beta_raw);
+
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * conv_state_all  = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
 
-    ggml_tensor * Qcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
-    ggml_tensor * Kcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
-    ggml_tensor * Vcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
+    ggml_tensor * Qcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 0, q_proj, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
+    ggml_tensor * Kcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 1, k_proj, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
+    ggml_tensor * Vcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 2, v_proj, layer.ssm_v_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
     cb(Qcur, "kda_q_conv", il);
     cb(Kcur, "kda_k_conv", il);
     cb(Vcur, "kda_v_conv", il);
 
     // Decay gate, ssm_a holds -exp(A_log)
-    ggml_tensor * f_a = build_lora_mm(layer.ssm_f_a, cur);
-    ggml_tensor * g1  = build_lora_mm(layer.ssm_f_b, f_a);
+    ggml_tensor * g1 = build_lora_mm(layer.ssm_f_b, f_a);
     g1 = ggml_add(ctx0, g1, layer.ssm_dt_b);
 
     ggml_tensor * A = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head_kda, 1);
@@ -993,8 +1007,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
 
     g1 = ggml_reshape_4d(ctx0, g1, head_dim, n_head_kda, n_seq_tokens, n_seqs);
 
-    ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur);
-    beta = ggml_reshape_4d(ctx0, beta, 1, n_head_kda, n_seq_tokens, n_seqs);
+    ggml_tensor * beta = ggml_reshape_4d(ctx0, beta_raw, 1, n_head_kda, n_seq_tokens, n_seqs);
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "kda_beta", il);
 
@@ -1008,12 +1021,11 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     Kcur = build_gdn_l2_norm(ctx0, Kcur, l2_eps);
 
     ggml_tensor * output = build_recurrent_attn(inp_rs, ssm_states_all, Qcur, Kcur, Vcur, g1, beta, state, il);
-    output = ggml_cont(ctx0, output);
     cb(output, "kda_scan_out", il);
 
-    // output gate, then RMSNorm(o) * Sigmoid(g2)
-    ggml_tensor * g_a = build_lora_mm(layer.ssm_g_a, cur);
-    ggml_tensor * g2  = build_lora_mm(layer.ssm_g_b, g_a);
+    // output gate, then RMSNorm(o) * Sigmoid(g2) (expand g2 before build_norm so NORM_MUL_GATED fuses)
+    ggml_tensor * g2 = build_lora_mm(layer.ssm_g_b, g_a);
+    ggml_build_forward_expand(gf, g2);
     g2 = ggml_reshape_3d(ctx0, g2, head_dim, n_head_kda, n_tokens);
 
     ggml_tensor * o      = ggml_reshape_3d(ctx0, output, head_dim, n_head_kda, n_tokens);
@@ -1022,7 +1034,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     cb(normed, "kda_normed", il);
     ggml_tensor * gated = ggml_mul(ctx0, normed, ggml_sigmoid(ctx0, g2));
 
-    gated = ggml_cont_2d(ctx0, gated, d_inner, n_tokens);
+    gated = ggml_reshape_2d(ctx0, gated, d_inner, n_tokens);
     cur   = build_lora_mm(layer.wo, gated);
     cb(cur, "kda_out", il);
 

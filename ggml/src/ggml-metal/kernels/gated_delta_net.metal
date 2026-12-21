@@ -105,8 +105,8 @@ kernel void kernel_gated_delta_net_impl(
     // per-(seq,head) offset within a slot
     const uint state_out_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
 
-    const float g_dt = FC_gated_delta_net_raw ? ((device const float *) gdt)[i21] : 0.0f;
-    const float g_a  = FC_gated_delta_net_raw ? ((device const float *) ga)[i21]  : 0.0f;
+    const float g_dt = (FC_gated_delta_net_raw && G == 1) ? ((device const float *) gdt)[i21] : 0.0f;
+    const float g_a  = FC_gated_delta_net_raw ? ((device const float *) ga)[i21] : 0.0f;
 
     // the K == 1 state, straight into the cache row when the copy after the op is folded in
     device float * dst_state1 = FC_gated_delta_net_fold ?
@@ -211,9 +211,15 @@ kernel void kernel_gated_delta_net_impl(
             }
         } else {
             // KDA
+            device const float * dt_h = FC_gated_delta_net_raw ? ((device const float *) gdt + (ulong) i21 * (ulong) G) : g_ptr;
             FOR_UNROLL (short j = 0; j < NSG; j++) {
                 const short is = tx*NSG + j;
-                ls[j] *= exp(g_ptr[is]);
+                float gv = g_ptr[is];
+                if (FC_gated_delta_net_raw) {
+                    const float x = gv + dt_h[is];
+                    gv = args.raw_mode ? ((1.0f / (1.0f + exp(x * g_a))) * args.raw_lb) : (g_a * gdn_softplus(x));
+                }
+                ls[j] *= exp(gv);
 
                 s_k += ls[j]*k_ptr[is];
             }
@@ -343,8 +349,11 @@ kernel void kernel_gated_delta_net_lpr(
     const uint state_size_per_snap = S_v * S_v * args.ne21 * args.ne23;
     const uint state_out_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
 
-    const float g_dt = FC_gated_delta_net_raw ? ((device const float *) gdt)[i21] : 0.0f;
-    const float g_a  = FC_gated_delta_net_raw ? ((device const float *) ga)[i21]  : 0.0f;
+    const float g_dt = (FC_gated_delta_net_raw && G == 1) ? ((device const float *) gdt)[i21] : 0.0f;
+    const float g_a  = FC_gated_delta_net_raw ? ((device const float *) ga)[i21] : 0.0f;
+    device const float4 * dt4 = (FC_gated_delta_net_raw && G > 1)
+        ? (device const float4 *) ((device const float *) gdt + (ulong) i21 * (ulong) G) + sub*(EPL/4)
+        : nullptr;
 
     device float4 * ds1 = (device float4 *) (FC_gated_delta_net_fold ?
         (device float *) (sdst + i23*args.sd_nb1) + i21*S_v*S_v + i20*S_v :
@@ -446,7 +455,16 @@ kernel void kernel_gated_delta_net_lpr(
         } else {
             device const float4 * g4 = (device const float4 *) g_ptr + sub*(EPL/4);
             FOR_UNROLL (short j = 0; j < EPL/4; j++) {
-                ls[j] *= exp(g4[j]);
+                float4 gv = g4[j];
+                if (FC_gated_delta_net_raw) {
+                    const float4 x = gv + dt4[j];
+                    if (args.raw_mode) {
+                        gv = (1.0f / (1.0f + exp(x * g_a))) * args.raw_lb;
+                    } else {
+                        gv = float4(g_a * gdn_softplus(x.x), g_a * gdn_softplus(x.y), g_a * gdn_softplus(x.z), g_a * gdn_softplus(x.w));
+                    }
+                }
+                ls[j] *= exp(gv);
                 s_k += dot(ls[j], kv[j]);
             }
         }
@@ -574,8 +592,17 @@ kernel void kernel_gdn_store_pending(
         device const float * sg = (device const float *) (src_g + (ulong) ib*args.nb_g3 + (ulong) t*args.nb_g2 + (ulong) h*args.nb_g1);
         device       float * dg = (device       float *) (dst_g + (ulong) ib*args.nb_dg3 + (ulong) t*args.nb_dg2 + (ulong) h*args.nb_dg1);
         if (args.use_raw) {
-            if (tiitg == 0) {
-                dg[0] = ((device const float *) ga)[h] * gdn_softplus(sg[0] + ((device const float *) gdt)[h]);
+            if (args.g0 == 1) {
+                if (tiitg == 0) {
+                    dg[0] = ((device const float *) ga)[h] * gdn_softplus(sg[0] + ((device const float *) gdt)[h]);
+                }
+            } else {
+                const float a_h = ((device const float *) ga)[h];
+                device const float * dt_h = (device const float *) gdt + (ulong) h * (ulong) args.g0;
+                for (int i = tiitg; i < args.g0; i += nt) {
+                    const float x = sg[i] + dt_h[i];
+                    dg[i] = args.raw_mode ? ((1.0f / (1.0f + exp(x * a_h))) * args.raw_lb) : (a_h * gdn_softplus(x));
+                }
             }
         } else {
             for (int i = tiitg; i < args.g0; i += nt) {
@@ -630,10 +657,13 @@ kernel void kernel_gated_delta_net_chunk_prep(
         device       char * dst,
         threadgroup  float * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
+        uint3  tpg  [[threadgroups_per_grid]],
         ushort tiitg[[thread_index_in_threadgroup]]) {
-    const int hq = (int) tgpig.x;
-    const int c  = (int) tgpig.y;
-    const int ib = (int) tgpig.z;
+    const int h0     = (int) tgpig.x;
+    const int h_step = (int) tpg.x;
+    const int hq     = h0 % args.Hq;
+    const int c      = (int) tgpig.y;
+    const int ib     = (int) tgpig.z;
 
     const int t0 = c * 64;
     const short nt = (short) min(64, args.T - t0);
@@ -698,7 +728,7 @@ kernel void kernel_gated_delta_net_chunk_prep(
     const short w_r0 = tr * 4;
     const short w_c0 = tc * 4;
 
-    for (int h = hq; h < args.H; h += args.Hq) {
+    for (int h = h0; h < args.H; h += h_step) {
         device const char * g_base = g + (ulong) ib * args.nb33 + (ulong) h * args.nb31;
         device const char * b_base = b + (ulong) ib * args.nb43 + (ulong) h * args.nb41;
         device const char * v_base = v + (ulong) ib * args.nb23 + (ulong) h * args.nb21;
@@ -892,6 +922,23 @@ kernel void kernel_gated_delta_net_chunk_prep(
     }
 }
 
+template<short BV> struct gdn_st_io;
+template<> struct gdn_st_io<32> {
+    using vec_t = float4;
+    static inline float get(float4 v, short j) { return v[j]; }
+    static inline void  set(thread float4 & v, short j, float x) { v[j] = x; }
+};
+template<> struct gdn_st_io<16> {
+    using vec_t = float2;
+    static inline float get(float2 v, short j) { return v[j]; }
+    static inline void  set(thread float2 & v, short j, float x) { v[j] = x; }
+};
+template<> struct gdn_st_io<8> {
+    using vec_t = float;
+    static inline float get(float v, short) { return v; }
+    static inline void  set(thread float & v, short, float x) { v = x; }
+};
+
 // Stage 2: inter-chunk state recurrence (the only serial-over-chunks stage).
 // Computes v_new = u - w @ H (overwriting sc.u in-place), writes inter-chunk output
 // o_inter = scale * exp(gc) * (Q @ H) directly to dst, and updates H = exp(g_last)*H + K^T @ (gs * v_new).
@@ -956,13 +1003,16 @@ kernel void kernel_gated_delta_net_chunk_fwd_h_impl(
         ? (device float *) (sdst + (ulong) ib * args.sd_nb1) + (ulong) h * head_stride
         : (device float *) dst + attn_size + ((ulong) ib * (ulong) args.H + (ulong) h) * head_stride;
 
-    using st_vec_t = typename conditional<BV == 32, float4, float2>::type;
-    constexpr short VEC_N = BV / 8; // 4 or 2
+    using st_vec_t = typename gdn_st_io<BV>::vec_t;
+    constexpr short VEC_N = BV / 8; // 4, 2, or 1
 
     st_vec_t hr0 = st_vec_t(0.0f), hr1 = st_vec_t(0.0f), hr2 = st_vec_t(0.0f), hr3 = st_vec_t(0.0f);
     FOR_UNROLL (short j = 0; j < VEC_N; ++j) {
         const float4 sv = float4(*(device const packed_float4 *) (s_head + (ulong) (v0 + tj * VEC_N + j) * 128UL + (ulong) k4_off));
-        hr0[j] = sv.x; hr1[j] = sv.y; hr2[j] = sv.z; hr3[j] = sv.w;
+        gdn_st_io<BV>::set(hr0, j, sv.x);
+        gdn_st_io<BV>::set(hr1, j, sv.y);
+        gdn_st_io<BV>::set(hr2, j, sv.z);
+        gdn_st_io<BV>::set(hr3, j, sv.w);
     }
 
     // replay pending tokens in registers before chunk scan (32-lane sub-warp dot across K=128)
@@ -985,11 +1035,11 @@ kernel void kernel_gated_delta_net_chunk_fwd_h_impl(
 
             st_vec_t sk = kv.x * hr0 + kv.y * hr1 + kv.z * hr2 + kv.w * hr3;
             FOR_UNROLL (short j = 0; j < VEC_N; ++j) {
-                sk[j] = gdn_sum_lpr<32>(sk[j]);
+                gdn_st_io<BV>::set(sk, j, gdn_sum_lpr<32>(gdn_st_io<BV>::get(sk, j)));
             }
-            st_vec_t vt;
+            st_vec_t vt = st_vec_t(0.0f);
             FOR_UNROLL (short j = 0; j < VEC_N; ++j) {
-                vt[j] = v_t[v0 + tj * VEC_N + j];
+                gdn_st_io<BV>::set(vt, j, v_t[v0 + tj * VEC_N + j]);
             }
             const st_vec_t d = (vt - sk) * beta_t;
             hr0 += kv.x * d; hr1 += kv.y * d; hr2 += kv.z * d; hr3 += kv.w * d;
@@ -998,7 +1048,8 @@ kernel void kernel_gated_delta_net_chunk_fwd_h_impl(
         if (args.keep) {
             FOR_UNROLL (short j = 0; j < VEC_N; ++j) {
                 *(device packed_float4 *) (ds_head + (ulong) (v0 + tj * VEC_N + j) * 128UL + (ulong) k4_off) =
-                    packed_float4(hr0[j], hr1[j], hr2[j], hr3[j]);
+                    packed_float4(gdn_st_io<BV>::get(hr0, j), gdn_st_io<BV>::get(hr1, j),
+                                  gdn_st_io<BV>::get(hr2, j), gdn_st_io<BV>::get(hr3, j));
             }
         }
     }
@@ -1147,19 +1198,21 @@ kernel void kernel_gated_delta_net_chunk_fwd_h_impl(
     if (!(FC_gated_delta_net_rep && args.keep)) {
         FOR_UNROLL (short j = 0; j < VEC_N; ++j) {
             *(device packed_float4 *) (ds_head + (ulong) (v0 + tj * VEC_N + j) * 128UL + (ulong) k4_off) =
-                packed_float4(hr0[j], hr1[j], hr2[j], hr3[j]);
+                packed_float4(gdn_st_io<BV>::get(hr0, j), gdn_st_io<BV>::get(hr1, j),
+                              gdn_st_io<BV>::get(hr2, j), gdn_st_io<BV>::get(hr3, j));
         }
     }
 }
 
 typedef decltype(kernel_gated_delta_net_chunk_fwd_h_impl<16>) kernel_gated_delta_net_chunk_fwd_h_t;
 
+template [[host_name("kernel_gated_delta_net_chunk_fwd_h_8")]]  kernel kernel_gated_delta_net_chunk_fwd_h_t kernel_gated_delta_net_chunk_fwd_h_impl<8>;
 template [[host_name("kernel_gated_delta_net_chunk_fwd_h_16")]] kernel kernel_gated_delta_net_chunk_fwd_h_t kernel_gated_delta_net_chunk_fwd_h_impl<16>;
 template [[host_name("kernel_gated_delta_net_chunk_fwd_h_32")]] kernel kernel_gated_delta_net_chunk_fwd_h_t kernel_gated_delta_net_chunk_fwd_h_impl<32>;
 
 // Stage 3: intra-chunk output accumulation O += tril(scale * exp(gc_r - gc_s) * (Q @ K^T)) @ v_new.
 // 100% parallel across all (chunk, K-head, seq); shares Q @ K^T across all G = H / Hq V-heads.
-// Grid: (Hq, NT, B), block: 256, LDS: 30,336 B (<= 32 KiB for 2 WGs/CU on Vega 20).
+// Grid: (Hq or H, NT, B), block: 256, LDS: 30,336 B (<= 32 KiB for 2 WGs/CU on Vega 20).
 kernel void kernel_gated_delta_net_chunk_fwd_o(
         constant ggml_metal_kargs_gated_delta_net_chunk & args,
         device const char * q,
@@ -1167,10 +1220,13 @@ kernel void kernel_gated_delta_net_chunk_fwd_o(
         device       char * dst,
         threadgroup  float * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
+        uint3  tpg  [[threadgroups_per_grid]],
         ushort tiitg[[thread_index_in_threadgroup]]) {
-    const int hq = (int) tgpig.x;
-    const int c  = (int) tgpig.y;
-    const int ib = (int) tgpig.z;
+    const int h0     = (int) tgpig.x;
+    const int h_step = (int) tpg.x;
+    const int hq     = h0 % args.Hq;
+    const int c      = (int) tgpig.y;
+    const int ib     = (int) tgpig.z;
 
     const int t0 = c * 64;
     const short nt = (short) min(64, args.T - t0);
@@ -1242,7 +1298,7 @@ kernel void kernel_gated_delta_net_chunk_fwd_o(
     const short tc  = tiitg & 15;
     const short or0 = tr * 4;
 
-    for (int h = hq; h < args.H; h += args.Hq) {
+    for (int h = h0; h < args.H; h += h_step) {
         const ulong bhc = ((ulong) ib * (ulong) args.H + (ulong) h) * (ulong) args.NT + (ulong) c;
         if (tiitg < 64) {
             gc_s[tiitg] = sc.gc[bhc * 64UL + tiitg];

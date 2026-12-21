@@ -135,6 +135,7 @@ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
     ggml_tensor * conv_out    = ggml_ssm_conv(ctx0, conv_x, conv_weight);
     conv_out = ggml_reshape_2d(ctx0, conv_out, d_inner, n_tokens);
     conv_out = ggml_silu(ctx0, conv_out);
+    ggml_build_forward_expand(gf, conv_out);
 
     return ggml_reshape_4d(ctx0, conv_out, head_dim, n_heads, n_seq_tokens, n_seqs);
 }

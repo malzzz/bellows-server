@@ -120,10 +120,15 @@ typedef struct ggml_metal_gdn_plan {
     const struct ggml_tensor * raw_add;
     const struct ggml_tensor * raw_sp;
     const struct ggml_tensor * raw_mul;
+    const struct ggml_tensor * raw_sc1;
+    const struct ggml_tensor * raw_gsig;
+    const struct ggml_tensor * raw_sc2;
     const struct ggml_tensor * raw_alpha;
     const struct ggml_tensor * raw_beta;
     const struct ggml_tensor * raw_dt;
     const struct ggml_tensor * raw_a;
+    float                      raw_lb;
+    int                        raw_mode; // 0: a * softplus(x + dt), 1: raw_lb / (1 + exp((x + dt) * a))
     bool                       use_raw_fuse;
 
     int                        last_idx;
