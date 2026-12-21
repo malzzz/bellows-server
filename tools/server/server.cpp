@@ -603,6 +603,15 @@ static bool server_setup_features(
         SRV_WRN("%s", "security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)\n");
     }
 
+    if (!params.chat_input_special) {
+        // the legacy template engine does not mark user input
+        if (!params.use_jinja) {
+            SRV_ERR("%s", "--no-chat-input-special is not compatible with --no-jinja\n");
+            return false;
+        }
+        SRV_WRN("%s", "--no-chat-input-special is experimental and not a security feature, do not rely on it to prevent prompt injection\n");
+    }
+
     // tools can run shell commands: do not expose them to the network without auth
     const bool tools_enabled = !params.server_tools.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty() || params.ui_mcp_proxy;
     const bool loopback_only = std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & h) {
@@ -1107,6 +1116,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
         llama_backend_free();
     };
 
+    // set before the model loads: a stop request during loading makes start_loop() return at once
+    shutdown_handler = [&](int) {
+        sse_stopping.store(true);
+        mcp_mgr.shutdown();
+        // this will unblock start_loop()
+        ctx_server.terminate();
+    };
+
     // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
     if (!ctx_http.start()) {
         clean_up();
@@ -1185,13 +1202,6 @@ static int server_run_instance(common_params & params, server_role & role, commo
         }
         notify_status(SERVER_MODEL_STATUS_LOADED, data);
     }
-
-    shutdown_handler = [&](int) {
-        sse_stopping.store(true);
-        mcp_mgr.shutdown();
-        // this will unblock start_loop()
-        ctx_server.terminate();
-    };
 
     server_signal_handlers sig_handlers;
     if (opts.install_signal_handlers) {

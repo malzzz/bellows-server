@@ -2496,7 +2496,7 @@ static void test_required_tool_choice_grammar() {
         GGML_ASSERT(!params.grammar_lazy);
         auto matches = [&](const std::string & text) {
             auto grammar = build_grammar(params.grammar);
-            return match_string_detailed(text, grammar.get()).success;
+            return match_string_detailed(fake_tokenize({}, text), grammar.get()).success;
         };
 
         const std::string head = params.generation_prompt + (thinking ? "Checking.\n</think>\n\n" : "");
@@ -8698,14 +8698,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         inputs.messages              = { system_msg, message_user };
         inputs.tools                 = { special_function_tool };
         inputs.add_generation_prompt = true;
-        auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
         auto rules  = prompt.find("NEVER respond with empty brackets");
         if (prompt.find("You are a helpful assistant.") == std::string::npos || rules == std::string::npos ||
             rules > prompt.find("Here is a list of functions")) {
             throw std::runtime_error("Llama 4: the answer rules are missing from a system message of the chat's own");
         }
         inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
-        if (common_chat_templates_apply(tmpls.get(), inputs).prompt.find("NEVER respond with empty brackets") != std::string::npos) {
+        if (common_chat_templates_apply(tmpls.get(), inputs).prompt.str().find("NEVER respond with empty brackets") != std::string::npos) {
             throw std::runtime_error("Llama 4: the answer rules were added with tools turned off");
         }
     }
