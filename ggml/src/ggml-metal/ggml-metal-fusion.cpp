@@ -1076,6 +1076,7 @@ static bool ggml_metal_fusion_check_l2_norm_scale(
         }
         tau = tm->src[0] == sc ? tm->src[1] : tm->src[0];
         if (!tau || tau->type != GGML_TYPE_F32 || tau->ne[0] != 1 ||
+            tau->ne[1] <= 0 || tau->ne[2] <= 0 || tau->ne[3] <= 0 ||
             sc->ne[1] % tau->ne[1] != 0 || sc->ne[2] % tau->ne[2] != 0 || sc->ne[3] % tau->ne[3] != 0) {
             return false;
         }
@@ -2981,7 +2982,8 @@ static bool ggml_metal_fusion_check_rms_norm_mul_rope(
         rn->type != GGML_TYPE_F32 || mw->type != GGML_TYPE_F32 || rp->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(w) || !ggml_is_contiguous_rows(rp) ||
         !ggml_are_same_shape(x, rn) || !ggml_are_same_shape(x, mw) || !ggml_are_same_shape(x, rp) ||
-        w->ne[0] != x->ne[0] || x->ne[1] % w->ne[1] != 0 || x->ne[2] % w->ne[2] != 0 || x->ne[3] % w->ne[3] != 0) {
+        w->ne[0] != x->ne[0] || w->ne[1] <= 0 || w->ne[2] <= 0 || w->ne[3] <= 0 ||
+        x->ne[1] % w->ne[1] != 0 || x->ne[2] % w->ne[2] != 0 || x->ne[3] % w->ne[3] != 0) {
         return false;
     }
 
@@ -3013,7 +3015,7 @@ static bool ggml_metal_fusion_check_rms_norm_mul_rope(
             return false;
         }
     }
-    if (rp->src[1]->ne[0] < x->ne[2] || (rp->src[1]->ne[0] % x->ne[2]) != 0) {
+    if (x->ne[2] <= 0 || rp->src[1]->ne[0] < x->ne[2] || (rp->src[1]->ne[0] % x->ne[2]) != 0) {
         return false;
     }
     if (rp->src[2] && (rp->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous(rp->src[2]) || rp->src[2]->ne[0] < n_dims / 2)) {
@@ -3157,7 +3159,8 @@ static bool ggml_metal_fusion_check_hc_post_norm_mul(
         !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(res) || !ggml_is_contiguous_rows(hc) ||
         !ggml_is_contiguous_rows(mw) || !ggml_is_contiguous_rows(w) ||
         !ggml_are_same_shape(hc, rn) || !ggml_are_same_shape(hc, mw) ||
-        w->ne[0] != x->ne[0] || 4 % w->ne[1] != 0 || x->ne[1] % w->ne[2] != 0 || w->ne[3] != 1) {
+        w->ne[0] != x->ne[0] || w->ne[1] <= 0 || w->ne[2] <= 0 ||
+        4 % w->ne[1] != 0 || x->ne[1] % w->ne[2] != 0 || w->ne[3] != 1) {
         return false;
     }
 
@@ -3833,7 +3836,8 @@ static bool ggml_metal_fusion_check_norm_mul_gated(
         x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 ||
         x->nb[0] != sizeof(float) || w->nb[0] != sizeof(float) || z->nb[0] != sizeof(float) || out->nb[0] != sizeof(float) ||
         !ggml_are_same_shape(x, out) || !ggml_are_same_shape(z, out) ||
-        w->ne[0] != x->ne[0] || x->ne[1] % w->ne[1] != 0 || x->ne[2] % w->ne[2] != 0 || x->ne[3] % w->ne[3] != 0) {
+        w->ne[0] != x->ne[0] || w->ne[1] <= 0 || w->ne[2] <= 0 || w->ne[3] <= 0 ||
+        x->ne[1] % w->ne[1] != 0 || x->ne[2] % w->ne[2] != 0 || x->ne[3] % w->ne[3] != 0) {
         return false;
     }
 
