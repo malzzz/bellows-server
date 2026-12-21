@@ -13,6 +13,19 @@ Standalone CLI and HTTP inference server fork of [llama.cpp](https://github.com/
 
 Measured on Intel Mac Pro (`MacPro7,1`), 16-core Xeon W, 176 GiB RAM, dual AMD Radeon Pro Vega II Duo (4x `gfx906` dies, 32 GiB HBM2 each = 128 GiB total), macOS Metal wave64 (`-ngl 99 -fa 1`).
 
+### Upstream Backport U2: Multi-Slot Unified KV Sizing, Strided Attention Gates, & Speculative Fixes (1-Die & 4-Die Vega II Duo)
+
+Measured on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -sm tensor -ngl 99 -fa 1`) and 1-die GPU 3 (`GGML_METAL_DEVICE_INDEX=3 -ngl 99 -fa 1`). Backports stream-sized k-pool graph reservation (`#34964`), strided 3D attention-gate sigmoid (`#35118`, keeping Metal 2-op `UNARY_MUL` fusion), last-layer crop before `wo` (`#34046`), `qwen4exp` DFlash2 `attn_input` tap (`#33695`/`#34791`), `n_embd_nextn` embedding separation (`#34462`), `dspark` single-block anchor view (`#34357`), `spark2-5` `GELU_ERF` + DFlash `fc_norm`/head-gate (`#34316`), `qwen35moe` fused QKV+gate/beta+alpha (`#35001`), and a zero-slice Meta TP4 `SIGFPE` fix across Metal fusion broadcast-modulo checkers:
+
+| Model & Configuration | Metric | Baseline / Reference | Post-U2 | Result |
+|---|---|---:|---:|---:|
+| `Qwen4-35B-A3B` TP4 (`-c 1048576 --kv-unified -ctk/-ctv q8_0`) | Compute buffer (`-np 4` vs `-np 1`) | scales `4x` w/ `-np 4` | **`2,875.82 MiB` GPU / `1,128.51 MiB` CPU** (`2,875.85` @ `-np 1`) | **flat across slots (eliminates `4x` reserve)** |
+| `Qwen3.8-27B` (`qwen35`, 1-die GPU 3) | `pp512` / `tg64` (`d=0`) | `176.16` / `25.26 t/s` (C5) | **`178.00 +/- 0.57`** / **`25.63 +/- 0.13 t/s`** | **`+1.04%` / `+1.46%`** |
+| `Qwen3.8-27B` + `DFlash2 BF16` (1-die GPU 3, `--temp 0`) | Server AR -> `draft-dflash2` (`64/64` exact) | `25.84 t/s` AR | **`33.72 t/s`** (`84.9%` acc, `0/0` reallocs) | **`+30.5%`** |
+| `Qwen4-35B-A3B` `Q4_K_M` TP4 | `pp512` / `tg64` / `--embedding` | `1,191.4` / `54.28 t/s` / OOB abort | **`1,191.17 +/- 7.17`** / **`54.36 +/- 1.00 t/s`** / PASS | **parity + embedding fixed (`64/64` AR==MTP3)** |
+| `Qwen3.8-Flash-Next` (`IQ4_XS`, 177B) TP4 | `pp512` / `tg64` (warm) | `704.51` / `36.44 t/s` (C5) | **`702.16 +/- 2.06`** / **`35.94 +/- 0.50 t/s`** | **parity** |
+| `Inkling-2-Small` (`IQ1_S`) TP4 (`-ub 256 -np 1`) | Server AR -> `DSpark Q8_0` (`#34357`) | `29.82 t/s` AR | **`34.01 t/s`** (`81.5%` acc) | **`+14.1%`** |
+
 ### C5: Recurrent & SSM Kernel Fusion (`Mamba2`, `KDA`, `GDN`, 1-Die & 4-Die Vega II Duo)
 
 Measured on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -sm tensor -ngl 99 -fa 1`) and 1-die GPU 3 (`GGML_METAL_DEVICE_INDEX=3 -ngl 99 -fa 1`). Combines full Mamba2 SSM fusion (`CONVOLVE_SILU_DEC` with bias/rollback, `SSM_CONV_BIAS_SILU`, wave64 `lpr16` decode + chunk-64 SSD prefill `SSM_SCAN` with fused `dt`, state fold, and `y + x*D + swiglu_split`), `GLM-5.3` KDA graph/fusion fixes (`3-way` QKV/gate `MUL_MAT_MULTI`, `CONVOLVE_SILU_REPLAY`, 1-SG `d=128` `NORM_MUL_GATED`, and `T <= 16` KDA vector raw gate + `store_pending`), and GDN 3-kernel chunk-64 upgrades (`min_t=512` for `H < 24`, `BV=8` `chunk_fwd_h_8`, `split_h` dispatch, 3-op `NORM_MUL_SWIGLU`, and `conv_output_silu` expand-before-`build_rs`):

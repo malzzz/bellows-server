@@ -233,8 +233,16 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
         return ggml_get_rows(ctx0, tok_embd, inp_tokens);
     }
 
-    ggml_tensor * anchors = ggml_view_2d(ctx0, inp_tokens, 1, n_blocks, (size_t) block_drafts * inp_tokens->nb[0], 0);
-    anchors = ggml_get_rows(ctx0, tok_embd, ggml_cont_1d(ctx0, anchors, n_blocks));
+    ggml_tensor * cur = nullptr;
+    if (n_blocks == 1) {
+        // single draft block: avoid ggml_cont_1d and only look up the anchor token
+        ggml_tensor * anchors = ggml_get_rows(ctx0, tok_embd, ggml_view_1d(ctx0, inp_tokens, 1, 0));
+        cur = ggml_reshape_3d(ctx0, anchors, n_embd, 1, 1);
+    } else {
+        // multiple draft blocks: look up the whole block and view the anchor rows without ggml_cont_1d
+        ggml_tensor * embd = ggml_get_rows(ctx0, tok_embd, inp_tokens);
+        cur = ggml_view_3d(ctx0, embd, n_embd, 1, n_blocks, embd->nb[1], (size_t) block_drafts * embd->nb[1], 0);
+    }
     ggml_tensor * tok_norm = model.tok_norm;
     if (!tok_norm && tok_embd != model.tok_embd && g.cparams.ctx_other != nullptr) {
         tok_norm = llama_get_model(g.cparams.ctx_other)->tok_norm;
@@ -246,10 +254,8 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
         }
     }
     if (tok_norm) {
-        anchors = g.build_norm(anchors, tok_norm, nullptr, LLM_NORM_RMS, -1);
+        cur = g.build_norm(cur, tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
-
-    ggml_tensor * cur = ggml_reshape_3d(ctx0, anchors, n_embd, 1, n_blocks);
     if (block_drafts > 1) {
         ggml_tensor * masks = nullptr;
         if (model.dspark_mask_embd->ne[1] == 1) {
