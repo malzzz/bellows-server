@@ -51,6 +51,23 @@ Measured on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -sm tensor -ngl 99 -fa 1`) com
 
 *\*`GLM-5.3-Flash` baseline TP4 prefill required `TOSH_FA_AMD_PREFILL_DECOMPOSED_DISABLE=1` before Wave 1 fixed `ggml-backend-meta.cpp:784`. `MiniMax-M3.1` (`125.7 GiB`) runs all-GPU at `d=0`, with `-ot 'blk\.59\.ffn_.*_exps\.weight=CPU'` at `c=4K` and `-ot 'blk\.(58|59)\.ffn_.*_exps\.weight=CPU'` at `c=16K` to stay within 32 GiB/die; `Inkling-2-Small` TP4 + `dspark-Q8_0` uses `-ub 256 -np 1`. Full optimization details and regression records live in [docs/optimization-matrix.md](docs/optimization-matrix.md).*
 
+### Sparse-Attention Selection Elision & Fused `TOP_K_MASK` (C3, 4-Die Vega II Duo)
+
+Paired alternating medians (`3` pairs, forced reference via `TOSH_MSA_EAGER=1` / `TOSH_GLM5_DSA_EAGER=1`, 100% greedy token parity across all enabled default paths; `0.0` logprob diff on `MiniMax` batch/fused and byte-exact masks on `GLM-5.3`) on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -sm tensor -ngl 99 -fa 1`; identical placement, offload, context, and KV types within every pair):
+
+| Model & Mode | Workload | Forced Ref (`EAGER=1`) | C3 Default Enabled | Delta |
+|---|---|---:|---:|---:|
+| `MiniMax-M3.1-Flash` TP4 (`-ot blk.59`, `Q8_0` KV) | `pp512 @ d=0 / d=1536` | `252.6` / `233.9 t/s` | **`265.0` / `255.9 t/s`** | **`+4.9%` / `+9.4%`** |
+| `MiniMax-M3.1-Flash` TP4 (`-ot blk.(58\|59)`, above bound) | `pp512 @ d=4096` (fused `TOP_K_MASK`) | `108.5 t/s` | **`161.8 t/s`** (`161.8 - 194.0`) | **`+49.2%`** |
+| `MiniMax-M3.1-Flash` TP4 + `dspark-Q8_0` (`blk=7`, `-ot blk.(56..59)`) | Server short (`512`) / near (`1536`) wall `tg` | `18.83` / `22.96 t/s` | **`23.59` / `30.55 t/s`** | **`+25.3%` / `+33.1%`** |
+| `MiniMax-M3.1-Flash` `-sm layer --fit on` (`Q8_0` KV) | Server AR `pp512` / `pp1536` (TTFT) | `69.2` / `70.7 t/s` | **`73.6` / `75.3 t/s`** (`-6.1%` TTFT) | **`+6.4%` / `+6.6%`** |
+| `GLM-5.3-Flash` TP4 (`F16` KV, `11` trunk + `1` MTP DSA) | `pp512 @ d=0 / d=1536` | `335.6` / `307.5 t/s` | **`339.3` / `315.5 t/s`** | **`+1.1%` / `+2.6%`** |
+| `GLM-5.3-Flash` TP4 (`F16` KV) | `tg64 @ d=0 / d=1536` (`d=4096` control) | `31.53` / `30.48` (`30.25`) `t/s` | **`32.59` / `31.61`** (`30.14`) `t/s` | **`+3.4%` / `+3.7%`** (`-0.4%`) |
+| `GLM-5.3-Flash` TP4 default server (`-ctxcp` enabled) | AR `s512` / `n1536` / multi-turn restore `tg` | `31.35` / `31.08` / `31.08 t/s` | **`32.48` / `32.28` / `32.21 t/s`** | **`+3.6%` / `+3.9%` / `+3.6%`** |
+| `GLM-5.3-Flash` TP4 Native `MTP3` (`--spec-type draft-mtp`) | Short (`512`) / near (`1536`) wall `tg` | `39.34` / `30.17 t/s` | **`41.06` / `31.60 t/s`** | **`+4.4%` / `+4.7%`** |
+
+*Note: `MiniMax-M3.1` single-token decode below 2,048 (`TOSH_MSA_SKIP_DECODE=1`) achieves `13.7 -> 24.5 t/s` (`+78.4%`) and `12.8 -> 23.4 t/s` (`+82.8%`) and is bit-exact against `--kv-unified` dense FA, but is kept OFF by default because replacing the reference `Q8_0 -> F32 -> F16` top-k gather with direct `Q8_0` FA changes reduction order and can flip tight greedy tie-breaks.*
+
 ### DeepSeek-V4.1-Flash (`748B` `UD-IQ1_S`, 4-Die Vega II Duo)
 
 Measured on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -ngl 99 -fa 1 -b 512 -ub 256`) with wave64 `v2` `IQ1_S`/`IQ2_XXS` `MUL_MAT_ID`, wave64 `Q5_K` `mul_mv`/`mul_mv_ext`, `FA` `wg32` head-count gate, fused `DSV4_HC_MIX`, automatic multi-die DSpark stage packing, and block-draft ubatch capping (zero manual `-otd` or `--spec-draft-n-ubatch` flags, zero VRAM spill):
