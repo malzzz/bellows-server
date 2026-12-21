@@ -4,7 +4,7 @@ Standalone CLI and HTTP inference server fork of [llama.cpp](https://github.com/
 
 ## Highlights
 
-- **AMD `gfx906` Wave64 Metal Kernels:** Dedicated wave64 decode/verify (`mul_mv` / `mul_mv_ext` / `v2` sub-wave) and tiled prefill kernels for `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_0`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XXS`, `IQ1_S`, `IQ1_M`, `NVFP4` (branchless `e2m1_pk2`), and `BF16`; deterministic `O(T)` MoE scatter/blockmap with Tier-1 `FM=4` streaming (256-thread collaborative LDS loads + sparse density floor), `TM=16` narrow tiles, and cross-projection map caching; fast wave64 Flash Attention with GQA-shared and multi-token packed decode/verify (`fa_dec_w64`), adaptive wave-quantized split-KV (up to 128 splits), wave-uniform mask skipping, and native indexed relative-position bias (`bias_idxs`); Gated Delta Net (fused `rs_replay` and chunk-64 WY prefill); and QSA/DSA/MSA sparse attention with incremental k-pool caching and exact below-bound selection reuse.
+- **AMD `gfx906` Wave64 Metal Kernels:** Dedicated wave64 decode/verify (`mul_mv` / `mul_mv_ext` / `v2` sub-wave) and tiled prefill kernels for `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_0`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XXS`, `IQ1_S`, `IQ1_M`, `NVFP4` (branchless `e2m1_pk2`), and `BF16`; deterministic `O(T)` MoE scatter/blockmap with Tier-1 `FM=4` streaming (256-thread collaborative LDS loads + sparse density floor), `TM=16` narrow tiles, and cross-projection map caching; fast wave64 Flash Attention with GQA-shared and multi-token packed decode/verify (`fa_dec_w64`), adaptive wave-quantized split-KV (up to 128 splits), wave-uniform mask skipping, and native indexed relative-position bias (`bias_idxs`); Gated Delta Net (fused `rs_replay` and chunk-64 WY prefill); dense/shared-expert `gate+up+GLU`, `RMS_NORM+MUL+ROPE`, architecture glue (`Hy4` `iHC` `DSV4_HC_MIX`, `Qwen4` HC, `Inkling-2` `ATTN_RES_MIX_NORM`/`KV_NORM_STORE`, `Step-3.7` `attn_gate`); and QSA/DSA/MSA sparse attention with incremental k-pool caching, exact below-bound selection reuse, hoisted 60-layer MSA views, direct-`Q8_0` sparse decode FA, wave64 `MSA_BLOCK_SCORE`, and coalesced `TOP_K_MASK`.
 - **4-Die Vega II Duo Tensor Parallelism (`TP4`):** Topology-aware hierarchical collectives across bridged Infinity Fabric pairs + PCIe 3.0 x16, F16 peer partials, auto-F16 one-shot reductions, fused peer publish, deferred wait overlap, sharded TP4 top-k/argmax sampling, and full TP4 support across `qwen4exp`, `glm5-next`, `step35`, `hy_v4_flash`, `inkling2`, `minimax-m3`, and `nemotron_h_moe` (Mamba2 SSM + NoPE GQA + Latent MoE).
 - **Speculative Decoding:** Optimized Qwen4/GLM-5.3/Nemotron-3.5 MTP, Inkling2/MiniMax/DeepSeek DSpark (`n_vocab_padded` + unfolded `dspark_hidden_out`), and single-die pinned small block drafters (`LiLiCorr NVFP4`, `<= 4 GiB`) with automatic mirrored target-head unwrapping and draft-length-scaled backoff.
 - **Dynamic MoE:** Includes `tosh-moe` dynamic expert placement and hostcache support (`-DTOSH_ENABLE_DYNAMIC_MOE=ON`).
@@ -12,6 +12,28 @@ Standalone CLI and HTTP inference server fork of [llama.cpp](https://github.com/
 ## Benchmarks
 
 Measured on Intel Mac Pro (`MacPro7,1`), 16-core Xeon W, 176 GiB RAM, dual AMD Radeon Pro Vega II Duo (4x `gfx906` dies, 32 GiB HBM2 each = 128 GiB total), macOS Metal wave64 (`-ngl 99 -fa 1`).
+
+### C6: Dense/Glue Fusions & MiniMax-M3.1 Sparse Decode Overhaul (1-Die & 4-Die Vega II Duo)
+
+Measured on 4x Vega II Duo (`GGML_METAL_DEVICES=4 -sm tensor -ngl 99 -fa 1`) and 1-die GPU 3 (`GGML_METAL_DEVICE_INDEX=3 -ngl 99 -fa 1`). Combines wave64 dense/shared-expert `gate+up+GLU`, `A5` `RMS_NORM+MUL+ROPE` + single-SIMD-group `rms_norm` + `norm` wave64 fixes, architecture glue (`Hy4` `DSV4_HC_MIX` `iHC` `mode=2`, `Qwen4` `HC_POST_NORM_MUL`/`HC_UP_PRE_GATED`, `Inkling-2` strided `control` + `ATTN_RES_MIX_NORM` + `KV_NORM_STORE`, `Step-3.7` 4-way `wqkv_gate` + 3D `attn_gate`), and the `MiniMax-M3.1` MSA decode overhaul (hoisting 60-layer MSA input views to eliminate `960` sync H2D blits/tok and `-216 MiB/die` compute buffer, direct-`Q8_0` sparse decode FA, wave64 `MSA_BLOCK_SCORE`, coalesced `TOP_K_MASK`, and default `TOSH_MSA_SKIP_DECODE=1`):
+
+| Model & Configuration | Metric | Pre-C6 / Paired OFF | Post-C6 ON | Gain |
+|---|---|---:|---:|---:|
+| `MiniMax-M3.1-Flash` TP4 (`Q8_0` KV, all-GPU) | `tg64 @ d=0` | `15.9` (`26.92` post-hoist `EAGER`) `t/s` | **`31.18 +/- 0.02 t/s`** | **`+96.1%` (`1.96x`)** |
+| `MiniMax-M3.1-Flash` TP4 (`Q8_0` KV, `-ot blk.59`) | `tg64 @ d=0` | `13.9` (`21.54` post-hoist `EAGER`) `t/s` | **`25.35 +/- 0.07 t/s`** | **`+82.4%` (`1.82x`)** |
+| `MiniMax-M3.1-Flash` TP4 (`Q8_0` KV, `-ot blk.59`*) | `pp512` / `tg64 @ d=4096` | `161.8` / `12.8 t/s` | **`228.25` / `19.25 t/s`** | **`+41.1%` / `+50.4%`** |
+| `MiniMax-M3.1-Flash` TP4 (`Q8_0` KV, `-ot blk.(58\|59)`) | `tg64 @ d=4096` | `10.76` (`16.85` post-hoist `EAGER`) `t/s` | **`19.00 +/- 0.19 t/s`** | **`+76.6%` (`+12.8%` vs hoist)** |
+| `MiniMax-M3.1-Flash` TP4 (`Q8_0` KV, `-ot blk.(58\|59)`) | `tg64 @ d=16384` | `11.3` (`17.11` post-hoist `EAGER`) `t/s` | **`18.90 +/- 0.20 t/s`** | **`+67.3%` (`-0.5%` 4K->16K)** |
+| `Hy4-flash-Q4_K_M` TP4 | `pp512` (`d=0`) | `351.46` (`360.4` pre-C6) `t/s` | **`523.36 +/- 0.47 t/s`** | **`+48.9%` (`+45.2%` pre-C6)** |
+| `Hy4-flash-Q4_K_M` TP4 | `tg64` (`d=0` / `d=4096`) | `28.25` / `26.44 t/s` | **`29.49` / `27.80 t/s`** | **`+4.4%` / `+5.1%`** |
+| `Qwen4-35B-A3B` `Q4_K_M` (1-die GPU 3) | `pp512` / `tg64` | `827.66` / `78.18 t/s` | **`922.93` / `81.00 t/s`** | **`+11.5%` / `+3.6%`** |
+| `Qwen4-35B-A3B` `Q4_K_M` (4-die TP4) | `pp512` / `tg64` | `1,098.3` / `51.6* t/s` | **`1,174.4` / `54.94 t/s`** | **`+6.9%` / `+6.5%`** |
+| `Step-3.7-Flash-UD-IQ4_NL` TP4 | `tg64` (`d=0`) | `43.7` (`42.86` pre-C6) `t/s` | **`45.99 +/- 0.02 t/s`** | **`+5.2%` (`+7.3%` pre-C6)** |
+| `Inkling-2-Mini-IQ4_NL` / `UD-Q8_K_XL` (1-die `F16` KV) | `tg64` (`d=0`) | `53.59` / `47.00 t/s` | **`54.72` / `48.07 t/s`** | **`+2.1%` / `+2.3%`** |
+| `Inkling-2-Small-IQ1_S` TP4 | `tg64` (`d=0` / `d=16384`) | `29.33` / `29.16 t/s` | **`29.55` / `29.62 t/s`** | **`+0.8%` / `+1.6%`** |
+| `GLM-5.3-Flash-UD-IQ3_XXS` TP4 | `pp512` / `tg64` (`d=0`) | `328.74` / `32.25 t/s` | **`334.89` / `32.29 t/s`** | **`+1.9%` / `0.0%`** |
+
+*\*Hoisting 60-layer MSA input views saves `~216 MiB/die` of compute buffer, allowing `MiniMax-M3.1` `d=4096` (`Q8_0` KV) to fit with 1 CPU MoE layer (`-ot blk.59`) instead of 2. `Qwen4` TP4 `tg64` compares against `51.6 t/s` pre-C6 (`54.59` with HC/dense/norm-rope env disables only, as structural 3D gate + `norm`/`rope` fixes remain active). MoE `gate_up + act` was evaluated (`58/58` tests PASS) and dropped after showing `-0.3%` to `-2.7%` loss from 4096B L1/HBM2 aliasing without offline interleaved weight repacking.*
 
 ### Single-Die and 4-Die TP4 vs. `tosh-v0.89.0` Baseline
 
