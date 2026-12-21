@@ -394,9 +394,11 @@ class Keys:
         ROUTING_BLOCK_COUNT = "{arch}.decision.routing_block_count"
         HEAD_COUNT         = "{arch}.decision.head_count"
         MAX_HEAD_TOKENS    = "{arch}.decision.max_head_tokens"
+        STATE_END_TOKEN_ID = "{arch}.decision.state_end_token_id"
         LABELS             = "{arch}.decision.labels"  # the text of the token read for each option, in order
         TEMPERATURE        = "{arch}.decision.temperature.{name}"  # name: "<type>" or "<type>.<n_opt bucket>"
         SCORE_BIAS         = "{arch}.decision.score_bias.{n}.{i}"  # added to the logit of level i of a score question with n levels
+        CALIBRATION        = "{arch}.decision.calibration.{name}"  # [raw, calibrated, raw, calibrated, ...], the knots of a monotone map
 
     class Tokenizer:
         MODEL                = "tokenizer.ggml.model"
@@ -473,6 +475,7 @@ class Keys:
         IMAGE_SIZE            = "clip.vision.image_size"
         IMAGE_MIN_PIXELS      = "clip.vision.image_min_pixels"
         IMAGE_MAX_PIXELS      = "clip.vision.image_max_pixels"
+        IMAGE_INPUT_MAX_PIXELS = "clip.vision.image_input_max_pixels"  # a larger input image is first downscaled to this many pixels
         PREPROC_MIN_TILES     = "clip.vision.preproc_min_tiles"
         PREPROC_MAX_TILES     = "clip.vision.preproc_max_tiles"
         PREPROC_IMAGE_SIZE    = "clip.vision.preproc_image_size"
@@ -7745,6 +7748,7 @@ class DecisionType:
     H2O_LIGHTNING = "h2o-lightning"  # same as openjev, labels read after an answer prefill
     MINICPM_OCR_JEV = "openbmb-minicpm-ocr-jev"  # class scores of a value head read at the last token, one fixed task
     CLEF_OMNI = "cloudflare-clef-omni"  # same as clef on the Qwen3-Omni thinker, with audio input and no video input
+    NEMOTRON_DECISION = "nvidia-nemotron-decision"  # option logits at a final mask in a bidirectional sequence
 
 
 class VisionProjectorType:

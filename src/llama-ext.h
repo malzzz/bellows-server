@@ -154,12 +154,18 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
 // n_embd_out pooled values, or 1 score for an option span of a decision head
 LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
 
+// max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
+LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
+
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
+
+// Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
+LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
 
 //
 // model/context data extraction

@@ -1025,11 +1025,13 @@ enum common_decision_type {
     COMMON_DECISION_TYPE_LFM3_D1,       // same as lfm2-d1, non-causal, label codes A..Z then AA, AB..
     COMMON_DECISION_TYPE_LFM3_D1_OMNI,  // same as lfm3-d1
     COMMON_DECISION_TYPE_CLEF_OMNI,     // same as clef, with audio input and no video input
+    COMMON_DECISION_TYPE_NEMOTRON_DECISION, // option logits at the final mask of a bidirectional read
     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
 };
 
-// lfm3-d1: max questions packed in one prompt
-#define COMMON_DECISION_LFM3_D1_SET_SIZE 16
+// lfm3-d1: max questions packed in one prompt, and max positions their answers are read at
+#define COMMON_DECISION_LFM3_D1_SET_SIZE    16
+#define COMMON_DECISION_LFM3_D1_MAX_OUTPUTS 256
 
 common_decision_type common_get_decision_type(const struct llama_model * model);
 
