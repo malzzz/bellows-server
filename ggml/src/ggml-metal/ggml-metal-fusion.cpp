@@ -3377,6 +3377,126 @@ static bool ggml_metal_fusion_check_kv_norm_store(
     return true;
 }
 
+// MiniMax MSA block scorer: GET_ROWS(ik_s, psl_s) + MUL_MAT(ikp, iq_p) + ADD(sc, pm_s) + POOL_2D(MAX) + ADD(bs, bias_s)
+static bool ggml_metal_fusion_check_msa_block_score(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    const char * dis = getenv("TOSH_MSA_BLOCK_SCORE_DISABLE");
+    if (dis != nullptr && dis[0] != '\0' && strcmp(dis, "0") != 0) {
+        return false;
+    }
+
+    static const int max_t = []() {
+        const char * s = getenv("TOSH_MSA_BLOCK_SCORE_MAX_T");
+        return s ? atoi(s) : 16;
+    }();
+
+    const ggml_tensor * gr   = nodes[0];
+    const ggml_tensor * mm   = nodes[1];
+    const ggml_tensor * add0 = nodes[2];
+    const ggml_tensor * pool = nodes[3];
+    const ggml_tensor * add1 = nodes[4];
+
+    const ggml_tensor * ik_s  = gr->src[0];
+    const ggml_tensor * psl_s = gr->src[1];
+    if (!ik_s || !psl_s || gr->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (ik_s->type != GGML_TYPE_Q8_0 && ik_s->type != GGML_TYPE_F16 && ik_s->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t D    = ik_s->ne[0];
+    const int64_t n_kv = ik_s->ne[1];
+    if (D <= 0 || D > 256 || n_kv <= 0 || ik_s->ne[2] != 1 || ik_s->ne[3] != 1 ||
+        ik_s->nb[0] != ggml_type_size(ik_s->type)) {
+        return false;
+    }
+    if (ik_s->type == GGML_TYPE_Q8_0 ? (D % 32 != 0) : (D % 4 != 0)) {
+        return false;
+    }
+    if (psl_s->type != GGML_TYPE_I32 || !ggml_is_contiguous(psl_s) ||
+        psl_s->ne[0] <= 0 || psl_s->ne[1] != 1 || psl_s->ne[2] != 1 || psl_s->ne[3] != 1) {
+        return false;
+    }
+    const int64_t n_ps = psl_s->ne[0];
+
+    if (mm->src[0] != gr || mm->type != GGML_TYPE_F32 ||
+        ggml_get_src_scale(mm, 0) != nullptr || ggml_get_src_scale(mm, 1) != nullptr) {
+        return false;
+    }
+    const ggml_tensor * iq_p = mm->src[1];
+    if (!iq_p || iq_p->type != GGML_TYPE_F32 || iq_p->nb[0] != sizeof(float) ||
+        iq_p->ne[0] != D || iq_p->ne[1] <= 0 || iq_p->ne[1] > max_t ||
+        iq_p->ne[2] <= 0 || iq_p->ne[3] != 1) {
+        return false;
+    }
+    const int64_t T  = iq_p->ne[1];
+    const int64_t Hd = iq_p->ne[2];
+
+    if (add0->src[0] != mm || add0->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * pm_s = add0->src[1];
+    if (!pm_s || pm_s->type != GGML_TYPE_F32 || pm_s->nb[0] != sizeof(float) ||
+        pm_s->ne[0] != n_ps || (pm_s->ne[1] != T && pm_s->ne[1] != 1) ||
+        pm_s->ne[2] != 1 || pm_s->ne[3] != 1) {
+        return false;
+    }
+
+    if (pool->src[0] != add0 || pool->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int32_t pool_op = ggml_get_op_params_i32(pool, 0);
+    const int32_t k0      = ggml_get_op_params_i32(pool, 1);
+    const int32_t k1      = ggml_get_op_params_i32(pool, 2);
+    const int32_t s0      = ggml_get_op_params_i32(pool, 3);
+    const int32_t s1      = ggml_get_op_params_i32(pool, 4);
+    const int32_t p0      = ggml_get_op_params_i32(pool, 5);
+    const int32_t p1      = ggml_get_op_params_i32(pool, 6);
+    if (pool_op != GGML_OP_POOL_MAX || k0 <= 0 || k1 != 1 || s0 != k0 || s1 != 1 || p0 != 0 || p1 != 0) {
+        return false;
+    }
+    if (pool->ne[0] <= 0 || pool->ne[0] * k0 != n_ps || pool->ne[1] != T || pool->ne[2] != Hd || pool->ne[3] != 1) {
+        return false;
+    }
+    const int64_t nblk = pool->ne[0];
+
+    if (add1->src[0] != pool || add1->type != GGML_TYPE_F32 || add1->nb[0] != sizeof(float) ||
+        add1->ne[0] != nblk || add1->ne[1] != T || add1->ne[2] != Hd || add1->ne[3] != 1) {
+        return false;
+    }
+    const ggml_tensor * bias_s = add1->src[1];
+    if (!bias_s || bias_s->type != GGML_TYPE_F32 || bias_s->nb[0] != sizeof(float) ||
+        bias_s->ne[0] != nblk || (bias_s->ne[1] != T && bias_s->ne[1] != 1) ||
+        bias_s->ne[2] != 1 || bias_s->ne[3] != 1) {
+        return false;
+    }
+
+    const int out_idx = node_idxs[idx + 4];
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 5, fusion->ops.data(), &out_idx, 1)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        const ggml_metal_buffer_id bid_ik = ggml_metal_fusion_buffer_id(ik_s);
+        const size_t align_req = ik_s->type == GGML_TYPE_F32 ? 16 : (ik_s->type == GGML_TYPE_F16 ? 8 : 2);
+        if (!bid_ik.metal || (bid_ik.offs % align_req) != 0 || (n_kv > 1 && (ik_s->nb[1] % align_req) != 0)) {
+            return false;
+        }
+        if (ggml_metal_fusion_overlap(add1, ik_s)  || ggml_metal_fusion_overlap(add1, psl_s) ||
+            ggml_metal_fusion_overlap(add1, iq_p)  || ggml_metal_fusion_overlap(add1, pm_s)  ||
+            ggml_metal_fusion_overlap(add1, bias_s)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static bool ggml_metal_fusion_check_norm_mul_gated(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -4076,6 +4196,7 @@ static const std::vector<ggml_op> ops_l2_norm_scale_mul     = { GGML_OP_L2_NORM,
 static const std::vector<ggml_op> ops_mul_l2_norm_scale_mul = { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_l2_scale_set_rows     = { GGML_OP_L2_NORM, GGML_OP_SCALE, GGML_OP_SET_ROWS };
 static const std::vector<ggml_op> ops_rms_set_rows          = { GGML_OP_RMS_NORM, GGML_OP_SET_ROWS };
+static const std::vector<ggml_op> ops_msa_block_score       = { GGML_OP_GET_ROWS, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_POOL_2D, GGML_OP_ADD };
 
 static const std::vector<ggml_op> ops_control = {
     GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB,
@@ -4307,6 +4428,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_KPOOL_UPDATE,   ops_kpool_update_8, {}, true, ggml_metal_fusion_check_kpool_update   },
     { GGML_METAL_FUSION_KPOOL_UPDATE,   ops_kpool_update_4, {}, true, ggml_metal_fusion_check_kpool_update   },
     { GGML_METAL_FUSION_KPOOL_UPDATE,    ops_kpool_update_2,  {}, true, ggml_metal_fusion_check_kpool_update    },
+    { GGML_METAL_FUSION_MSA_BLOCK_SCORE, ops_msa_block_score, {}, true, ggml_metal_fusion_check_msa_block_score },
 
     { GGML_METAL_FUSION_DENSE_GATE_UP_ACT, ops_dense_gu_glu,      {}, true, ggml_metal_fusion_check_dense_gu_act },
     { GGML_METAL_FUSION_RMS_NORM_MUL_ROPE, ops_rms_norm_mul_rope, {}, true, ggml_metal_fusion_check_rms_norm_mul_rope },

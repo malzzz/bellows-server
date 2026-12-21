@@ -1302,6 +1302,85 @@ static void run_minimax_suite(
             GGML_ASSERT(err <= 1e-10);
             printf("  [PASS] M3b interior-gap/dup-pos-above/fused-switch/ctx-shift: nmse=%.2e\n", err);
         }
+
+        // (c) Above-budget fused decode + sparse fa_dec_w64 (Gp=4, n_ctx=512 > 256, blk=32, topk=4 -> cap=128)
+        //     Exercises TOP_K_MASK on decode, n_kv_max=128 compaction, and MSA_BLOCK_SCORE on F16 and Q8_0 KV.
+        {
+            const uint32_t n_layer_fd = 2;
+            const uint32_t n_head_fd  = 16;
+            const uint32_t n_hkv_fd   = 4;
+            gguf_context_ptr gctx_fd  = make_minimax_gguf(512, n_layer_fd, n_head_fd, n_hkv_fd, 32, 4, 1);
+            llama_model_ptr  model_fd = load_fixture(gctx_fd.get(), devs, sm);
+            const uint32_t   nv_fd    = llama_vocab_n_tokens(llama_model_get_vocab(model_fd.get()));
+
+            for (ggml_type kv_t : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+                auto run_fd = [&](bool eager, bool block_score_off, int ns_test, int & dec_tkm_ops) {
+                    env_override e1("TOSH_MSA_EAGER", eager ? "1" : "0");
+                    env_override e2("TOSH_MSA_SKIP_BATCH", "1");
+                    env_override e3("TOSH_MSA_SKIP_DECODE", "1");
+                    env_override e4("TOSH_MSA_FUSED_MASK", "1");
+                    env_override e5("TOSH_MSA_FUSED_DECODE", "1");
+                    env_override e6("TOSH_MSA_BLOCK_SCORE_DISABLE", block_score_off ? "1" : nullptr);
+                    eval_capture cap;
+                    cap.record_bytes = false;
+                    auto ctx = make_ctx(model_fd.get(), 512, 256, 256, ns_test, false, 0,
+                            LLAMA_FLASH_ATTN_TYPE_ENABLED, &cap, LLAMA_CONTEXT_TYPE_DEFAULT, false, kv_t);
+                    std::vector<float> out;
+                    // Prefill 160 tokens per stream (above bound 128)
+                    for (int s = 0; s < ns_test; ++s) {
+                        common_batch b(ctx.get());
+                        for (int p = 0; p < 160; ++p) b.add((p * 7 + s * 3 + 1) % nv_fd, p, s, false);
+                        GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+                    }
+                    // 3 single-token decode steps (pos 160, 161, 162)
+                    dec_tkm_ops = 0;
+                    for (int step = 0; step < 3; ++step) {
+                        cap.reset();
+                        common_batch b(ctx.get());
+                        for (int s = 0; s < ns_test; ++s) {
+                            b.add((160 + step * 5 + s * 11) % nv_fd, 160 + step, s, true);
+                        }
+                        GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+                        dec_tkm_ops += cap.cnt_top_k_mask_op;
+                        for (int s = 0; s < ns_test; ++s) {
+                            const float * lg = llama_get_logits_ith(ctx.get(), s);
+                            out.insert(out.end(), lg, lg + nv_fd);
+                        }
+                    }
+                    // 4-token speculative verify batch (pos 163..166)
+                    {
+                        common_batch b(ctx.get());
+                        for (int s = 0; s < ns_test; ++s) {
+                            for (int k = 0; k < 4; ++k) {
+                                b.add((180 + k * 7 + s * 13) % nv_fd, 163 + k, s, true);
+                            }
+                        }
+                        GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+                        for (int i = 0; i < 4 * ns_test; ++i) {
+                            const float * lg = llama_get_logits_ith(ctx.get(), i);
+                            out.insert(out.end(), lg, lg + nv_fd);
+                        }
+                    }
+                    return out;
+                };
+
+                for (int ns_test : { 1, 2 }) {
+                    int tkm_on = 0, tkm_nobs = 0, tkm_ref = 0;
+                    auto lg_on   = run_fd(false, false, ns_test, tkm_on);
+                    auto lg_nobs = run_fd(false, true,  ns_test, tkm_nobs);
+                    auto lg_ref  = run_fd(true,  true,  ns_test, tkm_ref);
+                    GGML_ASSERT(tkm_on == (int) n_layer_fd * ns_test * 3);
+                    GGML_ASSERT(tkm_ref == 0);
+                    const double err_ref  = calc_nmse(lg_ref, lg_on);
+                    const double err_nobs = calc_nmse(lg_nobs, lg_on);
+                    const double tol_ref  = (kv_t == GGML_TYPE_Q8_0) ? 1e-4 : 1e-5;
+                    GGML_ASSERT(err_ref  <= tol_ref);
+                    GGML_ASSERT(err_nobs <= 1e-10);
+                    printf("  [PASS] M3c fused-decode+sparse-fa (%s, ns=%d): vs_eager=%.2e vs_unfused_bs=%.2e tkm=%d\n",
+                            ggml_type_name(kv_t), ns_test, err_ref, err_nobs, tkm_on);
+                }
+            }
+        }
     }
 }
 

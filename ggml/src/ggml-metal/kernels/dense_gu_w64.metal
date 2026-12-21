@@ -1041,3 +1041,122 @@ kernel void kernel_hc_up_pre_gated_bf16e_w64(
     alignas(16) threadgroup float lo_act[1024];
     hc_up_dense_impl<bf16e4>(args, w_up, src_lo, src_xn, dst, tgpig, tiisg, lo_act);
 }
+
+// --- MiniMax MSA fused block scorer: GET_ROWS + MUL_MAT + ADD(pm) + POOL_2D(MAX) + ADD(bias) ---
+// 1 wave64 per (block, token, head): 16 subwaves of 4 lanes score positions in parallel.
+
+template<int KTYPE> // 0=f32, 1=f16, 2=q8_0
+static inline void msa_block_score_impl(
+        constant ggml_metal_kargs_msa_block_score & args,
+        device const char    * ik,
+        device const int32_t * psl,
+        device const char    * iq,
+        device const char    * pm_src,
+        device const char    * bias_src,
+        device       char    * dst,
+        uint3  tgpig,
+        ushort tiisg,
+        threadgroup float    * sq) {
+    const int b = (int) tgpig.x;
+    const int t = (int) tgpig.y;
+    const int h = (int) tgpig.z;
+    if (b >= args.nblk || t >= args.T || h >= args.Hd) {
+        return;
+    }
+
+    device const float * qptr = (device const float *) (iq + (uint64_t) t * args.nbq1 + (uint64_t) h * args.nbq2);
+    for (int i = (int) tiisg; i < args.D; i += 64) {
+        sq[i] = qptr[i];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const short row_sub = tiisg >> 2;
+    const short lane4   = tiisg & 3;
+
+    device const float * pm_row = (device const float *) (pm_src + (uint64_t) t * args.nbpm1);
+
+    float best = -INFINITY;
+    const int p_base = b * args.blk;
+    const int n4     = args.D >> 2;
+    const int nb_h   = args.D >> 4; // 16-element half-blocks for Q8_0
+
+    for (int j = (int) row_sub; j < args.blk; j += 16) {
+        const int   p  = p_base + j;
+        const float pm = pm_row[p];
+        if (pm > -INFINITY) {
+            const int32_t slot = psl[p];
+            if (slot >= 0 && slot < args.n_kv) {
+                float acc = 0.0f;
+                if (KTYPE == 2) {
+                    device const block_q8_0 * row_k = (device const block_q8_0 *) (ik + (uint64_t) slot * args.nbk1);
+                    for (int hb = (int) lane4; hb < nb_h; hb += 4) {
+                        device const block_q8_0 * bk = row_k + (hb >> 1);
+                        device const int8_t     * qs = bk->qs + ((hb & 1) << 4);
+                        const char4 c0 = as_type<char4>(dense_gu_ld_u32(qs +  0));
+                        const char4 c1 = as_type<char4>(dense_gu_ld_u32(qs +  4));
+                        const char4 c2 = as_type<char4>(dense_gu_ld_u32(qs +  8));
+                        const char4 c3 = as_type<char4>(dense_gu_ld_u32(qs + 12));
+                        threadgroup const float4 * q4 = (threadgroup const float4 *) (sq + (hb << 4));
+                        const float ld = dot(float4(c0), q4[0]) + dot(float4(c1), q4[1]) +
+                                         dot(float4(c2), q4[2]) + dot(float4(c3), q4[3]);
+                        acc += (float) bk->d * ld;
+                    }
+                } else if (KTYPE == 1) {
+                    device const half4 * k4 = (device const half4 *) (ik + (uint64_t) slot * args.nbk1);
+                    threadgroup const float4 * q4 = (threadgroup const float4 *) sq;
+                    for (int c = (int) lane4; c < n4; c += 4) {
+                        acc += dot(float4(k4[c]), q4[c]);
+                    }
+                } else {
+                    device const float4 * k4 = (device const float4 *) (ik + (uint64_t) slot * args.nbk1);
+                    threadgroup const float4 * q4 = (threadgroup const float4 *) sq;
+                    for (int c = (int) lane4; c < n4; c += 4) {
+                        acc += dot(k4[c], q4[c]);
+                    }
+                }
+                acc += simd_shuffle_xor(acc, 2);
+                acc += simd_shuffle_xor(acc, 1);
+                if (lane4 == 0) {
+                    best = max(best, acc + pm);
+                }
+            }
+        }
+    }
+
+    best = simd_max(best);
+    if (tiisg == 0) {
+        device const float * bias_row = (device const float *) (bias_src + (uint64_t) t * args.nbb1);
+        device       float * dst_row  = (device       float *) (dst      + (uint64_t) t * args.nb1 + (uint64_t) h * args.nb2);
+        dst_row[b] = best + bias_row[b];
+    }
+}
+
+[[host_name("kernel_msa_block_score_f32_w64")]]
+kernel void kernel_msa_block_score_f32_w64(
+        constant ggml_metal_kargs_msa_block_score & args,
+        device const char * ik, device const int32_t * psl, device const char * iq,
+        device const char * pm_src, device const char * bias_src, device char * dst,
+        uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float sq[256];
+    msa_block_score_impl<0>(args, ik, psl, iq, pm_src, bias_src, dst, tgpig, tiisg, sq);
+}
+
+[[host_name("kernel_msa_block_score_f16_w64")]]
+kernel void kernel_msa_block_score_f16_w64(
+        constant ggml_metal_kargs_msa_block_score & args,
+        device const char * ik, device const int32_t * psl, device const char * iq,
+        device const char * pm_src, device const char * bias_src, device char * dst,
+        uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float sq[256];
+    msa_block_score_impl<1>(args, ik, psl, iq, pm_src, bias_src, dst, tgpig, tiisg, sq);
+}
+
+[[host_name("kernel_msa_block_score_q8_0_w64")]]
+kernel void kernel_msa_block_score_q8_0_w64(
+        constant ggml_metal_kargs_msa_block_score & args,
+        device const char * ik, device const int32_t * psl, device const char * iq,
+        device const char * pm_src, device const char * bias_src, device char * dst,
+        uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float sq[256];
+    msa_block_score_impl<2>(args, ik, psl, iq, pm_src, bias_src, dst, tgpig, tiisg, sq);
+}

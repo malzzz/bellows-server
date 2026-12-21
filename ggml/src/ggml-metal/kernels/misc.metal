@@ -1761,23 +1761,36 @@ kernel void kernel_top_k_mask(
     device const T * mask_row_t = (device const T *) mask_row;
     device       T * dst_row_t  = (device       T *) dst_row;
 
-    for (int i = tiitg; i < args.n_top; i += ntg) {
-        const int32_t p = *(device const int32_t *) (top_k_row + i*args.nbk0);
-        if (p < 0 || p >= args.n_pick) {
-            continue;
-        }
-        if (FC_top_k_mask_has_score && !(*(device const float *) (score + p*args.nbs0 + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3) > -INFINITY)) {
-            continue;
-        }
-        if (FC_top_k_mask_has_blocks) {
-            FOR_UNROLL (int k = 0; k < args.n_blk; ++k) {
-                const int32_t c = *(device const int32_t *) (blocks + k*args.nbb0 + p*args.nbb1);
-                if (c >= 0 && c < args.n_kv) {
-                    dst_row_t[c] = mask_row_t[c];
-                }
+    if (FC_top_k_mask_has_blocks) {
+        // Parallelize across all n_top * n_blk entries for coalesced block reads and mask scatters.
+        const int total = args.n_top * args.n_blk;
+        for (int idx = tiitg; idx < total; idx += ntg) {
+            const int i = idx / args.n_blk;
+            const int k = idx % args.n_blk;
+            const int32_t p = *(device const int32_t *) (top_k_row + i*args.nbk0);
+            if (p < 0 || p >= args.n_pick) {
+                continue;
             }
-        } else if (p < args.n_kv) {
-            dst_row_t[p] = mask_row_t[p];
+            if (FC_top_k_mask_has_score && !(*(device const float *) (score + p*args.nbs0 + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3) > -INFINITY)) {
+                continue;
+            }
+            const int32_t c = *(device const int32_t *) (blocks + k*args.nbb0 + p*args.nbb1);
+            if (c >= 0 && c < args.n_kv) {
+                dst_row_t[c] = mask_row_t[c];
+            }
+        }
+    } else {
+        for (int i = tiitg; i < args.n_top; i += ntg) {
+            const int32_t p = *(device const int32_t *) (top_k_row + i*args.nbk0);
+            if (p < 0 || p >= args.n_pick) {
+                continue;
+            }
+            if (FC_top_k_mask_has_score && !(*(device const float *) (score + p*args.nbs0 + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3) > -INFINITY)) {
+                continue;
+            }
+            if (p < args.n_kv) {
+                dst_row_t[p] = mask_row_t[p];
+            }
         }
     }
 

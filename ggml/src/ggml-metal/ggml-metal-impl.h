@@ -2243,6 +2243,33 @@ typedef struct {
     int32_t  sect_3;
 } ggml_metal_kargs_kpool_update;
 
+typedef struct {
+    int32_t  ne00;      // input dim K
+    int32_t  ne01;      // output dim n_ff
+    int32_t  act;       // 0=swiglu, 1=swiglu_oai, 2=swiglu_clamp
+    int32_t  has_scale; // 0=none, 1=scalar
+    uint64_t nb01;
+    uint64_t up_nb01;
+    float    p0;        // swiglu_oai: alpha
+    float    p1;        // swiglu_oai/clamp: limit
+} ggml_metal_kargs_dense_gu_w64;
+
+typedef struct {
+    int32_t  D;         // indexer head dim (<= 256)
+    int32_t  n_kv;      // indexer KV cache rows
+    int32_t  blk;       // MSA block size (positions per block)
+    int32_t  nblk;      // number of blocks (n_ps / blk)
+    int32_t  T;         // query tokens per stream
+    int32_t  Hd;        // local indexer heads
+    uint64_t nbk1;      // ik_s row stride (bytes)
+    uint64_t nbq1;      // iq_p token stride (bytes)
+    uint64_t nbq2;      // iq_p head stride (bytes)
+    uint64_t nbpm1;     // pm_s token stride (0 if broadcast)
+    uint64_t nbb1;      // bias_s token stride (0 if broadcast)
+    uint64_t nb1;       // dst token stride (bytes)
+    uint64_t nb2;       // dst head stride (bytes)
+} ggml_metal_kargs_msa_block_score;
+
 #if !defined(__METAL_VERSION__)
 #include <stdlib.h>
 // getenv walks the whole environment under a lock, and the encode path asks the same names once

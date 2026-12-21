@@ -9573,6 +9573,224 @@ static int run_commit3_glue_cases() {
     return failures;
 }
 
+static int run_msa_block_score_cases() {
+    ggml_backend_dev_t dev_gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!dev_gpu || !dev_cpu) {
+        return 0;
+    }
+    ggml_backend_t gpu = ggml_backend_dev_init(dev_gpu, nullptr);
+    ggml_backend_t cpu = ggml_backend_dev_init(dev_cpu, nullptr);
+    if (!gpu || !cpu) {
+        if (gpu) ggml_backend_free(gpu);
+        if (cpu) ggml_backend_free(cpu);
+        return 0;
+    }
+
+    int failures = 0;
+    int passed   = 0;
+
+    struct msa_bs_case {
+        ggml_type kt;
+        int64_t   D;
+        int64_t   n_kv;
+        int64_t   blk;
+        int64_t   nblk;
+        int64_t   T;
+        int64_t   Hd;
+        bool      strided_ik;
+        bool      bcast_pm_bias;
+        const char * label;
+    };
+    const msa_bs_case cases[] = {
+        { GGML_TYPE_Q8_0,  32,  40,   7,  5,  1, 2, false, false, "Q8_0 D32 blk7 T1 H2" },
+        { GGML_TYPE_Q8_0,  64,  64,   4,  8,  1, 4, false, false, "Q8_0 D64 blk4 T1 H4" },
+        { GGML_TYPE_Q8_0, 128, 300, 128,  4,  1, 1, false, false, "Q8_0 D128 blk128 T1 H1" },
+        { GGML_TYPE_Q8_0, 128, 300, 128,  4,  4, 2, true,  false, "Q8_0 D128 blk128 T4 H2 strided" },
+        { GGML_TYPE_Q8_0, 128, 128,  16,  8,  8, 2, false, false, "Q8_0 D128 blk16 T8 H2" },
+        { GGML_TYPE_Q8_0, 128,  50,  17,  5, 16, 2, false, false, "Q8_0 D128 blk17 T16 n_ps>n_kv" },
+        { GGML_TYPE_Q8_0, 128,  80,  16,  5,  4, 2, false, true,  "Q8_0 D128 blk16 T4 bcast" },
+        { GGML_TYPE_F16,   64,  64,   4,  8,  1, 4, false, false, "F16  D64 blk4 T1 H4" },
+        { GGML_TYPE_F16,  128, 300, 128,  4,  1, 1, true,  false, "F16  D128 blk128 T1 H1 strided" },
+        { GGML_TYPE_F16,  128, 128,  16,  8,  4, 2, false, false, "F16  D128 blk16 T4 H2" },
+        { GGML_TYPE_F32,   64,  64,   4,  8,  1, 4, false, false, "F32  D64 blk4 T1 H4" },
+        { GGML_TYPE_F32,  128, 300, 128,  4,  4, 2, true,  false, "F32  D128 blk128 T4 H2 strided" },
+    };
+
+    for (const auto & tc : cases) {
+        const int64_t n_ps = tc.nblk * tc.blk;
+        const int64_t kv_rows = tc.strided_ik ? tc.n_kv * 2 : tc.n_kv;
+        std::vector<float> ik_f((size_t) (tc.D * kv_rows));
+        for (size_t i = 0; i < ik_f.size(); ++i) {
+            ik_f[i] = 0.25f * std::sin(0.031f * (float) (i + 1) + 0.17f);
+        }
+        std::vector<uint8_t> ik_raw;
+        if (tc.kt == GGML_TYPE_F32) {
+            ik_raw.resize(ik_f.size() * sizeof(float));
+            std::memcpy(ik_raw.data(), ik_f.data(), ik_raw.size());
+        } else {
+            const auto * traits = ggml_get_type_traits(tc.kt);
+            const size_t row_bytes = ggml_row_size(tc.kt, tc.D);
+            ik_raw.resize(row_bytes * (size_t) kv_rows);
+            for (int64_t r = 0; r < kv_rows; ++r) {
+                traits->from_float_ref(ik_f.data() + (size_t) (r * tc.D), ik_raw.data() + (size_t) r * row_bytes, tc.D);
+            }
+        }
+
+        std::vector<int32_t> psl_d((size_t) n_ps);
+        for (int64_t p = 0; p < n_ps; ++p) {
+            psl_d[(size_t) p] = (int32_t) ((p * 7 + 3) % tc.n_kv);
+        }
+
+        std::vector<float> iq_d((size_t) (tc.D * tc.T * tc.Hd));
+        for (size_t i = 0; i < iq_d.size(); ++i) {
+            iq_d[i] = 0.3f * std::cos(0.053f * (float) (i + 1));
+        }
+
+        const int64_t pm_rows = tc.bcast_pm_bias ? 1 : tc.T;
+        std::vector<float> pm_d((size_t) (n_ps * pm_rows), -INFINITY);
+        for (int64_t t = 0; t < pm_rows; ++t) {
+            // Leave the last block completely masked (-INFINITY) and sprinkle holes in earlier blocks
+            const int64_t vis_end = (tc.nblk - 1) * tc.blk - (t % 3);
+            for (int64_t p = 0; p < vis_end; ++p) {
+                if ((p % 11) != 5) {
+                    pm_d[(size_t) (t * n_ps + p)] = 0.0f;
+                }
+            }
+        }
+
+        std::vector<float> bias_d((size_t) (tc.nblk * pm_rows), 0.0f);
+        for (int64_t t = 0; t < pm_rows; ++t) {
+            // Local-force bias on block 0 (a live block)
+            bias_d[(size_t) (t * tc.nblk + 0)] = 1e30f;
+        }
+
+        auto eval_case = [&](ggml_backend_t be, bool check_fuse, bool & fused_ok) {
+            ggml_context * ctx = ggml_init({ 32 * ggml_tensor_overhead(), nullptr, true });
+            ggml_tensor * ik_full = ggml_new_tensor_2d(ctx, tc.kt, tc.D, kv_rows);
+            ggml_tensor * ik_s    = tc.strided_ik
+                ? ggml_view_2d(ctx, ik_full, tc.D, tc.n_kv, ik_full->nb[1] * 2, ik_full->nb[1])
+                : ik_full;
+            ggml_tensor * psl_s   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_ps);
+            ggml_tensor * iq_p    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tc.D, tc.T, tc.Hd);
+            ggml_tensor * pm_s    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ps, pm_rows);
+            ggml_tensor * bias_s  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, tc.nblk, pm_rows);
+
+            ggml_tensor * ikp = ggml_get_rows(ctx, ik_s, psl_s);
+            ggml_tensor * sc  = ggml_mul_mat(ctx, ikp, iq_p);
+            ggml_prec_set_acc(sc, GGML_PREC_F32);
+            ggml_tensor * sc2 = ggml_add(ctx, sc, pm_s);
+            ggml_tensor * bs  = ggml_pool_2d(ctx, sc2, GGML_OP_POOL_MAX, (int) tc.blk, 1, (int) tc.blk, 1, 0, 0);
+            ggml_tensor * bsf = ggml_add(ctx, bs, bias_s);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            ggml_backend_tensor_set(ik_full, ik_raw.data(), 0, ggml_nbytes(ik_full));
+            ggml_backend_tensor_set(psl_s,   psl_d.data(),  0, ggml_nbytes(psl_s));
+            ggml_backend_tensor_set(iq_p,    iq_d.data(),   0, ggml_nbytes(iq_p));
+            ggml_backend_tensor_set(pm_s,    pm_d.data(),   0, ggml_nbytes(pm_s));
+            ggml_backend_tensor_set(bias_s,  bias_d.data(), 0, ggml_nbytes(bias_s));
+
+            ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+            ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+            ggml_build_forward_expand(gf, iq_p);
+            ggml_build_forward_expand(gf, bsf);
+            if (check_fuse) {
+                const ggml_metal_fusion * fus = fusion_at_mode(gf, ikp, GGML_METAL_FUSION_FULL);
+                fused_ok = fus != nullptr && ggml_metal_fusion_get_id(fus) == GGML_METAL_FUSION_MSA_BLOCK_SCORE;
+            }
+            ggml_backend_graph_compute(be, gf);
+
+            std::vector<float> out((size_t) ggml_nelements(bsf));
+            ggml_backend_tensor_get(bsf, out.data(), 0, ggml_nbytes(bsf));
+            ggml_free(ctx_gf);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return out;
+        };
+
+        bool fused_ok = false, unfused_ok = true, dummy = false;
+        const auto got = eval_case(gpu, true, fused_ok);
+        setenv("TOSH_MSA_BLOCK_SCORE_DISABLE", "1", 1);
+        const auto got_unfused = eval_case(gpu, true, unfused_ok);
+        unsetenv("TOSH_MSA_BLOCK_SCORE_DISABLE");
+        const auto ref = eval_case(cpu, false, dummy);
+
+        bool ok = fused_ok && !unfused_ok;
+        double max_rel = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            // Check exact match against unfused Metal (both return -INFINITY on all-masked blocks).
+            if (std::isinf(got_unfused[i])) {
+                if (!(std::isinf(got[i]) && std::signbit(got[i]) == std::signbit(got_unfused[i]))) {
+                    ok = false;
+                }
+            } else {
+                const double denom = std::max(1.0, (double) std::fabs(got_unfused[i]));
+                const double rel   = (double) std::fabs(got[i] - got_unfused[i]) / denom;
+                if (std::isnan(rel) || rel > 1e-4) {
+                    ok = false;
+                }
+                max_rel = std::max(max_rel, rel);
+            }
+            // Also cross-check against CPU (CPU pool_2d initializes to -FLT_MAX instead of -INFINITY).
+            if (ref[i] == -std::numeric_limits<float>::max()) {
+                if (!(std::isinf(got[i]) && std::signbit(got[i]))) {
+                    ok = false;
+                }
+            } else {
+                const double denom = std::max(1.0, (double) std::fabs(ref[i]));
+                const double rel   = (double) std::fabs(got[i] - ref[i]) / denom;
+                if (std::isnan(rel) || rel > 1e-4) {
+                    ok = false;
+                }
+                max_rel = std::max(max_rel, rel);
+            }
+        }
+        if (!ok) {
+            std::printf("MSA_BLOCK_SCORE %-30s: fused=%d unfused_rej=%d max_rel=%.3e: FAIL\n",
+                    tc.label, (int) fused_ok, (int) !unfused_ok, max_rel);
+            failures++;
+        } else {
+            passed++;
+        }
+    }
+
+    // Negative boundary check: T=17 (> default max_t=16) must be rejected.
+    {
+        ggml_context * ctx = ggml_init({ 32 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * ik_s   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 128, 64);
+        ggml_tensor * psl_s  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 64);
+        ggml_tensor * iq_p   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 17, 2);
+        ggml_tensor * pm_s   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 17);
+        ggml_tensor * bias_s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 17);
+        ggml_tensor * ikp    = ggml_get_rows(ctx, ik_s, psl_s);
+        ggml_tensor * sc     = ggml_mul_mat(ctx, ikp, iq_p);
+        ggml_tensor * sc2    = ggml_add(ctx, sc, pm_s);
+        ggml_tensor * bs     = ggml_pool_2d(ctx, sc2, GGML_OP_POOL_MAX, 16, 1, 16, 1, 0, 0);
+        ggml_tensor * bsf    = ggml_add(ctx, bs, bias_s);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+        ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+        ggml_build_forward_expand(gf, iq_p);
+        ggml_build_forward_expand(gf, bsf);
+        const ggml_metal_fusion * fus = fusion_at_mode(gf, ikp, GGML_METAL_FUSION_FULL);
+        const bool rejected = fus == nullptr || ggml_metal_fusion_get_id(fus) != GGML_METAL_FUSION_MSA_BLOCK_SCORE;
+        ggml_free(ctx_gf);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        if (!rejected) {
+            std::printf("MSA_BLOCK_SCORE T=17 guard: FAIL (should reject)\n");
+            failures++;
+        } else {
+            passed++;
+        }
+    }
+
+    std::printf("MSA_BLOCK_SCORE cases              : %d/%d passed: %s\n", passed, passed + failures, failures == 0 ? "OK" : "FAIL");
+    ggml_backend_free(cpu);
+    ggml_backend_free(gpu);
+    return failures;
+}
+
 int main() {
     const bool fa_amd_env_before = std::getenv("TOSH_FA_AMD") != nullptr;
     const std::vector<device_case> devices = {
@@ -9607,7 +9825,8 @@ int main() {
         run_dsv4_hc_mix_cases() +
         run_dense_gu_act_cases() +
         run_norm_rope_gate_cases() +
-        run_commit3_glue_cases();
+        run_commit3_glue_cases() +
+        run_msa_block_score_cases();
     const bool fa_amd_env_ok = (std::getenv("TOSH_FA_AMD") != nullptr) == fa_amd_env_before;
     std::printf("TOSH_FA_AMD env untouched after Metal init: %s\n", fa_amd_env_ok ? "OK" : "FAIL");
     failures += fa_amd_env_ok ? 0 : 1;

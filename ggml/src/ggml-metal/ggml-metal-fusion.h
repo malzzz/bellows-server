@@ -70,6 +70,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_HC_UP_PRE_GATED,   // SCALE + SILU + MUL_MAT(w_up, lo) + DSV4_HC_PRE_GATED
     GGML_METAL_FUSION_ATTN_RES_MIX_NORM, // ATTN_RES_MIX + 1Q/3Q trailing RMS_NORM + MUL(w_q)
     GGML_METAL_FUSION_KV_NORM_STORE,     // (L2_NORM + SCALE | RMS_NORM) + SET_ROWS (F16/F32/Q8_0)
+    GGML_METAL_FUSION_MSA_BLOCK_SCORE,   // GET_ROWS + MUL_MAT + ADD(pm) + POOL_2D(MAX) + ADD(bias)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
