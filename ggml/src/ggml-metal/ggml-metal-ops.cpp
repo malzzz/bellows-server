@@ -5457,10 +5457,44 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
         return 1;
     }
 
-    // a transposed f32 view: tiles through threadgroup memory so both sides coalesce
     const ggml_metal_device_props * props_cpy = ggml_metal_device_get_props(ctx->dev);
+    const ggml_type tsrc = op->src[0]->type;
+    const ggml_type tdst = op->type;
+    const bool allow_bf16_tr = props_cpy->has_bfloat;
+    const bool is_tr_type =
+        (tsrc == GGML_TYPE_F32 || tsrc == GGML_TYPE_F16 || (allow_bf16_tr && tsrc == GGML_TYPE_BF16)) &&
+        (tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_F16 || (allow_bf16_tr && tdst == GGML_TYPE_BF16));
+
+    // source contiguous along dim 1 (e.g. ggml_cont(ggml_transpose(x))): copy in 32x32 tiles so reads and writes coalesce
+    const bool use_transpose =
+        is_tr_type &&
+        ggml_are_same_shape(op->src[0], op) &&
+        std::min<int64_t>(ne00, 32)*std::min<int64_t>(ne01, 32) >= 256 &&
+        nb01 == ggml_type_size(tsrc) && nb00 >= ne01*nb01 && nb0 == ggml_type_size(tdst) &&
+        TOSH_ENV("TOSH_CPY_TRANSPOSE_DISABLE") == nullptr;
+
+    if (use_transpose) {
+        ggml_metal_kargs_cpy args = {
+            /*.nk0  =*/ ne00,
+            /*.ne00 =*/ ne00, /*.ne01 =*/ ne01, /*.ne02 =*/ ne02, /*.ne03 =*/ ne03,
+            /*.nb00 =*/ nb00, /*.nb01 =*/ nb01, /*.nb02 =*/ nb02, /*.nb03 =*/ nb03,
+            /*.ne0  =*/ ne0,  /*.ne1  =*/ ne1,  /*.ne2  =*/ ne2,  /*.ne3  =*/ ne3,
+            /*.nb0  =*/ nb0,  /*.nb1  =*/ nb1,  /*.nb2  =*/ nb2,  /*.nb3  =*/ nb3,
+        };
+        auto pipeline = ggml_metal_library_get_pipeline_cpy_transpose(lib, tsrc, tdst);
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*33*sizeof(float), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne00 + 31)/32, (ne01 + 31)/32, ne02*ne03, 32, 8, 1);
+        return 1;
+    }
+
+    // reshaping transposed f32 view into a contiguous dst with different shape
     if ((props_cpy->simd_width == 32 || props_cpy->simd_width == 64) && !props_cpy->has_unified_memory &&
-        op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
+        tsrc == GGML_TYPE_F32 && tdst == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
+        !ggml_are_same_shape(op->src[0], op) &&
         nb01 == sizeof(float) && nb00 > nb01 && ne00 >= 32 && ne01 >= 32 &&
         TOSH_ENV("TOSH_CPY_TRANSPOSE_DISABLE") == nullptr) {
         ggml_metal_kargs_cpy args = {
@@ -8835,6 +8869,7 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_F32:
+        case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -9068,7 +9103,12 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
             return 0;
     }
 
-    // note: always reserve the temp buffer for quantized KV to avoid graph reallocations
+    // the sparse path dequantizes the KV inline for all batch sizes
+    if (ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) {
+        return 0;
+    }
+
+    // note: always reserve the temp buffer for quantized KV on the dense path to avoid graph reallocations
 
     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
 
@@ -10437,12 +10477,17 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         //   attn + mask:  NSG*4*Q*C
         //   results:      2*NSG*Q*PAD2(ne20, 128)
         //   sparse idx:   NSG*C ints (when use_sparse, or when gathering K/V rows)
+        //   f8_e4m3 lut:  256 halfs (when kv_type == GGML_TYPE_F8_E4M3)
         const int64_t dk_pad = GGML_PAD(ne00, 128);
         const int64_t dv_pad = GGML_PAD(ne20, 128);
 
         auto fa_vec_smem = [&](int64_t nsg, int32_t nqptg) -> size_t {
             const size_t smem_half = (size_t) (dk_pad + 4*ncpsg + 2*dv_pad)*nqptg*nsg;
-            return GGML_PAD(smem_half*sizeof(ggml_fp16_t) + ((use_sparse || has_rows) ? (size_t) nsg*ncpsg*sizeof(int) : 0), 16);
+            return GGML_PAD(
+                smem_half*sizeof(ggml_fp16_t) +
+                ((use_sparse || has_rows) ? (size_t) nsg*ncpsg*sizeof(int) : 0) +
+                (kv_type == GGML_TYPE_F8_E4M3 ? 256*sizeof(ggml_fp16_t) : 0),
+                16);
         };
 
         int64_t nsg = 1;

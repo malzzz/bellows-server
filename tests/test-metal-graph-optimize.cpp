@@ -790,11 +790,58 @@ static bool check_norm_mul_gated_guards() {
     const auto sig = run(1, false);
     const auto tnh = run(2, false);
     const auto bcz = run(0, true);
+
+    // unwritten-intermediate reuse guards (#34108 + NORM_MUL_GATED/NORM_MUL_SWIGLU):
+    auto check_reuse_rejected = [](int mode) {
+        ggml_context * ctx = graph_ctx(128);
+        ggml_tensor * x   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 64, 4, 2, 1);
+        ggml_tensor * w   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
+        ggml_tensor * rn  = ggml_rms_norm(ctx, x, norm_eps);
+        ggml_tensor * out = nullptr;
+        if (mode == 0) {
+            // NORM_MUL: mul(rn, rn)
+            out = ggml_mul(ctx, rn, rn);
+        } else if (mode == 1) {
+            // NORM_MUL_ADD: add(mul(rn, w), rn)
+            ggml_tensor * mw = ggml_mul(ctx, rn, w);
+            out = ggml_add(ctx, mw, rn);
+        } else if (mode == 2) {
+            // NORM_MUL_SWIGLU: swiglu_split(z=rn, mw)
+            ggml_tensor * mw = ggml_mul(ctx, rn, w);
+            out = ggml_swiglu_split(ctx, rn, mw);
+        } else if (mode == 3) {
+            // NORM_MUL_GATED: ug=silu(rn), out=mul(mw, ug)
+            ggml_tensor * mw = ggml_mul(ctx, rn, w);
+            ggml_tensor * ug = ggml_silu(ctx, rn);
+            out = ggml_mul(ctx, mw, ug);
+        } else {
+            // NORM_MUL_GATED: ug=silu(mw), out=mul(mw, ug)
+            ggml_tensor * mw = ggml_mul(ctx, rn, w);
+            ggml_tensor * ug = ggml_silu(ctx, mw);
+            out = ggml_mul(ctx, mw, ug);
+        }
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        int len = 1;
+        const ggml_metal_fusion * f = structural_fusion_at(gf, rn, &len);
+        const bool rejected = (mode == 4)
+            ? (f == nullptr || (ggml_metal_fusion_get_id(f) == GGML_METAL_FUSION_NORM_MUL && len == 2))
+            : (f == nullptr);
+        ggml_free(ctx);
+        return rejected;
+    };
+    const bool rej0 = check_reuse_rejected(0);
+    const bool rej1 = check_reuse_rejected(1);
+    const bool rej2 = check_reuse_rejected(2);
+    const bool rej3 = check_reuse_rejected(3);
+    const bool rej4 = check_reuse_rejected(4);
+
     const bool ok = sil.first == 4 && sil.second > 0 &&
                     sig.first == 4 && sig.second > 0 &&
-                    tnh.first == 0 && bcz.first == 0;
-    std::printf("NORM_MUL_GATED silu=%d sig=%d tanh=%d bcast_z=%d (expected 4,4,0,0): %s\n",
-        sil.first, sig.first, tnh.first, bcz.first, ok ? "OK" : "FAIL");
+                    tnh.first == 0 && bcz.first == 0 &&
+                    rej0 && rej1 && rej2 && rej3 && rej4;
+    std::printf("NORM_MUL_GATED silu=%d sig=%d tanh=%d bcast_z=%d reuse_rej=%d/%d/%d/%d/%d (expected 4,4,0,0,1/1/1/1/1): %s\n",
+        sil.first, sig.first, tnh.first, bcz.first, (int) rej0, (int) rej1, (int) rej2, (int) rej3, (int) rej4, ok ? "OK" : "FAIL");
     return ok;
 }
 

@@ -166,11 +166,17 @@ static bool ggml_metal_fusion_check_norm(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(mode);
-    GGML_UNUSED(gf);
-    GGML_UNUSED(node_idxs);
-    GGML_UNUSED(idx);
 
     GGML_ASSERT(fusion->ops.size() >= 2);
+
+    // the fused kernel stores only the last node; each elided intermediate must be consumed
+    // exactly once, else a second use (e.g. mul(a, a)) reads a buffer that is never written
+    const int n_ops = (int) fusion->ops.size();
+    for (int j = 0; j < n_ops - 1; j++) {
+        if (ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1) {
+            return false;
+        }
+    }
 
     if (fusion->id == GGML_METAL_FUSION_NORM_SCALE) {
         GGML_ASSERT(fusion->ops.size() == 2);
@@ -184,7 +190,7 @@ static bool ggml_metal_fusion_check_norm(
         return true;
     }
 
-    for (int j = 1; j < (int) fusion->ops.size(); j++) {
+    for (int j = 1; j < n_ops; j++) {
         // MUL/ADD are commutative, the previous node can be either operand
         const ggml_tensor * src = nodes[j]->src[0] == nodes[j - 1] ? nodes[j]->src[1] : nodes[j]->src[0];
 
@@ -1033,11 +1039,12 @@ static bool ggml_metal_fusion_check_l2_norm_scale(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
-    GGML_UNUSED(gf);
-    GGML_UNUSED(node_idxs);
-    GGML_UNUSED(idx);
-
     const int  n_ops   = (int) fusion->ops.size();
+    for (int j = 0; j < n_ops - 1; ++j) {
+        if (ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1) {
+            return false;
+        }
+    }
     const bool has_mul = fusion->ops[0] == GGML_OP_MUL;
     const bool has_tau = fusion->ops[n_ops - 1] == GGML_OP_MUL;
     const ggml_tensor * l2  = nodes[has_mul ? 1 : 0];
@@ -2868,6 +2875,11 @@ static bool ggml_metal_fusion_check_situ(
     if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n_ops, fusion->ops.data(), &out_idx, 1)) {
         return false;
     }
+    for (int j = 0; j < n_ops - 1; ++j) {
+        if (ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1) {
+            return false;
+        }
+    }
 
     if (mode == GGML_METAL_FUSION_FULL) {
         const bool same_g = m2->data == gate->data && m2->nb[1] == gate->nb[1] && m2->nb[2] == gate->nb[2];
@@ -2919,6 +2931,11 @@ static bool ggml_metal_fusion_check_unary_mul(
     const int out_idx = node_idxs[idx + n_ops - 1];
     if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n_ops, fusion->ops.data(), &out_idx, 1)) {
         return false;
+    }
+    for (int j = 0; j < n_ops - 1; ++j) {
+        if (ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1) {
+            return false;
+        }
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
@@ -3007,6 +3024,11 @@ static bool ggml_metal_fusion_check_rms_norm_mul_rope(
     if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), &out_idx, 1)) {
         return false;
     }
+    for (int j = 0; j < 2; ++j) {
+        if (ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1) {
+            return false;
+        }
+    }
 
     if (mode == GGML_METAL_FUSION_FULL) {
         const bool same_x = rp->data == x->data && rp->nb[1] == x->nb[1] && rp->nb[2] == x->nb[2] && rp->nb[3] == x->nb[3];
@@ -3061,6 +3083,11 @@ static bool ggml_metal_fusion_check_sig_scale_hc_post(
     const int out_idx = node_idxs[idx + n - 1];
     if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n, fusion->ops.data(), &out_idx, 1)) {
         return false;
+    }
+    for (int j = 0; j < n - 1; ++j) {
+        if (ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1) {
+            return false;
+        }
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
@@ -3137,6 +3164,11 @@ static bool ggml_metal_fusion_check_hc_post_norm_mul(
     const int out_idxs[2] = { node_idxs[idx + hc_pos], node_idxs[idx + n - 1] };
     if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n, fusion->ops.data(), out_idxs, 2)) {
         return false;
+    }
+    for (int j = 0; j < n - 1; ++j) {
+        if (j != hc_pos && ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1) {
+            return false;
+        }
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
@@ -3425,6 +3457,9 @@ static bool ggml_metal_fusion_check_attn_res_mix_norm(
         rn_arr[q] = rnq;
         mw_arr[q] = mwq;
         w_arr[q]  = wq;
+        if (ggml_node_get_use_count(gf, node_idxs[idx + base_n + 2 * q]) != 1) {
+            return false;
+        }
     }
 
     // Collect raw subgraph nodes (including `tr` and all `RESHAPE`/`VIEW` between mm2 and rnq).
@@ -3806,6 +3841,11 @@ static bool ggml_metal_fusion_check_norm_mul_gated(
     if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n_ops, fusion->ops.data(), &out_idx, 1)) {
         return false;
     }
+    for (int j = 0; j < n_ops - 1; ++j) {
+        if (ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1) {
+            return false;
+        }
+    }
 
     if (mode == GGML_METAL_FUSION_FULL) {
         const bool same_x = out->data == x->data && out->nb[1] == x->nb[1] && out->nb[2] == x->nb[2] && out->nb[3] == x->nb[3];
@@ -3866,6 +3906,11 @@ static bool ggml_metal_fusion_check_pad_mm_sub(
     const int out_idx = node_idxs[idx + 2];
     if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), &out_idx, 1)) {
         return false;
+    }
+    for (int j = 0; j < 2; ++j) {
+        if (ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1) {
+            return false;
+        }
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
@@ -4344,6 +4389,11 @@ static bool ggml_metal_fusion_check_dense_gu_act(
     const int out_idx = node_idxs[idx + 2];
     if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), &out_idx, 1)) {
         return false;
+    }
+    for (int j = 0; j < 2; ++j) {
+        if (ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1) {
+            return false;
+        }
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
