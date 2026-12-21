@@ -608,8 +608,10 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
 }
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
-
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync);
+
+static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state_single(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
     // Since the operations in question are developed specifically for llama.cpp this currently does not manifest as a bug there.
@@ -1110,6 +1112,20 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
     };
 
+    auto handle_top_k_mask = [&](
+            const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        if (src_ss[1].axis >= GGML_BACKEND_SPLIT_AXIS_1 && src_ss[1].axis < GGML_MAX_DIMS &&
+                (split_states_equal(src_ss[0], src_ss[1]) ||
+                 (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && tensor->src[0]->ne[src_ss[1].axis] == 1)) &&
+                (tensor->src[2] == nullptr || split_states_equal(src_ss[2], src_ss[1])) &&
+                (tensor->src[3] == nullptr || src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) &&
+                (tensor->src[4] == nullptr || split_states_equal(src_ss[4], src_ss[1]))) {
+            exact_split_state = true;
+            return src_ss[1];
+        }
+        return handle_generic(src_ss, /*scalar_only =*/ true);
+    };
+
     auto handle_ssm_conv = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         if (src_ss[0].axis == src_ss[1].axis) {
             if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0) {
@@ -1490,9 +1506,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             } break;
             case GGML_OP_DSV4_HC_COMB:
             case GGML_OP_DSV4_HC_PRE:
-            case GGML_OP_DSV4_HC_POST:
-            case GGML_OP_TOP_K_MASK: {
+            case GGML_OP_DSV4_HC_POST: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+            } break;
+            case GGML_OP_TOP_K_MASK: {
+                split_state = handle_top_k_mask(src_ss);
             } break;
             case GGML_OP_UNARY: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ false);
@@ -1617,6 +1635,101 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         assert(ne_ret == tensor->ne[int(ret.axis)]);
     }
 #endif // NDEBUG
+    return ret;
+}
+
+static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
+    auto is_cached_valid = [](const ggml_tensor * t, bool sync, bool & cleared) -> const ggml_backend_meta_split_state * {
+        ggml_backend_meta_buffer_context * bctx = (ggml_backend_meta_buffer_context *) t->buffer->context;
+        auto it = bctx->split_state_cache.find(std::make_pair(t, sync));
+        if (it == bctx->split_state_cache.end()) {
+            return nullptr;
+        }
+        if (memcmp(it->second.second, (const char *) t, sizeof(it->second.second)) != 0) {
+            bctx->split_state_cache.clear();
+            cleared = true;
+            return nullptr;
+        }
+        return &it->second.first;
+    };
+
+    bool cleared = false;
+    if (const auto * hit = is_cached_valid(tensor, assume_sync, cleared)) {
+        return *hit;
+    }
+
+    // Warm uncached dependencies bottom-up iteratively so deep graphs (e.g. 60-layer MiniMax)
+    // do not overflow the thread stack after split_state_cache invalidation.
+    struct frame {
+        const ggml_tensor * t;
+        bool sync;
+        bool expanded;
+    };
+    std::vector<frame> stack;
+    std::vector<std::pair<const ggml_tensor *, bool>> order;
+    std::set<std::pair<const ggml_tensor *, bool>> visited;
+
+    do {
+        cleared = false;
+        stack.clear();
+        order.clear();
+        visited.clear();
+        stack.push_back({ tensor, assume_sync, false });
+
+        while (!stack.empty()) {
+            frame cur = stack.back();
+            stack.pop_back();
+            if (cur.expanded) {
+                order.emplace_back(cur.t, cur.sync);
+                continue;
+            }
+            if (cur.t->buffer == nullptr || !ggml_backend_buffer_is_meta(cur.t->buffer)) {
+                continue;
+            }
+            if (is_cached_valid(cur.t, cur.sync, cleared) != nullptr) {
+                continue;
+            }
+            if (cleared) {
+                break;
+            }
+            if (!visited.emplace(cur.t, cur.sync).second) {
+                continue;
+            }
+            stack.push_back({ cur.t, cur.sync, true });
+
+            if (ggml_nelements(cur.t) == 0) {
+                continue;
+            }
+            if (ggml_backend_buffer_get_usage(cur.t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && cur.t->view_src == nullptr) {
+                continue;
+            }
+            if (cur.t->op == GGML_OP_NONE) {
+                const ggml_tensor * ref = (cur.t->view_src != nullptr && cur.t->src[0] != nullptr)
+                    ? cur.t->src[0] : cur.t->view_src;
+                if (ref != nullptr && ref->buffer != nullptr && ggml_backend_buffer_is_meta(ref->buffer)) {
+                    stack.push_back({ ref, cur.sync, false });
+                }
+                continue;
+            }
+            if (cur.t->op == GGML_OP_PAD && cur.t->src[0] != nullptr && ggml_nelements(cur.t->src[0]) == 0) {
+                continue;
+            }
+            for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+                if (cur.t->src[i] != nullptr && cur.t->src[i] != cur.t) {
+                    stack.push_back({ cur.t->src[i], true, false });
+                }
+            }
+        }
+    } while (cleared);
+
+    ggml_backend_meta_split_state ret = { GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1 };
+    for (const auto & item : order) {
+        ret = ggml_backend_meta_get_split_state_single(stc, item.first, item.second);
+    }
+    if (order.empty() || order.back().first != tensor || order.back().second != assume_sync) {
+        return ggml_backend_meta_get_split_state_single(stc, tensor, assume_sync);
+    }
     return ret;
 }
 
