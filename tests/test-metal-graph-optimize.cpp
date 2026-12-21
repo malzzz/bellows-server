@@ -2606,6 +2606,7 @@ static int run_tier2a_numerical_cases() {
     {
         struct fa_case {
             int64_t dk;
+            int64_t dv;
             int64_t nq;
             int64_t nkv;
             int64_t nh;
@@ -2613,29 +2614,37 @@ static int run_tier2a_numerical_cases() {
             int32_t sparse_max; // >0 => sparse QSA mask
             bool    all_masked_last;
             bool    swa_gaps;   // masked tiles before/between/after valid windows
+            bool    sinks;
             const char * label;
         };
         const fa_case fcases[] = {
-            {  64,   1,  512, 16, 4,   0, false, false, "FA-AMD RPS=8 dk64 nq=1"          },
-            { 128,   1, 4096, 24, 8,   0, false, false, "FA-AMD RPS=8 dk128 wg32 nkv=4096"},
-            { 256,   1, 2048, 16, 2,   0, false, false, "FA-AMD RPS=4 dk256 wg32 nkv=2048"},
-            { 512,   1, 1024,  8, 2,   0, false, false, "FA-AMD RPS=2 dk512 wg32 nkv=1024"},
-            { 128,   4,  512,  8, 4,   0, true,  false, "FA-AMD RPS=8 dk128 all-masked"   },
-            { 256,   4, 2048, 16, 2, 128, false, false, "FA-AMD sparse dk256 nq=4"        },
-            { 256,   8, 2048, 16, 2, 128, false, false, "FA-AMD sparse dk256 nq=8"        },
-            { 256,   4, 2048, 16, 2, 128, true,  false, "FA-AMD sparse dk256 all-masked"  },
-            { 128,   1, 4096, 24, 8, 128, true,  false, "FA-AMD sparse dk128 all-masked"  },
-            { 128, 130,  500,  8, 4,   0, false, true,  "fa_w64 sh_any[3] SWA 130x500"    },
-            { 128, 130,  500,  8, 4,   0, true,  true,  "fa_w64 sh_any[3] SWA all-masked" },
-            { 256,  66,  500,  8, 4,   0, true,  true,  "fa_w64 sh_any[3] dk256 66x500"   },
+            {  64,  64,   1,  512, 16, 4,   0, false, false, false, "FA-AMD RPS=8 dk64 nq=1"               },
+            { 128, 128,   1, 4096, 24, 8,   0, false, false, false, "FA-AMD RPS=8 dk128 wg32 nkv=4096"     },
+            { 256, 256,   1, 2048, 16, 2,   0, false, false, false, "FA-AMD RPS=4 dk256 wg32 nkv=2048"     },
+            { 512, 512,   1, 1024,  8, 2,   0, false, false, false, "FA-AMD RPS=2 dk512 wg32 nkv=1024"     },
+            { 128, 128,   4,  512,  8, 4,   0, true,  false, false, "FA-AMD RPS=8 dk128 all-masked"        },
+            { 256, 256,   4, 2048, 16, 2, 128, false, false, false, "FA-AMD sparse dk256 nq=4"             },
+            { 256, 256,   8, 2048, 16, 2, 128, false, false, false, "FA-AMD sparse dk256 nq=8"             },
+            { 256, 256,   4, 2048, 16, 2, 128, true,  false, false, "FA-AMD sparse dk256 all-masked"       },
+            { 128, 128,   1, 4096, 24, 8, 128, true,  false, false, "FA-AMD sparse dk128 all-masked"       },
+            { 128, 128, 130,  500,  8, 4,   0, false, true,  false, "fa_w64 sh_any[3] SWA 130x500"         },
+            { 128, 128, 130,  500,  8, 4,   0, true,  true,  false, "fa_w64 sh_any[3] SWA all-masked"      },
+            { 256, 256,  66,  500,  8, 4,   0, true,  true,  false, "fa_w64 sh_any[3] dk256 66x500"        },
+            { 192, 128,   1,  384, 16, 2,   0, false, false, true,  "FA-AMD dk192/128 vec nq=1 kv=384"     },
+            { 192, 128,   1, 4096, 16, 1,   0, false, false, true,  "FA-AMD dk192/128 gqa nq=1 kv=4096"    },
+            { 192, 128,   1, 4096, 16, 1,   0, true,  false, true,  "FA-AMD dk192/128 gqa all-masked+sink" },
+            { 192, 128,   4, 2048, 16, 1, 128, true,  false, true,  "FA-AMD dk192/128 sparse all-masked"   },
+            { 192, 128, 130,  500, 16, 2,   0, true,  true,  true,  "fa_w64 dk192/128 SWA all-masked+sink" },
         };
         for (const auto & fc : fcases) {
             std::vector<float> qd((size_t) (fc.dk * fc.nq * fc.nh));
             for (size_t i = 0; i < qd.size(); ++i) { qd[i] = 0.25f * std::sin(0.031f * (float) (i + 1)); }
             std::vector<float> kd_f((size_t) (fc.dk * fc.nkv * fc.nh_kv));
-            std::vector<float> vd_f((size_t) (fc.dk * fc.nkv * fc.nh_kv));
+            std::vector<float> vd_f((size_t) (fc.dv * fc.nkv * fc.nh_kv));
             for (size_t i = 0; i < kd_f.size(); ++i) {
                 kd_f[i] = 0.25f * std::cos(0.019f * (float) (i + 1));
+            }
+            for (size_t i = 0; i < vd_f.size(); ++i) {
                 vd_f[i] = 0.25f * std::sin(0.023f * (float) (i + 7));
             }
             std::vector<ggml_fp16_t> kd(kd_f.size()), vd(vd_f.size());
@@ -2672,13 +2681,22 @@ static int run_tier2a_numerical_cases() {
                 }
             }
 
+            std::vector<float> sd((size_t) fc.nh);
+            for (size_t i = 0; i < sd.size(); ++i) {
+                sd[i] = -2.0f + 0.35f * (float) i;
+            }
+
             auto eval_fa = [&](ggml_backend_t backend) {
                 ggml_context * ctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
                 ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, fc.dk, fc.nq,  fc.nh);
                 ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, fc.dk, fc.nkv, fc.nh_kv);
-                ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, fc.dk, fc.nkv, fc.nh_kv);
+                ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, fc.dv, fc.nkv, fc.nh_kv);
                 ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, mask_nkv, mask_nq);
+                ggml_tensor * s = fc.sinks ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, fc.nh) : nullptr;
                 ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / std::sqrt((float) fc.dk), 0.0f, 0.0f);
+                if (s) {
+                    ggml_flash_attn_ext_set_sinks(out, s);
+                }
                 if (fc.sparse_max > 0) {
                     ggml_flash_attn_ext_set_n_kv_max(out, fc.sparse_max);
                 }
@@ -2687,6 +2705,9 @@ static int run_tier2a_numerical_cases() {
                 ggml_backend_tensor_set(k, kd.data(), 0, ggml_nbytes(k));
                 ggml_backend_tensor_set(v, vd.data(), 0, ggml_nbytes(v));
                 ggml_backend_tensor_set(m, md.data(), 0, ggml_nbytes(m));
+                if (s) {
+                    ggml_backend_tensor_set(s, sd.data(), 0, ggml_nbytes(s));
+                }
 
                 ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
                 ggml_cgraph * gf = ggml_new_graph(ctx_gf);
@@ -2766,6 +2787,114 @@ static int run_tier2a_numerical_cases() {
             const bool ok = finite && max_diff <= 2e-3f;
             std::printf("Metal vs CPU %-34s: max_diff=%.6g (got[0]=%.4g cpu[0]=%.4g): %s\n",
                         "fa_w64 tail-pad -65504 vs -inf", max_diff, g[0], c[0], ok ? "OK" : "FAIL");
+            failures += ok ? 0 : 1;
+        }
+
+        // Edge case: dk192/128 large outlier Q/K/V channels whose Q.K and P.V partials exceed half max (65504)
+        // while exact f32 dot products cancel to moderate logits; also tests masked +inf + (-inf) guard.
+        for (int mode = 0; mode < 3; ++mode) {
+            // mode 0: pf_amd_w64 (nq=64, nkv=256); mode 1: pf_amd fallback (nq=64, nkv=256); mode 2: fa_dec_w64 (nq=1, nkv=4096)
+            const int64_t dk = 192, dv = 128;
+            const int64_t nq = (mode == 2) ? 1 : 64;
+            const int64_t nkv = (mode == 2) ? 4096 : 256;
+            const int64_t nh = 16, nh_kv = (mode == 2) ? 1 : 2;
+            const int64_t mask_nq = GGML_PAD(nq, 16);
+            const char * label = mode == 0 ? "dk192/128 half2-ovf pf_amd_w64"
+                               : mode == 1 ? "dk192/128 half2-ovf pf_amd"
+                                           : "dk192/128 half2-ovf fa_dec_w64";
+
+            // Channels 0..31 carry large +/-600 Q and +/-2500 K (|Q*scale*K| ~ 108253 > 65504) that cancel in f32.
+            // Masked keys carry uncancelled +600/+2500 so naive sc += -inf would produce (+inf)+(-inf)=NaN.
+            std::vector<float> qd((size_t) (dk * nq * nh), 0.0f);
+            for (int64_t h = 0; h < nh; ++h) {
+                for (int64_t q = 0; q < nq; ++q) {
+                    float * row = qd.data() + (size_t) ((h * nq + q) * dk);
+                    for (int64_t d = 0; d < 32; ++d) {
+                        row[d] = (d & 1) ? -600.0f : 600.0f;
+                    }
+                    for (int64_t d = 32; d < dk; ++d) {
+                        row[d] = 0.25f * std::sin(0.031f * (float) (d + q + h + 1));
+                    }
+                }
+            }
+            std::vector<float> kd_f((size_t) (dk * nkv * nh_kv), 0.0f);
+            std::vector<float> vd_f((size_t) (dv * nkv * nh_kv), 0.0f);
+            for (int64_t h = 0; h < nh_kv; ++h) {
+                for (int64_t kv = 0; kv < nkv; ++kv) {
+                    float * krow = kd_f.data() + (size_t) ((h * nkv + kv) * dk);
+                    const bool masked_col = (kv >= 64 && kv < 128);
+                    for (int64_t d = 0; d < 32; ++d) {
+                        krow[d] = masked_col ? ((d & 1) ? -2500.0f : 2500.0f) : 2500.0f;
+                    }
+                    for (int64_t d = 32; d < dk; ++d) {
+                        krow[d] = 0.25f * std::cos(0.019f * (float) (d + kv + h + 1));
+                    }
+                    float * vrow = vd_f.data() + (size_t) ((h * nkv + kv) * dv);
+                    for (int64_t d = 0; d < dv; ++d) {
+                        // V = 2500 on 64 near-equal-weight keys -> unnormalized P.V sum ~ 160000 > 65504
+                        vrow[d] = (d == 0) ? 2500.0f : (0.5f * std::sin(0.023f * (float) (d + kv + h + 7)));
+                    }
+                }
+            }
+            std::vector<ggml_fp16_t> kd(kd_f.size()), vd(vd_f.size());
+            ggml_fp32_to_fp16_row(kd_f.data(), kd.data(), (int64_t) kd_f.size());
+            ggml_fp32_to_fp16_row(vd_f.data(), vd.data(), (int64_t) vd_f.size());
+
+            std::vector<ggml_fp16_t> md((size_t) (nkv * mask_nq), ggml_fp32_to_fp16(-INFINITY));
+            for (int64_t q = 0; q < nq; ++q) {
+                for (int64_t kv = 0; kv < nkv; ++kv) {
+                    if (kv < 64 || kv >= 128) {
+                        md[(size_t) (q * nkv + kv)] = ggml_fp32_to_fp16(0.0f);
+                    }
+                }
+            }
+
+            std::vector<float> sd((size_t) nh);
+            for (int64_t i = 0; i < nh; ++i) { sd[(size_t) i] = -1.5f + 0.2f * (float) i; }
+
+            auto eval_ovf = [&](ggml_backend_t backend) {
+                ggml_context * ctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+                ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dk, nq,  nh);
+                ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dk, nkv, nh_kv);
+                ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dv, nkv, nh_kv);
+                ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, nkv, mask_nq);
+                ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh);
+                ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / std::sqrt((float) dk), 0.0f, 0.0f);
+                ggml_flash_attn_ext_set_sinks(out, s);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                ggml_backend_tensor_set(q, qd.data(), 0, ggml_nbytes(q));
+                ggml_backend_tensor_set(k, kd.data(), 0, ggml_nbytes(k));
+                ggml_backend_tensor_set(v, vd.data(), 0, ggml_nbytes(v));
+                ggml_backend_tensor_set(m, md.data(), 0, ggml_nbytes(m));
+                ggml_backend_tensor_set(s, sd.data(), 0, ggml_nbytes(s));
+
+                ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+                ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+                ggml_build_forward_expand(gf, out);
+                ggml_backend_graph_compute(backend, gf);
+
+                std::vector<float> res((size_t) ggml_nelements(out));
+                ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+                ggml_free(ctx_gf);
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return res;
+            };
+
+            if (mode == 1) { setenv("TOSH_FA_PF_W64_DISABLE", "1", 1); }
+            const auto g = eval_ovf(gpu);
+            if (mode == 1) { unsetenv("TOSH_FA_PF_W64_DISABLE"); }
+            const auto c = eval_ovf(cpu);
+            float max_rel = 0.0f;
+            bool finite = true;
+            for (size_t i = 0; i < g.size(); ++i) {
+                if (!std::isfinite(g[i])) { finite = false; break; }
+                const float denom = std::max(1.0f, std::fabs(c[i]));
+                max_rel = std::max(max_rel, std::fabs(g[i] - c[i]) / denom);
+            }
+            const bool ok = finite && max_rel <= 2e-2f;
+            std::printf("Metal vs CPU %-34s: max_rel=%.6g (got[0]=%.4g cpu[0]=%.4g): %s\n",
+                        label, max_rel, g[0], c[0], ok ? "OK" : "FAIL");
             failures += ok ? 0 : 1;
         }
     }

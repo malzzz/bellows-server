@@ -334,16 +334,34 @@ FA_AMD_INST_ASYM(576, 512, 16, 32, "kf16_vf16",   half4,      1, dequantize_f16_
 FA_AMD_INST_ASYM(576, 512, 16, 32, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
 FA_AMD_INST_ASYM(320, 256, 16, 16, "kf16_vf16",   half4,      1, dequantize_f16_t4,  half4,      1, dequantize_f16_t4)
 FA_AMD_INST_ASYM(320, 256, 16, 16, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_INST_ASYM(192, 128, 16, 16, "kf16_vf16",   half4,      1, dequantize_f16_t4,     half4,      1, dequantize_f16_t4)
+FA_AMD_INST_ASYM(192, 128, 16, 16, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_INST_ASYM(192, 128, 16, 16, "kq4_0_vq4_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_INST_ASYM(192, 128, 16, 16, "kq8_0_vf16",  block_q8_0, 8, dequantize_q8_0_t4_h2, half4,      1, dequantize_f16_t4)
+FA_AMD_INST_ASYM(192, 128, 16, 16, "kq4_0_vf16",  block_q4_0, 8, dequantize_q4_0_t4,    half4,      1, dequantize_f16_t4)
+FA_AMD_INST_ASYM(192, 128, 16, 16, "kf16_vq8_0",  half4,      1, dequantize_f16_t4,     block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_INST_ASYM(192, 128, 16, 16, "kf16_vq4_0",  half4,      1, dequantize_f16_t4,     block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_INST_ASYM(192, 128, 16, 16, "kq8_0_vq4_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_INST_ASYM(192, 128, 16, 16, "kq4_0_vq8_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q8_0, 8, dequantize_q8_0_t4_h2)
 #undef FA_AMD_INST_ASYM
-#define FA_AMD_INST_ASYM_W64(dk, dv, nsg, nm, kt, nkk, dkf, vt, nkv, dvf) \
+#define FA_AMD_INST_ASYM_W64(dk, dv, nsg, subw, nm, kt, nkk, dkf, vt, nkv, dvf) \
 template [[host_name("kernel_flash_attn_ext_vec_amd_dk" #dk "_dv" #dv "_" nm "_w64")]] kernel flash_attn_ext_vec_amd_t \
-    kernel_flash_attn_ext_vec_amd<dk, nsg, kt, nkk, dkf, vt, nkv, dvf, 64, 1, 64, dv>; \
+    kernel_flash_attn_ext_vec_amd<dk, nsg, kt, nkk, dkf, vt, nkv, dvf, 64, 1, subw, dv>; \
 template [[host_name("kernel_flash_attn_ext_vec_amd_dk" #dk "_dv" #dv "_" nm "_w64_wg32")]] kernel flash_attn_ext_vec_amd_t \
-    kernel_flash_attn_ext_vec_amd<dk, nsg, kt, nkk, dkf, vt, nkv, dvf, 64, 32, 64, dv>;
-FA_AMD_INST_ASYM_W64(576, 512, 8, "kf16_vf16",   half4,      1, dequantize_f16_t4,  half4,      1, dequantize_f16_t4)
-FA_AMD_INST_ASYM_W64(576, 512, 8, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
-FA_AMD_INST_ASYM_W64(320, 256, 8, "kf16_vf16",   half4,      1, dequantize_f16_t4,  half4,      1, dequantize_f16_t4)
-FA_AMD_INST_ASYM_W64(320, 256, 8, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+    kernel_flash_attn_ext_vec_amd<dk, nsg, kt, nkk, dkf, vt, nkv, dvf, 64, 32, subw, dv>;
+FA_AMD_INST_ASYM_W64(576, 512, 8, 64, "kf16_vf16",   half4,      1, dequantize_f16_t4,  half4,      1, dequantize_f16_t4)
+FA_AMD_INST_ASYM_W64(576, 512, 8, 64, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_INST_ASYM_W64(320, 256, 8, 64, "kf16_vf16",   half4,      1, dequantize_f16_t4,  half4,      1, dequantize_f16_t4)
+FA_AMD_INST_ASYM_W64(320, 256, 8, 64, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_INST_ASYM_W64(192, 128, 8, 16, "kf16_vf16",   half4,      1, dequantize_f16_t4,     half4,      1, dequantize_f16_t4)
+FA_AMD_INST_ASYM_W64(192, 128, 8, 16, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_INST_ASYM_W64(192, 128, 8, 16, "kq4_0_vq4_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_INST_ASYM_W64(192, 128, 8, 16, "kq8_0_vf16",  block_q8_0, 8, dequantize_q8_0_t4_h2, half4,      1, dequantize_f16_t4)
+FA_AMD_INST_ASYM_W64(192, 128, 8, 16, "kq4_0_vf16",  block_q4_0, 8, dequantize_q4_0_t4,    half4,      1, dequantize_f16_t4)
+FA_AMD_INST_ASYM_W64(192, 128, 8, 16, "kf16_vq8_0",  half4,      1, dequantize_f16_t4,     block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_INST_ASYM_W64(192, 128, 8, 16, "kf16_vq4_0",  half4,      1, dequantize_f16_t4,     block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_INST_ASYM_W64(192, 128, 8, 16, "kq8_0_vq4_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_INST_ASYM_W64(192, 128, 8, 16, "kq4_0_vq8_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q8_0, 8, dequantize_q8_0_t4_h2)
 #undef FA_AMD_INST_ASYM_W64
 // wave64 (AMD GCN/Vega): 64-lane simdgroups, so nsg is the host's base count for the
 // head halved (host dispatches simd_width*nsg); a mismatch corrupts the merge. Host
@@ -695,6 +713,15 @@ FA_AMD_TILE_INST_ASYM(576, 512, "kf16_vf16",   half4,      1, dequantize_f16_t4,
 FA_AMD_TILE_INST_ASYM(576, 512, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
 FA_AMD_TILE_INST_ASYM(320, 256, "kf16_vf16",   half4,      1, dequantize_f16_t4,  half4,      1, dequantize_f16_t4)
 FA_AMD_TILE_INST_ASYM(320, 256, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_TILE_INST_ASYM(192, 128, "kf16_vf16",   half4,      1, dequantize_f16_t4,     half4,      1, dequantize_f16_t4)
+FA_AMD_TILE_INST_ASYM(192, 128, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_TILE_INST_ASYM(192, 128, "kq4_0_vq4_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_TILE_INST_ASYM(192, 128, "kq8_0_vf16",  block_q8_0, 8, dequantize_q8_0_t4_h2, half4,      1, dequantize_f16_t4)
+FA_AMD_TILE_INST_ASYM(192, 128, "kq4_0_vf16",  block_q4_0, 8, dequantize_q4_0_t4,    half4,      1, dequantize_f16_t4)
+FA_AMD_TILE_INST_ASYM(192, 128, "kf16_vq8_0",  half4,      1, dequantize_f16_t4,     block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_TILE_INST_ASYM(192, 128, "kf16_vq4_0",  half4,      1, dequantize_f16_t4,     block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_TILE_INST_ASYM(192, 128, "kq8_0_vq4_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_TILE_INST_ASYM(192, 128, "kq4_0_vq8_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q8_0, 8, dequantize_q8_0_t4_h2)
 #undef FA_AMD_TILE_INST_ASYM
 // TurboQuant KV (prefill companion of the FA_AMD_TURBO vec kernels).
 #define FA_AMD_TILE_TURBO(nm, kt, nkk, dkf, vt, nkv, dvf) \
@@ -762,6 +789,15 @@ FA_AMD_TILE_INST_ASYM_W64(576, 512, "kf16_vf16",   half4,      1, dequantize_f16
 FA_AMD_TILE_INST_ASYM_W64(576, 512, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
 FA_AMD_TILE_INST_ASYM_W64(320, 256, "kf16_vf16",   half4,      1, dequantize_f16_t4,  half4,      1, dequantize_f16_t4)
 FA_AMD_TILE_INST_ASYM_W64(320, 256, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_TILE_INST_ASYM_W64(192, 128, "kf16_vf16",   half4,      1, dequantize_f16_t4,     half4,      1, dequantize_f16_t4)
+FA_AMD_TILE_INST_ASYM_W64(192, 128, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_TILE_INST_ASYM_W64(192, 128, "kq4_0_vq4_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_TILE_INST_ASYM_W64(192, 128, "kq8_0_vf16",  block_q8_0, 8, dequantize_q8_0_t4_h2, half4,      1, dequantize_f16_t4)
+FA_AMD_TILE_INST_ASYM_W64(192, 128, "kq4_0_vf16",  block_q4_0, 8, dequantize_q4_0_t4,    half4,      1, dequantize_f16_t4)
+FA_AMD_TILE_INST_ASYM_W64(192, 128, "kf16_vq8_0",  half4,      1, dequantize_f16_t4,     block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_TILE_INST_ASYM_W64(192, 128, "kf16_vq4_0",  half4,      1, dequantize_f16_t4,     block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_TILE_INST_ASYM_W64(192, 128, "kq8_0_vq4_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_TILE_INST_ASYM_W64(192, 128, "kq4_0_vq8_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q8_0, 8, dequantize_q8_0_t4_h2)
 #undef FA_AMD_TILE_INST_ASYM_W64
 // TurboQuant KV wave64 parity. Untested on real hardware.
 #define FA_AMD_TILE_TURBO_W64(nm, kt, nkk, dkf, vt, nkv, dvf) \
@@ -834,6 +870,8 @@ kernel void kernel_flash_attn_ext_pf_amd(
     constexpr short NDC = (DV + 15)/16;  // DK 72 (vision) leaves the top lanes idle
     // half2 run before flushing to float; it has to divide DK, and 576 (MLA) is not a multiple of 128
     constexpr short DKF = DK % 128 == 0 ? 128 : (DK % 64 == 0 ? 64 : DK);
+    // 192/128 models without QK-norm can exceed half range in Q.K/P.V partials; accumulate in f32
+    constexpr bool  FP32_ACC = (DK == 192 && DV == 128);
     constexpr short SQS = DK + 4;
     constexpr short SVS = BK + 4;
     constexpr short SKV = BK*SQS > DV*SVS ? BK*SQS : DV*SVS;
@@ -934,31 +972,51 @@ kernel void kernel_flash_attn_ext_pf_amd(
                 sc[rr][cc] = 0.0f;
             }
         }
-        for (short d0 = 0; d0 < DK; d0 += DKF) {
-            half2 pacc[NQR][NKC];
-            for (short rr = 0; rr < NQR; ++rr) {
-                for (short cc = 0; cc < NKC; ++cc) {
-                    pacc[rr][cc] = 0.0h;
-                }
-            }
-            FOR_UNROLL (short d = 0; d < DKF; d += 2) {
-                half2 av[NQR];
-                half2 bv[NKC];
-                for (short rr = 0; rr < NQR; ++rr) {
-                    av[rr] = *(threadgroup const half2 *) (sq + (qg + NQG*rr)*SQS + d0 + d);
-                }
-                for (short cc = 0; cc < NKC; ++cc) {
-                    bv[cc] = *(threadgroup const half2 *) (skv + (kg + 16*cc)*SQS + d0 + d);
-                }
-                for (short rr = 0; rr < NQR; ++rr) {
+        if (FP32_ACC) {
+            for (short d0 = 0; d0 < DK; d0 += 16) {
+                FOR_UNROLL (short d = 0; d < 16; d += 2) {
+                    float2 av[NQR];
+                    float2 bv[NKC];
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        av[rr] = float2(*(threadgroup const half2 *) (sq + (qg + NQG*rr)*SQS + d0 + d));
+                    }
                     for (short cc = 0; cc < NKC; ++cc) {
-                        pacc[rr][cc] = av[rr]*bv[cc] + pacc[rr][cc];
+                        bv[cc] = float2(*(threadgroup const half2 *) (skv + (kg + 16*cc)*SQS + d0 + d));
+                    }
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        for (short cc = 0; cc < NKC; ++cc) {
+                            sc[rr][cc] = fma(av[rr].x, bv[cc].x, fma(av[rr].y, bv[cc].y, sc[rr][cc]));
+                        }
                     }
                 }
             }
-            for (short rr = 0; rr < NQR; ++rr) {
-                for (short cc = 0; cc < NKC; ++cc) {
-                    sc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
+        } else {
+            for (short d0 = 0; d0 < DK; d0 += DKF) {
+                half2 pacc[NQR][NKC];
+                for (short rr = 0; rr < NQR; ++rr) {
+                    for (short cc = 0; cc < NKC; ++cc) {
+                        pacc[rr][cc] = 0.0h;
+                    }
+                }
+                FOR_UNROLL (short d = 0; d < DKF; d += 2) {
+                    half2 av[NQR];
+                    half2 bv[NKC];
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        av[rr] = *(threadgroup const half2 *) (sq + (qg + NQG*rr)*SQS + d0 + d);
+                    }
+                    for (short cc = 0; cc < NKC; ++cc) {
+                        bv[cc] = *(threadgroup const half2 *) (skv + (kg + 16*cc)*SQS + d0 + d);
+                    }
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        for (short cc = 0; cc < NKC; ++cc) {
+                            pacc[rr][cc] = av[rr]*bv[cc] + pacc[rr][cc];
+                        }
+                    }
+                }
+                for (short rr = 0; rr < NQR; ++rr) {
+                    for (short cc = 0; cc < NKC; ++cc) {
+                        sc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
+                    }
                 }
             }
         }
@@ -984,14 +1042,20 @@ kernel void kernel_flash_attn_ext_pf_amd(
             }
             float mx = -FLT_MAX;
             for (short cc = 0; cc < NKC; ++cc) {
-                if (args.logit_softcap != 0.0f) {
-                    sc[rr][cc] = args.logit_softcap*precise::tanh(sc[rr][cc]);
-                }
                 if (args.has_mask) {
                     const float mval = (float) mv[rr][cc];
-                    sc[rr][cc] += FC_fa_amd_has_bias_idx ? (mval + bv[cc]) : mval;
+                    if (mval <= -1e30f) {
+                        sc[rr][cc] = -INFINITY;
+                    } else {
+                        if (args.logit_softcap != 0.0f) {
+                            sc[rr][cc] = args.logit_softcap*precise::tanh(sc[rr][cc]);
+                        }
+                        sc[rr][cc] += FC_fa_amd_has_bias_idx ? (mval + bv[cc]) : mval;
+                    }
                 } else if (j0 + kg + 16*cc >= args.ne11) {
                     sc[rr][cc] = -INFINITY;
+                } else if (args.logit_softcap != 0.0f) {
+                    sc[rr][cc] = args.logit_softcap*precise::tanh(sc[rr][cc]);
                 }
                 mx = max(mx, sc[rr][cc]);
             }
@@ -1041,32 +1105,53 @@ kernel void kernel_flash_attn_ext_pf_amd(
             continue;
         }
 
-        for (short j = 0; j < BK; j += BK) {
-            half2 pacc[NQR][NDC];
-            for (short rr = 0; rr < NQR; ++rr) {
-                for (short dd = 0; dd < NDC; ++dd) {
-                    pacc[rr][dd] = 0.0h;
-                }
-            }
-            FOR_UNROLL (short jj = 0; jj < BK; jj += 2) {
-                half2 pv[NQR];
-                half2 vv[NDC];
-                for (short rr = 0; rr < NQR; ++rr) {
-                    pv[rr] = *(threadgroup const half2 *) (sp + (qg + NQG*rr)*SVS + j + jj);
-                }
-                for (short dd = 0; dd < NDC; ++dd) {
-                    vv[dd] = DV % 16 == 0 || kg + 16*dd < DV
-                        ? *(threadgroup const half2 *) (skv + (kg + 16*dd)*SVS + j + jj) : 0.0h;
-                }
-                for (short rr = 0; rr < NQR; ++rr) {
+        if (FP32_ACC) {
+            for (short j = 0; j < BK; j += 16) {
+                FOR_UNROLL (short jj = 0; jj < 16; jj += 2) {
+                    float2 pv[NQR];
+                    float2 vv[NDC];
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        pv[rr] = float2(*(threadgroup const half2 *) (sp + (qg + NQG*rr)*SVS + j + jj));
+                    }
                     for (short dd = 0; dd < NDC; ++dd) {
-                        pacc[rr][dd] = pv[rr]*vv[dd] + pacc[rr][dd];
+                        vv[dd] = DV % 16 == 0 || kg + 16*dd < DV
+                            ? float2(*(threadgroup const half2 *) (skv + (kg + 16*dd)*SVS + j + jj)) : float2(0.0f);
+                    }
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        for (short dd = 0; dd < NDC; ++dd) {
+                            acc[rr][dd] = fma(pv[rr].x, vv[dd].x, fma(pv[rr].y, vv[dd].y, acc[rr][dd]));
+                        }
                     }
                 }
             }
-            for (short rr = 0; rr < NQR; ++rr) {
-                for (short dd = 0; dd < NDC; ++dd) {
-                    acc[rr][dd] += (float) pacc[rr][dd][0] + (float) pacc[rr][dd][1];
+        } else {
+            for (short j = 0; j < BK; j += BK) {
+                half2 pacc[NQR][NDC];
+                for (short rr = 0; rr < NQR; ++rr) {
+                    for (short dd = 0; dd < NDC; ++dd) {
+                        pacc[rr][dd] = 0.0h;
+                    }
+                }
+                FOR_UNROLL (short jj = 0; jj < BK; jj += 2) {
+                    half2 pv[NQR];
+                    half2 vv[NDC];
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        pv[rr] = *(threadgroup const half2 *) (sp + (qg + NQG*rr)*SVS + j + jj);
+                    }
+                    for (short dd = 0; dd < NDC; ++dd) {
+                        vv[dd] = DV % 16 == 0 || kg + 16*dd < DV
+                            ? *(threadgroup const half2 *) (skv + (kg + 16*dd)*SVS + j + jj) : 0.0h;
+                    }
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        for (short dd = 0; dd < NDC; ++dd) {
+                            pacc[rr][dd] = pv[rr]*vv[dd] + pacc[rr][dd];
+                        }
+                    }
+                }
+                for (short rr = 0; rr < NQR; ++rr) {
+                    for (short dd = 0; dd < NDC; ++dd) {
+                        acc[rr][dd] += (float) pacc[rr][dd][0] + (float) pacc[rr][dd][1];
+                    }
                 }
             }
         }
@@ -1180,6 +1265,15 @@ FA_AMD_PF_INST_DV(576, 512, 16, 32, "kf16_vf16",  half4,      1, dequantize_f16_
 FA_AMD_PF_INST_DV(576, 512, 16, 32, "kq8_0_vf16", block_q8_0, 8, dequantize_q8_0_t4_h2, half4, 1, dequantize_f16_t4)
 FA_AMD_PF_INST_DV(320, 256, 16, 32, "kf16_vf16",   half4,      1, dequantize_f16_t4,  half4,      1, dequantize_f16_t4)
 FA_AMD_PF_INST_DV(320, 256, 16, 32, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_PF_INST_DV(192, 128, 64, 64, "kf16_vf16",   half4,      1, dequantize_f16_t4,     half4,      1, dequantize_f16_t4)
+FA_AMD_PF_INST_DV(192, 128, 64, 64, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_PF_INST_DV(192, 128, 64, 64, "kq4_0_vq4_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_PF_INST_DV(192, 128, 64, 64, "kq8_0_vf16",  block_q8_0, 8, dequantize_q8_0_t4_h2, half4,      1, dequantize_f16_t4)
+FA_AMD_PF_INST_DV(192, 128, 64, 64, "kq4_0_vf16",  block_q4_0, 8, dequantize_q4_0_t4,    half4,      1, dequantize_f16_t4)
+FA_AMD_PF_INST_DV(192, 128, 64, 64, "kf16_vq8_0",  half4,      1, dequantize_f16_t4,     block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_PF_INST_DV(192, 128, 64, 64, "kf16_vq4_0",  half4,      1, dequantize_f16_t4,     block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_PF_INST_DV(192, 128, 64, 64, "kq8_0_vq4_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_PF_INST_DV(192, 128, 64, 64, "kq4_0_vq8_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q8_0, 8, dequantize_q8_0_t4_h2)
 #undef FA_AMD_PF_512
 #undef FA_AMD_PF_PAIR
 #undef FA_AMD_PF_INST

@@ -86,17 +86,21 @@ kernel void kernel_flash_attn_ext_gqa_w64(
         }
     }
 
-    half4 myq[NCK];
+    // 192/128 models without QK-norm can exceed half range in unscaled Q.K; keep Q and dot in f32
+    constexpr bool FP32_QK = (DK == 192 && DV == 128);
+    using q_vec_t = typename conditional<FP32_QK, float4, half4>::type;
+
+    q_vec_t myq[NCK];
     if (valid_sw) {
         device const float4 * q4 = (device const float4 *)
             (q + (uint64_t) iq1 * args.nb01 + (uint64_t) iq2 * args.nb02 + (uint64_t) iq3 * args.nb03);
         FOR_UNROLL (short c = 0; c < NCK; ++c) {
             const short ch = lch + c * SUBW;
-            myq[c] = (DK4 % SUBW == 0 || ch < DK4) ? (half4) q4[ch] : half4(0.0h);
+            myq[c] = (DK4 % SUBW == 0 || ch < DK4) ? q_vec_t(q4[ch]) : q_vec_t(0);
         }
     } else {
         FOR_UNROLL (short c = 0; c < NCK; ++c) {
-            myq[c] = half4(0.0h);
+            myq[c] = q_vec_t(0);
         }
     }
 
@@ -318,28 +322,44 @@ kernel void kernel_flash_attn_ext_gqa_w64(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
-            // Score 4 keys at a time using packed half2 FMAs (flushed to f32 per 4-key group).
+            // Score 4 keys at a time (f32 for 192/128 outlier safety, packed half2 FMAs otherwise).
             float sc_my = -INFINITY;
             FOR_UNROLL (short t0 = 0; t0 < BK; t0 += 4) {
-                half2 p0 = half2(0.0h), p1 = half2(0.0h), p2 = half2(0.0h), p3 = half2(0.0h);
-                FOR_UNROLL (short c = 0; c < NCK; ++c) {
-                    const short ch = lch + c * SUBW;
-                    if (DK4 % SUBW == 0 || ch < DK4) {
-                        const half4 qv = myq[c];
-                        const half4 k0 = sK[(t0 + 0) * DK4 + ch];
-                        const half4 k1 = sK[(t0 + 1) * DK4 + ch];
-                        const half4 k2 = sK[(t0 + 2) * DK4 + ch];
-                        const half4 k3 = sK[(t0 + 3) * DK4 + ch];
-                        p0 = fma(qv.xy, k0.xy, fma(qv.zw, k0.zw, p0));
-                        p1 = fma(qv.xy, k1.xy, fma(qv.zw, k1.zw, p1));
-                        p2 = fma(qv.xy, k2.xy, fma(qv.zw, k2.zw, p2));
-                        p3 = fma(qv.xy, k3.xy, fma(qv.zw, k3.zw, p3));
+                float d0, d1, d2, d3;
+                if (FP32_QK) {
+                    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+                    FOR_UNROLL (short c = 0; c < NCK; ++c) {
+                        const short ch = lch + c * SUBW;
+                        if (DK4 % SUBW == 0 || ch < DK4) {
+                            const float4 qv = float4(myq[c]);
+                            p0 += dot(qv, float4(sK[(t0 + 0) * DK4 + ch]));
+                            p1 += dot(qv, float4(sK[(t0 + 1) * DK4 + ch]));
+                            p2 += dot(qv, float4(sK[(t0 + 2) * DK4 + ch]));
+                            p3 += dot(qv, float4(sK[(t0 + 3) * DK4 + ch]));
+                        }
                     }
+                    d0 = p0; d1 = p1; d2 = p2; d3 = p3;
+                } else {
+                    half2 p0 = half2(0.0h), p1 = half2(0.0h), p2 = half2(0.0h), p3 = half2(0.0h);
+                    FOR_UNROLL (short c = 0; c < NCK; ++c) {
+                        const short ch = lch + c * SUBW;
+                        if (DK4 % SUBW == 0 || ch < DK4) {
+                            const half4 qv = half4(myq[c]);
+                            const half4 k0 = sK[(t0 + 0) * DK4 + ch];
+                            const half4 k1 = sK[(t0 + 1) * DK4 + ch];
+                            const half4 k2 = sK[(t0 + 2) * DK4 + ch];
+                            const half4 k3 = sK[(t0 + 3) * DK4 + ch];
+                            p0 = fma(qv.xy, k0.xy, fma(qv.zw, k0.zw, p0));
+                            p1 = fma(qv.xy, k1.xy, fma(qv.zw, k1.zw, p1));
+                            p2 = fma(qv.xy, k2.xy, fma(qv.zw, k2.zw, p2));
+                            p3 = fma(qv.xy, k3.xy, fma(qv.zw, k3.zw, p3));
+                        }
+                    }
+                    d0 = (float) p0.x + (float) p0.y;
+                    d1 = (float) p1.x + (float) p1.y;
+                    d2 = (float) p2.x + (float) p2.y;
+                    d3 = (float) p3.x + (float) p3.y;
                 }
-                float d0 = (float) p0.x + (float) p0.y;
-                float d1 = (float) p1.x + (float) p1.y;
-                float d2 = (float) p2.x + (float) p2.y;
-                float d3 = (float) p3.x + (float) p3.y;
                 if (USE_RS4) {
                     const bool b_hi = (lch & (SUBW / 2)) != 0;
                     d0 = (b_hi ? d2 : d0) + simd_shuffle_xor(b_hi ? d0 : d2, (ushort) (SUBW / 2));
@@ -666,6 +686,23 @@ FA_GQA_ASYM(320, 256,  2, 16, 32, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_
 FA_GQA_ASYM(320, 256,  4, 16, 32, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
 FA_GQA_ASYM(320, 256,  8, 16, 32, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
 FA_GQA_ASYM(320, 256, 16, 16, 32, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+// Asymmetric 192/128 heads (MiMo2 / DeepSeek-V2/V3): K and V are separate caches, so cover all 9 F16/Q8_0/Q4_0 pairs.
+#define FA_GQA_ASYM_192_PAIR(nm, kt, nkk, dkf, vt, nkv, dvf) \
+    FA_GQA_ASYM(192, 128,  2, 16, 32, nm, kt, nkk, dkf, vt, nkv, dvf) \
+    FA_GQA_ASYM(192, 128,  4, 16, 32, nm, kt, nkk, dkf, vt, nkv, dvf) \
+    FA_GQA_ASYM(192, 128,  8, 16, 32, nm, kt, nkk, dkf, vt, nkv, dvf) \
+    FA_GQA_ASYM(192, 128, 16, 16, 32, nm, kt, nkk, dkf, vt, nkv, dvf)
+
+FA_GQA_ASYM_192_PAIR("kf16_vf16",   half4,      1, dequantize_f16_t4,     half4,      1, dequantize_f16_t4)
+FA_GQA_ASYM_192_PAIR("kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_GQA_ASYM_192_PAIR("kq4_0_vq4_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q4_0, 8, dequantize_q4_0_t4)
+FA_GQA_ASYM_192_PAIR("kq8_0_vf16",  block_q8_0, 8, dequantize_q8_0_t4_h2, half4,      1, dequantize_f16_t4)
+FA_GQA_ASYM_192_PAIR("kq4_0_vf16",  block_q4_0, 8, dequantize_q4_0_t4,    half4,      1, dequantize_f16_t4)
+FA_GQA_ASYM_192_PAIR("kf16_vq8_0",  half4,      1, dequantize_f16_t4,     block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_GQA_ASYM_192_PAIR("kf16_vq4_0",  half4,      1, dequantize_f16_t4,     block_q4_0, 8, dequantize_q4_0_t4)
+FA_GQA_ASYM_192_PAIR("kq8_0_vq4_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q4_0, 8, dequantize_q4_0_t4)
+FA_GQA_ASYM_192_PAIR("kq4_0_vq8_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q8_0, 8, dequantize_q8_0_t4_h2)
+#undef FA_GQA_ASYM_192_PAIR
 
 // TurboQuant KV pairs (dk 128, 256, 384, 512, 640).
 #define FA_GQA_TURBO_PAIR(nm, kt, nkk, dkf, vt, nkv, dvf) \

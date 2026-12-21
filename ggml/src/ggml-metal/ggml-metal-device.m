@@ -3773,14 +3773,18 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 if (simple) {
                     return true;
                 }
-                // MLA: asymmetric head, K is the latent plus the rope tail and V is the bare
-                // latent. deepseek2 is 576/512; mistral4 has a 256-wide latent, so 320/256.
+                // Asymmetric heads: MLA (576/512 DeepSeek, 320/256 Mistral4) and 192/128 (MiMo2 / DeepSeek-V2/V3).
                 const int64_t dv = op->src[2]->ne[0];
                 const bool mla_amd =
                     ((dk == 576 && dv == 512) || (dk == 320 && dv == 256)) &&
                     (kt == GGML_TYPE_F16 || kt == GGML_TYPE_Q8_0) && kt == vt &&
                     max_bias == 0.0f && softcap == 0.0f;
-                if (mla_amd) {
+                const bool asym_192_amd =
+                    (dk == 192 && dv == 128) &&
+                    (kt == GGML_TYPE_F16 || kt == GGML_TYPE_Q8_0 || kt == GGML_TYPE_Q4_0) &&
+                    (vt == GGML_TYPE_F16 || vt == GGML_TYPE_Q8_0 || vt == GGML_TYPE_Q4_0) &&
+                    max_bias == 0.0f;
+                if (mla_amd || asym_192_amd) {
                     return true;
                 }
             }

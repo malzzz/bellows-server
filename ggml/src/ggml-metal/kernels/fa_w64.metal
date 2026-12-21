@@ -38,6 +38,8 @@ kernel void kernel_flash_attn_ext_pf_amd_w64(
     constexpr short NDC = (DV + LG - 1)/LG;  // DK 72 (vision) leaves the top lanes idle
     // half2 run before flushing to float; it has to divide DK, and 576 (MLA) is not a multiple of 128
     constexpr short DKF = DK % 128 == 0 ? 128 : (DK % 64 == 0 ? 64 : DK);
+    // 192/128 models without QK-norm can exceed half range in Q.K/P.V partials; accumulate in f32
+    constexpr bool  FP32_ACC = (DK == 192 && DV == 128);
     constexpr short SQS = DK + 4;
     constexpr short SVS = BK + 4;
     // int, not short: a 128-key block overflows it (BK*SQS passes 32767) and the array
@@ -161,31 +163,51 @@ kernel void kernel_flash_attn_ext_pf_amd_w64(
                 sc[rr][cc] = 0.0f;
             }
         }
-        for (short d0 = 0; d0 < DK; d0 += DKF) {
-            half2 pacc[NQR][NKC];
-            for (short rr = 0; rr < NQR; ++rr) {
-                for (short cc = 0; cc < NKC; ++cc) {
-                    pacc[rr][cc] = 0.0h;
-                }
-            }
-            FOR_UNROLL (short d = 0; d < DKF; d += 2) {
-                half2 av[NQR];
-                half2 bv[NKC];
-                for (short rr = 0; rr < NQR; ++rr) {
-                    av[rr] = *(threadgroup const half2 *) (sq + (qg + NQG*rr)*SQS + d0 + d);
-                }
-                for (short cc = 0; cc < NKC; ++cc) {
-                    bv[cc] = *(threadgroup const half2 *) (skv + (kg + LG*cc)*SQS + d0 + d);
-                }
-                for (short rr = 0; rr < NQR; ++rr) {
+        if (FP32_ACC) {
+            for (short d0 = 0; d0 < DK; d0 += 16) {
+                FOR_UNROLL (short d = 0; d < 16; d += 2) {
+                    float2 av[NQR];
+                    float2 bv[NKC];
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        av[rr] = float2(*(threadgroup const half2 *) (sq + (qg + NQG*rr)*SQS + d0 + d));
+                    }
                     for (short cc = 0; cc < NKC; ++cc) {
-                        pacc[rr][cc] = av[rr]*bv[cc] + pacc[rr][cc];
+                        bv[cc] = float2(*(threadgroup const half2 *) (skv + (kg + LG*cc)*SQS + d0 + d));
+                    }
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        for (short cc = 0; cc < NKC; ++cc) {
+                            sc[rr][cc] = fma(av[rr].x, bv[cc].x, fma(av[rr].y, bv[cc].y, sc[rr][cc]));
+                        }
                     }
                 }
             }
-            for (short rr = 0; rr < NQR; ++rr) {
-                for (short cc = 0; cc < NKC; ++cc) {
-                    sc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
+        } else {
+            for (short d0 = 0; d0 < DK; d0 += DKF) {
+                half2 pacc[NQR][NKC];
+                for (short rr = 0; rr < NQR; ++rr) {
+                    for (short cc = 0; cc < NKC; ++cc) {
+                        pacc[rr][cc] = 0.0h;
+                    }
+                }
+                FOR_UNROLL (short d = 0; d < DKF; d += 2) {
+                    half2 av[NQR];
+                    half2 bv[NKC];
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        av[rr] = *(threadgroup const half2 *) (sq + (qg + NQG*rr)*SQS + d0 + d);
+                    }
+                    for (short cc = 0; cc < NKC; ++cc) {
+                        bv[cc] = *(threadgroup const half2 *) (skv + (kg + LG*cc)*SQS + d0 + d);
+                    }
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        for (short cc = 0; cc < NKC; ++cc) {
+                            pacc[rr][cc] = av[rr]*bv[cc] + pacc[rr][cc];
+                        }
+                    }
+                }
+                for (short rr = 0; rr < NQR; ++rr) {
+                    for (short cc = 0; cc < NKC; ++cc) {
+                        sc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
+                    }
                 }
             }
         }
@@ -211,14 +233,20 @@ kernel void kernel_flash_attn_ext_pf_amd_w64(
             }
             float mx = -FLT_MAX;
             for (short cc = 0; cc < NKC; ++cc) {
-                if (args.logit_softcap != 0.0f) {
-                    sc[rr][cc] = args.logit_softcap*precise::tanh(sc[rr][cc]);
-                }
                 if (args.has_mask) {
                     const float mval = (float) mv[rr][cc];
-                    sc[rr][cc] += FC_fa_amd_has_bias_idx ? (mval + bv[cc]) : mval;
+                    if (mval <= -1e30f) {
+                        sc[rr][cc] = -INFINITY;
+                    } else {
+                        if (args.logit_softcap != 0.0f) {
+                            sc[rr][cc] = args.logit_softcap*precise::tanh(sc[rr][cc]);
+                        }
+                        sc[rr][cc] += FC_fa_amd_has_bias_idx ? (mval + bv[cc]) : mval;
+                    }
                 } else if (j0 + kg + LG*cc >= args.ne11) {
                     sc[rr][cc] = -INFINITY;
+                } else if (args.logit_softcap != 0.0f) {
+                    sc[rr][cc] = args.logit_softcap*precise::tanh(sc[rr][cc]);
                 }
                 mx = max(mx, sc[rr][cc]);
             }
@@ -268,32 +296,53 @@ kernel void kernel_flash_attn_ext_pf_amd_w64(
             continue;
         }
 
-        for (short j = 0; j < BK; j += BK) {
-            half2 pacc[NQR][NDC];
-            for (short rr = 0; rr < NQR; ++rr) {
-                for (short dd = 0; dd < NDC; ++dd) {
-                    pacc[rr][dd] = 0.0h;
-                }
-            }
-            FOR_UNROLL (short jj = 0; jj < BK; jj += 2) {
-                half2 pv[NQR];
-                half2 vv[NDC];
-                for (short rr = 0; rr < NQR; ++rr) {
-                    pv[rr] = *(threadgroup const half2 *) (sp + (qg + NQG*rr)*SVS + j + jj);
-                }
-                for (short dd = 0; dd < NDC; ++dd) {
-                    vv[dd] = DV % LG == 0 || kg + LG*dd < DV
-                        ? *(threadgroup const half2 *) (skv + (kg + LG*dd)*SVS + j + jj) : 0.0h;
-                }
-                for (short rr = 0; rr < NQR; ++rr) {
+        if (FP32_ACC) {
+            for (short j = 0; j < BK; j += 16) {
+                FOR_UNROLL (short jj = 0; jj < 16; jj += 2) {
+                    float2 pv[NQR];
+                    float2 vv[NDC];
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        pv[rr] = float2(*(threadgroup const half2 *) (sp + (qg + NQG*rr)*SVS + j + jj));
+                    }
                     for (short dd = 0; dd < NDC; ++dd) {
-                        pacc[rr][dd] = pv[rr]*vv[dd] + pacc[rr][dd];
+                        vv[dd] = DV % LG == 0 || kg + LG*dd < DV
+                            ? float2(*(threadgroup const half2 *) (skv + (kg + LG*dd)*SVS + j + jj)) : float2(0.0f);
+                    }
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        for (short dd = 0; dd < NDC; ++dd) {
+                            acc[rr][dd] = fma(pv[rr].x, vv[dd].x, fma(pv[rr].y, vv[dd].y, acc[rr][dd]));
+                        }
                     }
                 }
             }
-            for (short rr = 0; rr < NQR; ++rr) {
-                for (short dd = 0; dd < NDC; ++dd) {
-                    acc[rr][dd] += (float) pacc[rr][dd][0] + (float) pacc[rr][dd][1];
+        } else {
+            for (short j = 0; j < BK; j += BK) {
+                half2 pacc[NQR][NDC];
+                for (short rr = 0; rr < NQR; ++rr) {
+                    for (short dd = 0; dd < NDC; ++dd) {
+                        pacc[rr][dd] = 0.0h;
+                    }
+                }
+                FOR_UNROLL (short jj = 0; jj < BK; jj += 2) {
+                    half2 pv[NQR];
+                    half2 vv[NDC];
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        pv[rr] = *(threadgroup const half2 *) (sp + (qg + NQG*rr)*SVS + j + jj);
+                    }
+                    for (short dd = 0; dd < NDC; ++dd) {
+                        vv[dd] = DV % LG == 0 || kg + LG*dd < DV
+                            ? *(threadgroup const half2 *) (skv + (kg + LG*dd)*SVS + j + jj) : 0.0h;
+                    }
+                    for (short rr = 0; rr < NQR; ++rr) {
+                        for (short dd = 0; dd < NDC; ++dd) {
+                            pacc[rr][dd] = pv[rr]*vv[dd] + pacc[rr][dd];
+                        }
+                    }
+                }
+                for (short rr = 0; rr < NQR; ++rr) {
+                    for (short dd = 0; dd < NDC; ++dd) {
+                        acc[rr][dd] += (float) pacc[rr][dd][0] + (float) pacc[rr][dd][1];
+                    }
                 }
             }
         }
@@ -435,3 +484,12 @@ FA_AMD_PF_W64_INST_DV(576, 512, 16, 32, 16, "kf16_vf16",  half4,      1, dequant
 FA_AMD_PF_W64_INST_DV(576, 512, 16, 32, 16, "kq8_0_vf16", block_q8_0, 8, dequantize_q8_0_t4_h2, half4, 1, dequantize_f16_t4)
 FA_AMD_PF_W64_INST_DV(320, 256, 16, 32, 16, "kf16_vf16",   half4,      1, dequantize_f16_t4,  half4,      1, dequantize_f16_t4)
 FA_AMD_PF_W64_INST_DV(320, 256, 16, 32, 16, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_PF_W64_INST_DV(192, 128, 64, 64, 16, "kf16_vf16",   half4,      1, dequantize_f16_t4,     half4,      1, dequantize_f16_t4)
+FA_AMD_PF_W64_INST_DV(192, 128, 64, 64, 16, "kq8_0_vq8_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_PF_W64_INST_DV(192, 128, 64, 64, 16, "kq4_0_vq4_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_PF_W64_INST_DV(192, 128, 64, 64, 16, "kq8_0_vf16",  block_q8_0, 8, dequantize_q8_0_t4_h2, half4,      1, dequantize_f16_t4)
+FA_AMD_PF_W64_INST_DV(192, 128, 64, 64, 16, "kq4_0_vf16",  block_q4_0, 8, dequantize_q4_0_t4,    half4,      1, dequantize_f16_t4)
+FA_AMD_PF_W64_INST_DV(192, 128, 64, 64, 16, "kf16_vq8_0",  half4,      1, dequantize_f16_t4,     block_q8_0, 8, dequantize_q8_0_t4_h2)
+FA_AMD_PF_W64_INST_DV(192, 128, 64, 64, 16, "kf16_vq4_0",  half4,      1, dequantize_f16_t4,     block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_PF_W64_INST_DV(192, 128, 64, 64, 16, "kq8_0_vq4_0", block_q8_0, 8, dequantize_q8_0_t4_h2, block_q4_0, 8, dequantize_q4_0_t4)
+FA_AMD_PF_W64_INST_DV(192, 128, 64, 64, 16, "kq4_0_vq8_0", block_q4_0, 8, dequantize_q4_0_t4,    block_q8_0, 8, dequantize_q8_0_t4_h2)

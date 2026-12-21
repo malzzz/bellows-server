@@ -9282,6 +9282,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     const auto fa_amd_is_turbo = [](enum ggml_type t) {
         return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0;
     };
+    const auto fa_amd_is_std_kv = [](enum ggml_type t) {
+        return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0;
+    };
+    const bool fa_amd_192_128 =
+        ne00 == 192 && ne20 == 128 &&
+        fa_amd_is_std_kv(op->src[1]->type) && fa_amd_is_std_kv(op->src[2]->type);
     const bool fa_amd_turbo_kv = fa_amd_is_turbo(op->src[1]->type) || fa_amd_is_turbo(op->src[2]->type);
     if (ne00 == ne20 &&
         (ne00 == 64 || ne00 == 128 || ne00 == 256 || ne00 == 512 ||
@@ -9293,8 +9299,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             snprintf(fa_amd_pipeline, sizeof(fa_amd_pipeline), "kernel_flash_attn_ext_vec_amd_dk%d_k%s_v%s%s", (int) ne00, ks, vs,
                      props_dev->simd_width == 64 ? "_w64" : "");
         }
-    } else if (((ne00 == 576 && ne20 == 512) || (ne00 == 320 && ne20 == 256)) &&
-               op->src[1]->type == op->src[2]->type) {
+    } else if ((((ne00 == 576 && ne20 == 512) || (ne00 == 320 && ne20 == 256)) &&
+                op->src[1]->type == op->src[2]->type) ||
+               fa_amd_192_128) {
         const char * ks = ggml_metal_fa_amd_type_suffix(op->src[1]->type);
         const char * vs = ggml_metal_fa_amd_type_suffix(op->src[2]->type);
         if (ks && vs) {
@@ -9373,13 +9380,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         const bool fa_pf_mla = pfmla && ne00 == 576 && ne20 == 512 &&
                                op->src[2]->type == GGML_TYPE_F16;
         const bool fa_pf_mla320 = ne00 == 320 && ne20 == 256 && op->src[1]->type == op->src[2]->type;
+        const bool fa_pf_192    = fa_amd_192_128;
         // BQ must match the instantiation: dispatching in wider blocks than the kernel
         // covers leaves most queries uncomputed
         int fa_pf_bq = (ne00 == 256 || ne00 == 160) ? 32
             : ((fa_pf_512 || fa_pf_mla || fa_pf_mla320) ? 16 : 64);
         const bool fa_pf_head_ok =
             ne00 == 64 || ne00 == 128 || ne00 == 256 || fa_amd_dk72 || fa_amd_unet || fa_pf_512 ||
-            fa_pf_mla || fa_pf_mla320;
+            fa_pf_mla || fa_pf_mla320 || fa_pf_192;
         // PF always dispatches 256 threads and subdivides them into logical
         // 16-lane query groups, so the same specialization works on wave32
         // (8 physical simdgroups) and wave64 (4 physical simdgroups).
@@ -9588,7 +9596,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         }();
         const bool wg_wide_head =
             ne00 == 256 || ne00 == 512 || (ne00 == 576 && ne20 == 512) ||
-            (ne00 == 320 && ne20 == 256);
+            (ne00 == 320 && ne20 == 256) || (ne00 == 192 && ne20 == 128);
         const int64_t wg_dk128_min_kv = wg_dk128_env >= 0 ? wg_dk128_env
                                       : (props_dev->simd_width == 64 ? ggml_metal_fa_wg_dk128_min_kv_w64(ne02, ne12) : 24576);
         const bool wg_dk128_width_ok = props_dev->simd_width == 32 || props_dev->simd_width == 64;
