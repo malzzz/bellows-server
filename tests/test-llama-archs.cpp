@@ -1435,6 +1435,151 @@ static double check_qwen4exp_qsa_bound(
     return nmse(logits_eager, logits_default);
 }
 
+// verify cross-placement sequence state save/restore (CPU <-> dev) for both non-replay and rs_replay modes
+static double check_state_roundtrip(
+        llama_model * model_cpu, llama_model * model_dev,
+        const std::vector<llama_token> & tokens,
+        const std::vector<float> & logits_cpu,
+        const std::vector<float> & logits_dev) {
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model_cpu));
+    const uint32_t n_tokens = tokens.size();
+    const uint32_t split    = n_tokens / 2;
+    GGML_ASSERT(split >= 4 && split < n_tokens);
+
+    const std::vector<float> ref_cpu(logits_cpu.begin() + (size_t) split * n_vocab, logits_cpu.end());
+    const std::vector<float> ref_dev(logits_dev.begin() + (size_t) split * n_vocab, logits_dev.end());
+
+    double max_nmse = 0.0;
+    for (const uint32_t n_rs_seq : { 0u, 2u }) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        cp.n_ubatch        = 64;
+        cp.n_rs_seq        = n_rs_seq;
+
+        llama_context_ptr ctx_cpu(llama_init_from_model(model_cpu, cp));
+        llama_context_ptr ctx_dev(llama_init_from_model(model_dev, cp));
+        if (!ctx_cpu || !ctx_dev) {
+            throw std::runtime_error("failed to create state roundtrip contexts");
+        }
+
+        auto prefill_half = [&](llama_context * lctx) {
+            llama_memory_clear(llama_get_memory(lctx), true);
+            common_batch batch(lctx);
+            const uint32_t first_end = n_rs_seq > 0 ? split - 2 : split;
+            for (uint32_t pos = 0; pos < first_end; ++pos) {
+                batch.add(tokens[pos], pos, 0, false);
+            }
+            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("state roundtrip prefill chunk 0 failed");
+            }
+            if (n_rs_seq > 0) {
+                // small ubatch triggers rs_replay pending storage so r/spk/spv/spgb carry live state
+                batch.clear();
+                for (uint32_t pos = first_end; pos < split; ++pos) {
+                    batch.add(tokens[pos], pos, 0, false);
+                }
+                if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("state roundtrip prefill chunk 1 failed");
+                }
+            }
+        };
+
+        auto decode_second_half = [&](llama_context * lctx) {
+            common_batch batch(lctx);
+            for (uint32_t pos = split; pos < n_tokens; ++pos) {
+                batch.add(tokens[pos], pos, 0, true);
+            }
+            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("state roundtrip tail decode failed");
+            }
+            std::vector<float> out;
+            out.reserve((size_t) (n_tokens - split) * n_vocab);
+            for (uint32_t i = 0; i < n_tokens - split; ++i) {
+                const float * lg = llama_get_logits_ith(lctx, i);
+                out.insert(out.end(), lg, lg + n_vocab);
+            }
+            return out;
+        };
+
+        auto transfer = [](llama_context * src, llama_context * dst) {
+            const size_t sz = llama_state_seq_get_size(src, 0);
+            std::vector<uint8_t> buf(sz);
+            const size_t written = llama_state_seq_get_data(src, buf.data(), buf.size(), 0);
+            if (written != sz) {
+                throw std::runtime_error("llama_state_seq_get_data size mismatch");
+            }
+            llama_memory_clear(llama_get_memory(dst), true);
+            const size_t read = llama_state_seq_set_data(dst, buf.data(), buf.size(), 0);
+            if (read != sz) {
+                throw std::runtime_error("llama_state_seq_set_data size mismatch");
+            }
+        };
+
+        // CPU -> dev
+        prefill_half(ctx_cpu.get());
+        transfer(ctx_cpu.get(), ctx_dev.get());
+        max_nmse = std::max(max_nmse, nmse(ref_dev, decode_second_half(ctx_dev.get())));
+
+        // dev -> CPU
+        prefill_half(ctx_dev.get());
+        transfer(ctx_dev.get(), ctx_cpu.get());
+        max_nmse = std::max(max_nmse, nmse(ref_cpu, decode_second_half(ctx_cpu.get())));
+    }
+    return max_nmse;
+}
+
+// verify NemoChonk -sm tensor with non-power-of-two head ratios (S_v=128 not divisible by H_v/H_dev) and uneven tensor_split
+static double check_nemochonk_uneven_tensor_split(
+        const size_t seed, const float stdev,
+        const std::vector<ggml_backend_dev_t> & devs,
+        const std::vector<llama_token> & tokens,
+        const llama_model_tensor_buft_override * overrides) {
+    GGML_ASSERT(devs.size() >= 2);
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_NEMOCHONK, true);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_NEMOCHONK, LLM_KV_SSM_GROUP_COUNT).c_str(),     6);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_NEMOCHONK, LLM_KV_SSM_TIME_STEP_RANK).c_str(),  6);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(LLM_ARCH_NEMOCHONK, LLM_KV_SSM_INNER_SIZE).c_str(),      6 * 64);
+
+    auto cpu_mc = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, false, overrides);
+    const std::vector<float> logits_cpu = get_logits(cpu_mc.first.get(), cpu_mc.second.get(), tokens, false);
+
+    llama_model_params mp = llama_model_default_params();
+    mp.progress_callback = silent_model_load_progress;
+    std::vector<ggml_backend_dev_t> devs_copy = devs;
+    devs_copy.push_back(nullptr);
+    mp.devices = devs_copy.data();
+    mp.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+    mp.tensor_buft_overrides = overrides;
+    std::vector<float> ts(devs.size());
+    for (size_t i = 0; i < devs.size(); ++i) {
+        ts[i] = (float) (i + 1);
+    }
+    mp.tensor_split = ts.data();
+
+    tensor_data_params tdp = { seed, stdev, false };
+    llama_model_ptr model_dev(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tdp, mp));
+    if (!model_dev) {
+        throw std::runtime_error("failed to create uneven nemochonk model");
+    }
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 0;
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.n_ubatch        = 64;
+    llama_context_ptr ctx_dev(llama_init_from_model(model_dev.get(), cp));
+    if (!ctx_dev) {
+        throw std::runtime_error("failed to create uneven nemochonk context");
+    }
+
+    const std::vector<float> logits_dev = get_logits(model_dev.get(), ctx_dev.get(), tokens, false);
+    double max_nmse = nmse(logits_cpu, logits_dev);
+    max_nmse = std::max(max_nmse, check_draft_rollback(model_dev.get(), tokens, logits_dev));
+    max_nmse = std::max(max_nmse, check_state_roundtrip(cpu_mc.first.get(), model_dev.get(), tokens, logits_cpu, logits_dev));
+    return max_nmse;
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1879,14 +2024,33 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             test_ok = false;
                         }
 
-                        // the k-pool layout is updated in place when drafts are rejected
-                        // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
-                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT ||
-                                 arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                        // the k-pool layout and rs_replay pending inputs are updated in place when drafts are rejected
+                        if (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT ||
+                                arch == LLM_ARCH_NEMOCHONK) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
+                            if (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                                const double nmse_state = check_state_roundtrip(
+                                        model_and_ctx_cpu.first.get(), model_and_ctx_dev.first.get(),
+                                        tokens, logits_cpu, logits_dev);
+                                if (!(nmse_state <= 1e-4)) {
+                                    if (test_ok) {
+                                        status_nmse = "\033[1;31mFAIL\033[0m (state-rt)";
+                                    }
+                                    test_ok = false;
+                                }
+                            }
+                        }
+                        if (arch == LLM_ARCH_NEMOCHONK && dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.size() >= 2) {
+                            const double nmse_uneven = check_nemochonk_uneven_tensor_split(seed, stdev, dc.devs, tokens, overrides);
+                            if (!(nmse_uneven <= 1e-4)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (uneven-ts)";
                                 }
                                 test_ok = false;
                             }

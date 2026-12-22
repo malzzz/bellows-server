@@ -1902,3 +1902,74 @@ kernel void kernel_rel_pos_mask_f32_f16(
     device half * out = (device half *) (dst + (uint64_t) s * args.nb_d3 + (uint64_t) h * args.nb_d2 + (uint64_t) t * args.nb_d1);
     out[k] = half(bv) + mv;
 }
+
+// fused HC=3 stream write: dst[:, n] = mix * streams[:, n] + w * u[n]
+kernel void kernel_hc3_write_f32(
+        constant ggml_metal_kargs_hc3_write & args,
+        device const float * mix,
+        device const float * streams,
+        device const float * w,
+        device const float * u,
+        device       float * dst,
+        uint tgpig [[threadgroup_position_in_grid]],
+        uint tpitg [[thread_position_in_threadgroup]],
+        uint ntg   [[threads_per_threadgroup]]) {
+    const int n = (int) (tgpig * ntg + tpitg);
+    if (n >= args.ne1) {
+        return;
+    }
+
+    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float w0  = w[0],   w1  = w[1],   w2  = w[2];
+
+    const size_t idx = (size_t) n * 3;
+    const float s0 = streams[idx + 0];
+    const float s1 = streams[idx + 1];
+    const float s2 = streams[idx + 2];
+    const float uv = u[n];
+
+    dst[idx + 0] = (m00 * s0 + m01 * s1 + m02 * s2) + w0 * uv;
+    dst[idx + 1] = (m10 * s0 + m11 * s1 + m12 * s2) + w1 * uv;
+    dst[idx + 2] = (m20 * s0 + m21 * s1 + m22 * s2) + w2 * uv;
+}
+
+kernel void kernel_hc3_write_f32_4(
+        constant ggml_metal_kargs_hc3_write & args,
+        device const float  * mix,
+        device const float4 * streams,
+        device const float  * w,
+        device const float4 * u,
+        device       float4 * dst,
+        uint tgpig [[threadgroup_position_in_grid]],
+        uint tpitg [[thread_position_in_threadgroup]],
+        uint ntg   [[threads_per_threadgroup]]) {
+    const int n4 = (int) (tgpig * ntg + tpitg);
+    if (n4 >= args.ne1) {
+        return;
+    }
+
+    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float w0  = w[0],   w1  = w[1],   w2  = w[2];
+
+    const size_t idx = (size_t) n4 * 3;
+    const float4 a  = streams[idx + 0];
+    const float4 b  = streams[idx + 1];
+    const float4 c  = streams[idx + 2];
+    const float4 uv = u[n4];
+
+    const float4 s0 = float4(a.x, a.w, b.z, c.y);
+    const float4 s1 = float4(a.y, b.x, b.w, c.z);
+    const float4 s2 = float4(a.z, b.y, c.x, c.w);
+
+    const float4 o0 = (m00 * s0 + m01 * s1 + m02 * s2) + w0 * uv;
+    const float4 o1 = (m10 * s0 + m11 * s1 + m12 * s2) + w1 * uv;
+    const float4 o2 = (m20 * s0 + m21 * s1 + m22 * s2) + w2 * uv;
+
+    dst[idx + 0] = float4(o0.x, o1.x, o2.x, o0.y);
+    dst[idx + 1] = float4(o1.y, o2.y, o0.z, o1.z);
+    dst[idx + 2] = float4(o2.z, o0.w, o1.w, o2.w);
+}

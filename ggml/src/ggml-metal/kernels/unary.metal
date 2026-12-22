@@ -233,6 +233,11 @@ kernel void kernel_unary_impl(
             const TC y_neg   = (ggml_metal_expm1(clamped) - xi) * TC(args.slope) + TC(args.bias) * xi;
             dst_ptr[i0] = ggml_metal_unary_cast<T>(gate * y_pos + (TC(1.0f) - gate) * y_neg);
         }
+
+        if (FC_OP == OP_UNARY_NUM_RELU_CLAMP_SQR) {
+            const TC y = fmax(TC(0.0f), TC(args.post) * precise::tanh(x * TC(args.pre)));
+            dst_ptr[i0] = ggml_metal_unary_cast<T>(y * y);
+        }
     }
 
 #undef FC_OP

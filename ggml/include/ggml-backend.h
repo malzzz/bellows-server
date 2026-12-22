@@ -457,6 +457,11 @@ extern "C" {
         int64_t  ne[16*GGML_BACKEND_META_MAX_DEVICES];
         uint32_t nr[16];
         uint32_t n_segments;
+#ifdef __cplusplus
+        uint32_t n_outer = 1; // outer repetition count of all segments [0..n_segments-1] (0 or 1 = none)
+#else
+        uint32_t n_outer; // outer repetition count of all segments [0..n_segments-1] (0 or 1 = none)
+#endif
     };
 
     // function to assign split states for statically allocated tensors, compute tensor split states will be assigned to be compatible:
@@ -486,6 +491,10 @@ extern "C" {
     // mark a dim-0 prefix view (view_offs == 0, ne[0] <= src->ne[0]) so the meta backend
     // clamps global elements [0..ne[0]-1] across SPLIT_AXIS_0 shards instead of slicing proportionally
     GGML_API void ggml_backend_meta_view_set_prefix_split(struct ggml_tensor * view);
+
+    // mark which dimension of a GGML_OP_VIEW carries the source tensor's proportional split
+    // (for multi-dim views slicing structured sections out of a flattened split axis)
+    GGML_API void ggml_backend_meta_view_set_split_dim(struct ggml_tensor * view, int dim);
 
     // read per-device shards of two meta-buffered tensors in one batched round-trip and wait for completion
     GGML_API void ggml_backend_meta_get_tensor_pair_shards(

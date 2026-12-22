@@ -12309,6 +12309,684 @@ static int run_c9_q2k_mxfp4_w64_cases() {
     return failures;
 }
 
+static int run_nemochonk_fusion_cases() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        std::printf("NemoChonk HC3/RELU_CLAMP_SQR cases : SKIP (no GPU)\n");
+        return 0;
+    }
+
+    ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (!gpu || !cpu) {
+        if (gpu) { ggml_backend_free(gpu); }
+        if (cpu) { ggml_backend_free(cpu); }
+        std::printf("NemoChonk HC3/RELU_CLAMP_SQR cases : SKIP (backend init failed)\n");
+        return 0;
+    }
+
+    auto * reg = ggml_backend_dev_backend_reg(dev);
+    using fusion_get_t         = void * (*)(ggml_backend_dev_t);
+    using fusion_stats_init_t  = void (*)(void *);
+    using fusion_stats_reset_t = void (*)(void *);
+    using fusion_stats_get_t   = int (*)(void *, const char **, uint64_t *, int);
+    auto api_get         = (fusion_get_t)         ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_get");
+    auto api_stats_init  = (fusion_stats_init_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_init");
+    auto api_stats_reset = (fusion_stats_reset_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_reset");
+    auto api_stats_get   = (fusion_stats_get_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_stats_get");
+    void * finfo = api_get ? api_get(dev) : nullptr;
+    if (finfo && api_stats_init) {
+        api_stats_init(finfo);
+    }
+
+    auto reset_stats = [&]() {
+        if (finfo && api_stats_reset) {
+            api_stats_reset(finfo);
+        }
+    };
+    auto get_stat = [&](const char * label) -> uint64_t {
+        if (!finfo || !api_stats_get) {
+            return 0;
+        }
+        const int nf = api_stats_get(finfo, nullptr, nullptr, 0);
+        std::vector<const char *> labels((size_t) nf, nullptr);
+        std::vector<uint64_t> counts((size_t) nf, 0);
+        api_stats_get(finfo, labels.data(), counts.data(), nf);
+        uint64_t sum = 0;
+        for (int k = 0; k < nf; ++k) {
+            if (labels[(size_t) k] && std::strcmp(labels[(size_t) k], label) == 0) {
+                sum += counts[(size_t) k];
+            }
+        }
+        return sum;
+    };
+
+    auto fill_det = [](ggml_tensor * t, uint32_t seed, float scale = 1.0f) {
+        std::vector<float> buf((size_t) ggml_nelements(t));
+        uint32_t s = seed;
+        for (size_t i = 0; i < buf.size(); ++i) {
+            s = s * 1664525u + 1013904223u;
+            buf[i] = (((float) (s >> 8) / 8388608.0f) - 1.0f) * scale;
+        }
+        ggml_backend_tensor_set(t, buf.data(), 0, ggml_nbytes(t));
+    };
+
+    auto max_diff = [](const std::vector<float> & a, const std::vector<float> & b) -> float {
+        if (a.size() != b.size()) {
+            return 1e9f;
+        }
+        float md = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                return 1e9f;
+            }
+            md = std::max(md, std::fabs(a[i] - b[i]));
+        }
+        return md;
+    };
+
+    int passed = 0;
+    int failures = 0;
+
+    // 1. HC3_WRITE: both operand orders, scalar/c4/non-mult4/N=1, toggle disable, adversarial guards
+    {
+        struct hc3_write_case {
+            int64_t N;
+            bool    u_first;
+            bool    use_extra_m;
+            bool    non_contig_u;
+            bool    hc4_streams;
+            bool    disable_env;
+            bool    expect_fused;
+            const char * label;
+        };
+        const hc3_write_case cases[] = {
+            { 3072,     true,  false, false, false, false, true,  "HC3_WRITE decode N=3072 u-first"        },
+            { 3072,     false, false, false, false, false, true,  "HC3_WRITE decode N=3072 mix-first"      },
+            { 3072 * 8, true,  false, false, false, false, true,  "HC3_WRITE prefill c4 N=24576 u-first"   },
+            { 3072 * 8, false, false, false, false, false, true,  "HC3_WRITE prefill c4 N=24576 mix-first" },
+            { 77,       true,  false, false, false, false, true,  "HC3_WRITE non-mult4 N=77"               },
+            { 1,        true,  false, false, false, false, true,  "HC3_WRITE N=1 boundary"                 },
+            { 3072,     true,  false, false, false, true,  false, "HC3_WRITE TOSH_HC3_FUSE_DISABLE=1"      },
+            { 256,      true,  true,  false, false, false, false, "HC3_WRITE guard: extra use of m_u"      },
+            { 256,      true,  false, true,  false, false, false, "HC3_WRITE guard: non-contig u view"     },
+            { 256,      true,  false, false, true,  false, false, "HC3_WRITE guard: HC=4 streams"          },
+        };
+        for (const auto & tc : cases) {
+            const int64_t S = tc.hc4_streams ? 4 : 3;
+            auto eval_case = [&](ggml_backend_t backend, uint64_t * hits_out) {
+                ggml_context * ctx_in = graph_ctx(16);
+                ggml_tensor * mix     = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, S, S);
+                ggml_tensor * streams = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, S, tc.N);
+                ggml_tensor * weights = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, S);
+                ggml_tensor * upd_raw = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, tc.non_contig_u ? 2 : 1, tc.N);
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                fill_det(mix,     101, 0.7f);
+                fill_det(streams, 202, 1.5f);
+                fill_det(weights, 303, 0.8f);
+                fill_det(upd_raw, 404, 1.2f);
+
+                ggml_context * ctx = graph_ctx(64);
+                ggml_tensor * w = ggml_reshape_2d(ctx, weights, 1, S);
+                ggml_tensor * u = tc.non_contig_u
+                    ? ggml_view_2d(ctx, upd_raw, 1, tc.N, upd_raw->nb[1], 0)
+                    : ggml_reshape_2d(ctx, upd_raw, 1, tc.N);
+                ggml_tensor * m_u   = ggml_mul_mat(ctx, w, u);
+                ggml_tensor * m_mix = ggml_mul_mat(ctx, mix, streams);
+                ggml_tensor * add   = tc.u_first ? ggml_add(ctx, m_u, m_mix) : ggml_add(ctx, m_mix, m_u);
+                ggml_tensor * out   = tc.use_extra_m ? ggml_add(ctx, add, m_u) : add;
+
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                if (hits_out) { reset_stats(); }
+                ggml_backend_graph_compute(backend, gf);
+                if (hits_out) { *hits_out = get_stat("MUL_MAT+MUL_MAT+ADD"); }
+
+                std::vector<float> res((size_t) ggml_nelements(out));
+                ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return res;
+            };
+
+            if (tc.disable_env) { setenv("TOSH_HC3_FUSE_DISABLE", "1", 1); }
+            uint64_t hits = 0;
+            const auto got = eval_case(gpu, &hits);
+            if (tc.disable_env) { unsetenv("TOSH_HC3_FUSE_DISABLE"); }
+            const auto ref = eval_case(cpu, nullptr);
+            const float md = max_diff(got, ref);
+            const bool hits_ok = tc.expect_fused ? (hits >= 1) : (hits == 0);
+            const bool ok = hits_ok && md <= 1e-5f;
+            if (!ok) {
+                std::printf("NemoChonk %-42s: hits=%llu (exp=%d) max_diff=%.3e: FAIL\n",
+                        tc.label, (unsigned long long) hits, (int) tc.expect_fused, md);
+                failures++;
+            } else {
+                passed++;
+            }
+        }
+    }
+
+    // 2. HC3_READ_NORM: decode/prefill/cache-overflow/non-mult4/small/per-row norm/toggle/guards
+    {
+        struct hc3_read_case {
+            int64_t ne0;
+            int64_t ne1;
+            bool    per_row_norm;
+            bool    use_extra_rms;
+            bool    self_mul;
+            bool    hc4_streams;
+            bool    disable_env;
+            bool    expect_fused;
+            const char * label;
+        };
+        const hc3_read_case cases[] = {
+            { 3072, 1, false, false, false, false, false, true,  "HC3_READ_NORM decode ne0=3072 T=1"       },
+            { 3072, 8, false, false, false, false, false, true,  "HC3_READ_NORM prefill ne0=3072 T=8"      },
+            { 5120, 3, false, false, false, false, false, true,  "HC3_READ_NORM uncached ne0=5120 T=3"     },
+            { 77,   4, false, false, false, false, false, true,  "HC3_READ_NORM non-mult4 ne0=77 T=4"      },
+            { 16,   2, false, false, false, false, false, true,  "HC3_READ_NORM small 1sg ne0=16 T=2"      },
+            { 256,  4, true,  false, false, false, false, true,  "HC3_READ_NORM per-row norm ne1=T"        },
+            { 3072, 2, false, false, false, false, true,  false, "HC3_READ_NORM TOSH_HC3_FUSE_DISABLE=1"   },
+            { 256,  2, false, true,  false, false, false, false, "HC3_READ_NORM guard: extra use of rms"   },
+            { 256,  2, false, false, true,  false, false, false, "HC3_READ_NORM guard: mul(rms, rms)"      },
+            { 256,  2, false, false, false, true,  false, false, "HC3_READ_NORM guard: HC=4 streams"       },
+        };
+        for (const auto & tc : cases) {
+            const int64_t S = tc.hc4_streams ? 4 : 3;
+            auto eval_case = [&](ggml_backend_t backend, uint64_t * hits_out) {
+                ggml_context * ctx_in = graph_ctx(16);
+                ggml_tensor * weights = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, S);
+                ggml_tensor * streams = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, S, tc.ne0 * tc.ne1);
+                ggml_tensor * norm    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, tc.ne0, tc.per_row_norm ? tc.ne1 : 1);
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                fill_det(weights, 501, 0.9f);
+                fill_det(streams, 602, 1.7f);
+                fill_det(norm,    703, 1.1f);
+
+                ggml_context * ctx = graph_ctx(64);
+                ggml_tensor * sum = ggml_mul_mat(ctx, weights, streams);
+                ggml_tensor * rms = ggml_rms_norm(ctx, ggml_reshape_2d(ctx, sum, tc.ne0, tc.ne1), 1e-5f);
+                ggml_tensor * mul = tc.self_mul ? ggml_mul(ctx, rms, rms) : ggml_mul(ctx, rms, norm);
+                ggml_tensor * out = tc.use_extra_rms ? ggml_add(ctx, mul, rms) : mul;
+
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                if (hits_out) { reset_stats(); }
+                ggml_backend_graph_compute(backend, gf);
+                if (hits_out) { *hits_out = get_stat("MUL_MAT+RMS_NORM+MUL"); }
+
+                std::vector<float> res((size_t) ggml_nelements(out));
+                ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return res;
+            };
+
+            if (tc.disable_env) { setenv("TOSH_HC3_FUSE_DISABLE", "1", 1); }
+            uint64_t hits = 0;
+            const auto got = eval_case(gpu, &hits);
+            if (tc.disable_env) { unsetenv("TOSH_HC3_FUSE_DISABLE"); }
+            const auto ref = eval_case(cpu, nullptr);
+            const float md = max_diff(got, ref);
+            const bool hits_ok = tc.expect_fused ? (hits >= 1) : (hits == 0);
+            const bool ok = hits_ok && md <= 1e-5f;
+            if (!ok) {
+                std::printf("NemoChonk %-42s: hits=%llu (exp=%d) max_diff=%.3e: FAIL\n",
+                        tc.label, (unsigned long long) hits, (int) tc.expect_fused, md);
+                failures++;
+            } else {
+                passed++;
+            }
+        }
+    }
+
+    // 3. RELU_CLAMP_SQR: decode/prefill/non-mult4/toggle/guards
+    {
+        struct rcs_case {
+            int64_t ne0;
+            int64_t ne1;
+            int64_t ne2;
+            float   limit;
+            float   bias;
+            bool    use_extra_relu;
+            bool    wrong_unary;
+            bool    disable_env;
+            bool    expect_fused;
+            const char * label;
+        };
+        const rcs_case cases[] = {
+            { 1024, 10, 1, 16.0f, 0.0f, false, false, false, true,  "RELU_CLAMP_SQR MoE decode [1024,10,1]"   },
+            { 1024, 10, 8, 16.0f, 0.0f, false, false, false, true,  "RELU_CLAMP_SQR MoE prefill [1024,10,8]"  },
+            { 77,   5,  1, 7.5f,  0.0f, false, false, false, true,  "RELU_CLAMP_SQR non-mult4 [77,5,1]"       },
+            { 1024, 4,  1, 16.0f, 0.0f, false, false, true,  false, "RELU_CLAMP_SQR DISABLE toggle"           },
+            { 256,  4,  1, 16.0f, 0.5f, false, false, false, false, "RELU_CLAMP_SQR guard: non-zero bias"     },
+            { 256,  4,  1, 16.0f, 0.0f, true,  false, false, false, "RELU_CLAMP_SQR guard: extra use of relu" },
+            { 256,  4,  1, 16.0f, 0.0f, false, true,  false, false, "RELU_CLAMP_SQR guard: sigmoid not tanh"  },
+        };
+        for (const auto & tc : cases) {
+            auto eval_case = [&](ggml_backend_t backend, uint64_t * hits_out) {
+                ggml_context * ctx_in = graph_ctx(8);
+                ggml_tensor * x = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, tc.ne0, tc.ne1, tc.ne2);
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                fill_det(x, 808, 25.0f);
+
+                ggml_context * ctx = graph_ctx(64);
+                ggml_tensor * s1  = tc.bias != 0.0f ? ggml_scale_bias(ctx, x, 1.0f / tc.limit, tc.bias)
+                                                    : ggml_scale(ctx, x, 1.0f / tc.limit);
+                ggml_tensor * u1  = tc.wrong_unary ? ggml_sigmoid(ctx, s1) : ggml_tanh(ctx, s1);
+                ggml_tensor * s2  = ggml_scale(ctx, u1, tc.limit);
+                ggml_tensor * rl  = ggml_relu(ctx, s2);
+                ggml_tensor * sq  = ggml_sqr(ctx, rl);
+                ggml_tensor * out = tc.use_extra_relu ? ggml_add(ctx, sq, rl) : sq;
+
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                if (hits_out) { reset_stats(); }
+                ggml_backend_graph_compute(backend, gf);
+                if (hits_out) { *hits_out = get_stat("SCALE+UNARY+SCALE+UNARY+SQR"); }
+
+                std::vector<float> res((size_t) ggml_nelements(out));
+                ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return res;
+            };
+
+            if (tc.disable_env) { setenv("TOSH_RELU_CLAMP_SQR_DISABLE", "1", 1); }
+            uint64_t hits = 0;
+            const auto got = eval_case(gpu, &hits);
+            if (tc.disable_env) { unsetenv("TOSH_RELU_CLAMP_SQR_DISABLE"); }
+            const auto ref = eval_case(cpu, nullptr);
+            const float md = max_diff(got, ref);
+            const bool hits_ok = tc.expect_fused ? (hits >= 1) : (hits == 0);
+            const bool ok = hits_ok && md <= 1e-4f;
+            if (!ok) {
+                std::printf("NemoChonk %-42s: hits=%llu (exp=%d) max_diff=%.3e: FAIL\n",
+                        tc.label, (unsigned long long) hits, (int) tc.expect_fused, md);
+                failures++;
+            } else {
+                passed++;
+            }
+        }
+    }
+
+    // 4. End-to-end chained HC=3 block: HC3_READ_NORM -> RELU_CLAMP_SQR -> HC3_WRITE
+    {
+        const int64_t ne0 = 3072, ne1 = 6;
+        auto eval_chain = [&](ggml_backend_t backend, uint64_t * h_r, uint64_t * h_a, uint64_t * h_w) {
+            ggml_context * ctx_in = graph_ctx(16);
+            ggml_tensor * streams = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 3, ne0 * ne1);
+            ggml_tensor * w_read  = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 3);
+            ggml_tensor * norm    = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, ne0);
+            ggml_tensor * mix     = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 3, 3);
+            ggml_tensor * w_write = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 3);
+            ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+            fill_det(streams, 901, 1.5f);
+            fill_det(w_read,  902, 0.8f);
+            fill_det(norm,    903, 1.0f);
+            fill_det(mix,     904, 0.6f);
+            fill_det(w_write, 905, 0.7f);
+
+            ggml_context * ctx = graph_ctx(64);
+            ggml_tensor * sum = ggml_mul_mat(ctx, w_read, streams);
+            ggml_tensor * x   = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_2d(ctx, sum, ne0, ne1), 1e-5f), norm);
+            ggml_tensor * act = ggml_sqr(ctx, ggml_relu(ctx, ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f / 16.0f)), 16.0f)));
+            ggml_tensor * out = ggml_add(ctx,
+                    ggml_mul_mat(ctx, ggml_reshape_2d(ctx, w_write, 1, 3), ggml_reshape_2d(ctx, act, 1, ne0 * ne1)),
+                    ggml_mul_mat(ctx, mix, streams));
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+            ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            ggml_gallocr_alloc_graph(galloc, gf);
+            if (h_r) { reset_stats(); }
+            ggml_backend_graph_compute(backend, gf);
+            if (h_r) { *h_r = get_stat("MUL_MAT+RMS_NORM+MUL"); }
+            if (h_a) { *h_a = get_stat("SCALE+UNARY+SCALE+UNARY+SQR"); }
+            if (h_w) { *h_w = get_stat("MUL_MAT+MUL_MAT+ADD"); }
+
+            std::vector<float> res((size_t) ggml_nelements(out));
+            ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+            ggml_gallocr_free(galloc);
+            ggml_free(ctx);
+            ggml_backend_buffer_free(buf_in);
+            ggml_free(ctx_in);
+            return res;
+        };
+
+        uint64_t hr = 0, ha = 0, hw = 0;
+        const auto got = eval_chain(gpu, &hr, &ha, &hw);
+        const auto ref = eval_chain(cpu, nullptr, nullptr, nullptr);
+        const float md = max_diff(got, ref);
+        const bool ok = hr == 1 && ha == 1 && hw == 1 && md <= 1e-4f;
+        if (!ok) {
+            std::printf("NemoChonk chained HC3 block              : hits=(%llu,%llu,%llu) max_diff=%.3e: FAIL\n",
+                    (unsigned long long) hr, (unsigned long long) ha, (unsigned long long) hw, md);
+            failures++;
+        } else {
+            passed++;
+        }
+    }
+
+    // 5. Adversarial edge cases: elided-operand aliasing, operand swap, no-reshape, unaligned views, overlap
+    {
+        // 5a. HC3_READ_NORM guard: mul(rms, sum_v) and mul(rms, mm) must NOT fuse (elided operand)
+        for (int variant = 0; variant < 2; ++variant) {
+            const int64_t ne0 = variant == 0 ? 64 : 1;
+            const int64_t ne1 = variant == 0 ? 4  : 64;
+            const char * label = variant == 0 ? "HC3_READ_NORM guard: mul(rms, sum_v)"
+                                              : "HC3_READ_NORM guard: mul(rms, mm)";
+            auto eval_elided = [&](ggml_backend_t backend, uint64_t * hits_out) {
+                ggml_context * ctx_in = graph_ctx(16);
+                ggml_tensor * weights = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 3);
+                ggml_tensor * streams = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 3, ne0 * ne1);
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                fill_det(weights, 1101 + variant, 0.9f);
+                fill_det(streams, 1201 + variant, 1.5f);
+
+                ggml_context * ctx = graph_ctx(64);
+                ggml_tensor * sum   = ggml_mul_mat(ctx, weights, streams);
+                ggml_tensor * sum_v = variant == 0 ? ggml_reshape_2d(ctx, sum, ne0, ne1) : sum;
+                ggml_tensor * rms   = ggml_rms_norm(ctx, sum_v, 1e-5f);
+                ggml_tensor * mul   = ggml_mul(ctx, rms, sum_v);
+
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, mul);
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                if (hits_out) { reset_stats(); }
+                ggml_backend_graph_compute(backend, gf);
+                if (hits_out) { *hits_out = get_stat("MUL_MAT+RMS_NORM+MUL"); }
+
+                std::vector<float> res((size_t) ggml_nelements(mul));
+                ggml_backend_tensor_get(mul, res.data(), 0, ggml_nbytes(mul));
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return res;
+            };
+            uint64_t hits = 0;
+            const auto got = eval_elided(gpu, &hits);
+            const auto ref = eval_elided(cpu, nullptr);
+            const float md = max_diff(got, ref);
+            const bool ok = hits == 0 && md <= 1e-5f;
+            if (!ok) {
+                std::printf("NemoChonk %-42s: hits=%llu (exp=0) max_diff=%.3e: FAIL\n",
+                        label, (unsigned long long) hits, md);
+                failures++;
+            } else {
+                passed++;
+            }
+        }
+
+        // 5b. HC3_READ_NORM: swapped mul(norm, rms), no-reshape ne0=1, unaligned views + strided norm, mul_inplace overlap guard
+        struct hc3_read_adv {
+            int64_t ne0;
+            int64_t ne1;
+            bool    swap_mul;
+            bool    no_reshape;
+            bool    unaligned;
+            bool    inplace_norm;
+            bool    expect_fused;
+            const char * label;
+        };
+        const hc3_read_adv r_adv[] = {
+            { 256, 4, true,  false, false, false, true,  "HC3_READ_NORM swapped mul(norm, rms)"     },
+            { 1,  64, false, true,  false, false, true,  "HC3_READ_NORM no-reshape ne0=1"           },
+            { 256, 4, false, false, true,  false, true,  "HC3_READ_NORM unaligned views + strided"  },
+            { 256, 4, false, false, false, true,  false, "HC3_READ_NORM guard: mul_inplace(norm)"   },
+        };
+        for (const auto & tc : r_adv) {
+            auto eval_adv = [&](ggml_backend_t backend, uint64_t * hits_out) {
+                ggml_context * ctx_in = graph_ctx(16);
+                ggml_tensor * weights = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 3);
+                ggml_tensor * s_raw   = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 3 * tc.ne0 * tc.ne1 + 4);
+                ggml_tensor * n_raw   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, tc.ne0 + (tc.unaligned ? 1 : 0), tc.ne1);
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                fill_det(weights, 1301, 0.9f);
+                fill_det(s_raw,   1302, 1.5f);
+                fill_det(n_raw,   1303, 1.1f);
+
+                ggml_context * ctx = graph_ctx(64);
+                ggml_tensor * streams = tc.unaligned
+                    ? ggml_view_2d(ctx, s_raw, 3, tc.ne0 * tc.ne1, 3 * sizeof(float), sizeof(float))
+                    : ggml_view_2d(ctx, s_raw, 3, tc.ne0 * tc.ne1, 3 * sizeof(float), 0);
+                ggml_tensor * norm = tc.unaligned
+                    ? ggml_view_2d(ctx, n_raw, tc.ne0, tc.ne1, n_raw->nb[1], sizeof(float))
+                    : ggml_view_2d(ctx, n_raw, tc.ne0, tc.ne1, n_raw->nb[1], 0);
+                ggml_tensor * sum   = ggml_mul_mat(ctx, weights, streams);
+                ggml_tensor * sum_v = tc.no_reshape ? sum : ggml_reshape_2d(ctx, sum, tc.ne0, tc.ne1);
+                ggml_tensor * rms   = ggml_rms_norm(ctx, sum_v, 1e-5f);
+                ggml_tensor * mul   = tc.inplace_norm
+                    ? ggml_mul_inplace(ctx, norm, rms)
+                    : (tc.swap_mul ? ggml_mul(ctx, norm, rms) : ggml_mul(ctx, rms, norm));
+
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, mul);
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                if (hits_out) { reset_stats(); }
+                ggml_backend_graph_compute(backend, gf);
+                if (hits_out) { *hits_out = get_stat("MUL_MAT+RMS_NORM+MUL"); }
+
+                std::vector<float> res((size_t) ggml_nelements(mul));
+                ggml_backend_tensor_get(mul, res.data(), 0, ggml_nbytes(mul));
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return res;
+            };
+            uint64_t hits = 0;
+            const auto got = eval_adv(gpu, &hits);
+            const auto ref = eval_adv(cpu, nullptr);
+            const float md = max_diff(got, ref);
+            const bool hits_ok = tc.expect_fused ? (hits >= 1) : (hits == 0);
+            const bool ok = hits_ok && md <= 1e-5f;
+            if (!ok) {
+                std::printf("NemoChonk %-42s: hits=%llu (exp=%d) max_diff=%.3e: FAIL\n",
+                        tc.label, (unsigned long long) hits, (int) tc.expect_fused, md);
+                failures++;
+            } else {
+                passed++;
+            }
+        }
+
+        // 5c. HC3_WRITE: unaligned views with N=16384 (c4 scalar fallback), exact in-place over streams, shifted-overlap reject
+        {
+            const int64_t N = 16384;
+            auto eval_unaligned_w = [&](ggml_backend_t backend, uint64_t * hits_out) {
+                ggml_context * ctx_in = graph_ctx(16);
+                ggml_tensor * mix     = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 3, 3);
+                ggml_tensor * s_raw   = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 3 * N + 4);
+                ggml_tensor * weights = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 3);
+                ggml_tensor * u_raw   = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, N + 4);
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                fill_det(mix,     1401, 0.7f);
+                fill_det(s_raw,   1402, 1.5f);
+                fill_det(weights, 1403, 0.8f);
+                fill_det(u_raw,   1404, 1.2f);
+
+                ggml_context * ctx = graph_ctx(64);
+                ggml_tensor * streams = ggml_view_2d(ctx, s_raw, 3, N, 3 * sizeof(float), sizeof(float));
+                ggml_tensor * w       = ggml_reshape_2d(ctx, weights, 1, 3);
+                ggml_tensor * u       = ggml_view_2d(ctx, u_raw, 1, N, sizeof(float), sizeof(float));
+                ggml_tensor * add     = ggml_add(ctx, ggml_mul_mat(ctx, w, u), ggml_mul_mat(ctx, mix, streams));
+
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, add);
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                if (hits_out) { reset_stats(); }
+                ggml_backend_graph_compute(backend, gf);
+                if (hits_out) { *hits_out = get_stat("MUL_MAT+MUL_MAT+ADD"); }
+
+                std::vector<float> res((size_t) ggml_nelements(add));
+                ggml_backend_tensor_get(add, res.data(), 0, ggml_nbytes(add));
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return res;
+            };
+            uint64_t hits = 0;
+            const auto got = eval_unaligned_w(gpu, &hits);
+            const auto ref = eval_unaligned_w(cpu, nullptr);
+            const float md = max_diff(got, ref);
+            const bool ok = hits == 1 && md <= 1e-5f;
+            if (!ok) {
+                std::printf("NemoChonk %-42s: hits=%llu (exp=1) max_diff=%.3e: FAIL\n",
+                        "HC3_WRITE unaligned c4 fallback N=16384", (unsigned long long) hits, md);
+                failures++;
+            } else {
+                passed++;
+            }
+
+            // Exact in-place add->data == streams->data (must fuse + match CPU) vs shifted overlap (must reject)
+            const int64_t N_ov = 1024;
+            ggml_context * ctx = graph_ctx(32);
+            ggml_tensor * mix     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 3);
+            ggml_tensor * s_pad   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * N_ov + 12);
+            ggml_tensor * weights = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+            ggml_tensor * u_in    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, N_ov);
+            ggml_tensor * streams = ggml_view_2d(ctx, s_pad, 3, N_ov, 3 * sizeof(float), 0);
+            ggml_tensor * m_u     = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, weights, 1, 3), u_in);
+            ggml_tensor * m_mix   = ggml_mul_mat(ctx, mix, streams);
+            ggml_tensor * add     = ggml_add(ctx, m_u, m_mix);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+            fill_det(mix,     1451, 0.7f);
+            fill_det(s_pad,   1452, 1.5f);
+            fill_det(weights, 1453, 0.8f);
+            fill_det(u_in,    1454, 1.2f);
+            std::vector<float> h_mix(9), h_s((size_t) (3 * N_ov)), h_w(3), h_u((size_t) N_ov);
+            ggml_backend_tensor_get(mix,     h_mix.data(), 0, ggml_nbytes(mix));
+            ggml_backend_tensor_get(streams, h_s.data(),   0, ggml_nbytes(streams));
+            ggml_backend_tensor_get(weights, h_w.data(),   0, ggml_nbytes(weights));
+            ggml_backend_tensor_get(u_in,    h_u.data(),   0, ggml_nbytes(u_in));
+
+            ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+            ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+            ggml_build_forward_expand(gf, add);
+
+            void * saved_data = add->data;
+            // Shifted overlap: must NOT fuse
+            add->data = (char *) streams->data + 12;
+            const ggml_metal_fusion * f_shift = fusion_at_mode(gf, m_u, GGML_METAL_FUSION_FULL);
+            const bool ok_shift = f_shift == nullptr || ggml_metal_fusion_get_id(f_shift) != GGML_METAL_FUSION_HC3_WRITE;
+            // Exact in-place over streams: must fuse AND produce exact values
+            add->data = streams->data;
+            reset_stats();
+            ggml_backend_graph_compute(gpu, gf);
+            const uint64_t h_inp = get_stat("MUL_MAT+MUL_MAT+ADD");
+            std::vector<float> got_inp((size_t) (3 * N_ov));
+            ggml_backend_tensor_get(add, got_inp.data(), 0, ggml_nbytes(add));
+            add->data = saved_data;
+
+            std::vector<float> ref_inp((size_t) (3 * N_ov));
+            for (int64_t i = 0; i < N_ov; ++i) {
+                const float s0 = h_s[(size_t) (3 * i + 0)];
+                const float s1 = h_s[(size_t) (3 * i + 1)];
+                const float s2 = h_s[(size_t) (3 * i + 2)];
+                const float ui = h_u[(size_t) i];
+                for (int r = 0; r < 3; ++r) {
+                    ref_inp[(size_t) (3 * i + r)] = h_mix[(size_t) (3 * r + 0)] * s0 +
+                                                    h_mix[(size_t) (3 * r + 1)] * s1 +
+                                                    h_mix[(size_t) (3 * r + 2)] * s2 +
+                                                    h_w[(size_t) r] * ui;
+                }
+            }
+            const float md_inp = max_diff(got_inp, ref_inp);
+            const bool ok_ov = ok_shift && h_inp == 1 && md_inp <= 1e-5f;
+            if (!ok_ov) {
+                std::printf("NemoChonk %-42s: shift_rej=%d inp_hits=%llu max_diff=%.3e: FAIL\n",
+                        "HC3_WRITE exact-inplace + shift-reject", (int) ok_shift, (unsigned long long) h_inp, md_inp);
+                failures++;
+            } else {
+                passed++;
+            }
+            ggml_free(ctx_gf);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+
+        // 5d. RELU_CLAMP_SQR: non-contiguous strided src0 (aligned & unaligned) and large >= 32768 (is_cnt == false)
+        struct rcs_adv {
+            int64_t ne0;
+            int64_t ne1;
+            int64_t ne2;
+            int64_t pad0;
+            int64_t offs_f;
+            const char * label;
+        };
+        const rcs_adv rcs_adv_cases[] = {
+            { 128, 8,  2, 4, 0, "RELU_CLAMP_SQR strided aligned c4"     },
+            { 128, 8,  2, 3, 1, "RELU_CLAMP_SQR strided unaligned"      },
+            { 1024, 10, 4, 0, 0, "RELU_CLAMP_SQR large >=32768 3D path" },
+        };
+        for (const auto & tc : rcs_adv_cases) {
+            auto eval_rcs_adv = [&](ggml_backend_t backend, uint64_t * hits_out) {
+                ggml_context * ctx_in = graph_ctx(8);
+                ggml_tensor * raw = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, tc.ne0 + tc.pad0 + tc.offs_f, tc.ne1, tc.ne2);
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                fill_det(raw, 1501, 25.0f);
+
+                ggml_context * ctx = graph_ctx(64);
+                ggml_tensor * x = (tc.pad0 > 0 || tc.offs_f > 0)
+                    ? ggml_view_3d(ctx, raw, tc.ne0, tc.ne1, tc.ne2, raw->nb[1], raw->nb[2], (size_t) tc.offs_f * sizeof(float))
+                    : raw;
+                ggml_tensor * out = ggml_sqr(ctx, ggml_relu(ctx, ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f / 16.0f)), 16.0f)));
+
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                if (hits_out) { reset_stats(); }
+                ggml_backend_graph_compute(backend, gf);
+                if (hits_out) { *hits_out = get_stat("SCALE+UNARY+SCALE+UNARY+SQR"); }
+
+                std::vector<float> res((size_t) ggml_nelements(out));
+                ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return res;
+            };
+            uint64_t hits = 0;
+            const auto got = eval_rcs_adv(gpu, &hits);
+            const auto ref = eval_rcs_adv(cpu, nullptr);
+            const float md = max_diff(got, ref);
+            const bool ok = hits == 1 && md <= 1e-4f;
+            if (!ok) {
+                std::printf("NemoChonk %-42s: hits=%llu (exp=1) max_diff=%.3e: FAIL\n",
+                        tc.label, (unsigned long long) hits, md);
+                failures++;
+            } else {
+                passed++;
+            }
+        }
+    }
+
+    std::printf("NemoChonk HC3/RELU_CLAMP_SQR cases : %d/%d passed: %s\n", passed, passed + failures, failures == 0 ? "OK" : "FAIL");
+    ggml_backend_free(cpu);
+    ggml_backend_free(gpu);
+    return failures;
+}
+
 int main() {
     const bool fa_amd_env_before = std::getenv("TOSH_FA_AMD") != nullptr;
     const std::vector<device_case> devices = {
@@ -12347,7 +13025,8 @@ int main() {
         run_msa_block_score_cases() +
         run_c5_ssm_kda_gdn_cases() +
         run_c5_adversarial_cases() +
-        run_c9_q2k_mxfp4_w64_cases();
+        run_c9_q2k_mxfp4_w64_cases() +
+        run_nemochonk_fusion_cases();
     const bool fa_amd_env_ok = (std::getenv("TOSH_FA_AMD") != nullptr) == fa_amd_env_before;
     std::printf("TOSH_FA_AMD env untouched after Metal init: %s\n", fa_amd_env_ok ? "OK" : "FAIL");
     failures += fa_amd_env_ok ? 0 : 1;

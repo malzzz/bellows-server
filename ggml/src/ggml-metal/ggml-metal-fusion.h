@@ -72,6 +72,9 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_ATTN_RES_MIX_NORM, // ATTN_RES_MIX + 1Q/3Q trailing RMS_NORM + MUL(w_q)
     GGML_METAL_FUSION_KV_NORM_STORE,     // (L2_NORM + SCALE | RMS_NORM) + SET_ROWS (F16/F32/Q8_0)
     GGML_METAL_FUSION_MSA_BLOCK_SCORE,   // GET_ROWS + MUL_MAT + ADD(pm) + POOL_2D(MAX) + ADD(bias)
+    GGML_METAL_FUSION_RELU_CLAMP_SQR,    // SCALE + TANH + SCALE + RELU + SQR
+    GGML_METAL_FUSION_HC3_WRITE,         // MUL_MAT(w[1,3], u) + MUL_MAT(mix[3,3], streams) + ADD
+    GGML_METAL_FUSION_HC3_READ_NORM,     // MUL_MAT(w[3,1], streams) + [RESHAPE] + RMS_NORM + MUL(norm)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

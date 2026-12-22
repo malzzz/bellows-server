@@ -210,6 +210,7 @@
 #define OP_UNARY_NUM_ROUND       119
 #define OP_UNARY_NUM_TRUNC       120
 #define OP_UNARY_NUM_XIELU       121
+#define OP_UNARY_NUM_RELU_CLAMP_SQR 122
 
 #define OP_SUM_ROWS_NUM_SUM_ROWS 10
 #define OP_SUM_ROWS_NUM_MEAN     11
@@ -2343,6 +2344,18 @@ typedef struct {
     uint64_t nb1;       // dst token stride (bytes)
     uint64_t nb2;       // dst head stride (bytes)
 } ggml_metal_kargs_msa_block_score;
+
+typedef struct {
+    int32_t ne1;
+} ggml_metal_kargs_hc3_write;
+
+typedef struct {
+    int32_t  ne0;
+    int32_t  ne0_t;
+    int32_t  norm_ne1;
+    float    eps;
+    uint64_t norm_nb1;
+} ggml_metal_kargs_hc3_read_norm;
 
 #if !defined(__METAL_VERSION__)
 #include <stdlib.h>

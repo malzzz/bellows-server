@@ -1426,3 +1426,135 @@ kernel void kernel_rms_norm_back(
         y[i00] = dx*rrms;
     }
 }
+
+// fused HC=3 stream read + RMS norm + weight multiply: y[t, i] = rms_norm(sum_k w[k]*streams[k, t*ne0+i]) * norm[i]
+kernel void kernel_hc3_read_rms_norm_mul_f32(
+        constant ggml_metal_kargs_hc3_read_norm & args,
+        device const float * weights,
+        device const float * streams,
+        device const char  * norm,
+        device       float * dst,
+        threadgroup  float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort  sgitg [[simdgroup_index_in_threadgroup]],
+        ushort  tiisg [[thread_index_in_simdgroup]],
+        ushort3 ntg   [[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int i01 = (int) tgpig.x;
+    const float w0 = weights[0], w1 = weights[1], w2 = weights[2];
+    device const float * s_row = streams + (size_t) i01 * 3 * (size_t) args.ne0;
+    device const float * f0    = (device const float *) (norm + (size_t) (i01 % args.norm_ne1) * args.norm_nb1);
+    device       float * y     = dst + (size_t) i01 * (size_t) args.ne0;
+
+    float sumf = 0.0f;
+    for (int i00 = (int) tpitg.x; i00 < args.ne0; i00 += (int) ntg.x) {
+        const size_t idx = (size_t) i00 * 3;
+        const float xv = w0 * s_row[idx + 0] + w1 * s_row[idx + 1] + w2 * s_row[idx + 2];
+        sumf += xv * xv;
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float scale = 1.0f / sqrt(sumf / (float) args.ne0 + args.eps);
+
+    for (int i00 = (int) tpitg.x; i00 < args.ne0; i00 += (int) ntg.x) {
+        const size_t idx = (size_t) i00 * 3;
+        const float xv = w0 * s_row[idx + 0] + w1 * s_row[idx + 1] + w2 * s_row[idx + 2];
+        y[i00] = (xv * scale) * f0[i00];
+    }
+}
+
+kernel void kernel_hc3_read_rms_norm_mul_f32_4(
+        constant ggml_metal_kargs_hc3_read_norm & args,
+        device const float  * weights,
+        device const float4 * streams,
+        device const char   * norm,
+        device       float4 * dst,
+        threadgroup  float  * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort  sgitg [[simdgroup_index_in_threadgroup]],
+        ushort  tiisg [[thread_index_in_simdgroup]],
+        ushort3 ntg   [[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int i01 = (int) tgpig.x;
+    const float w0 = weights[0], w1 = weights[1], w2 = weights[2];
+    device const float4 * s_row = streams + (size_t) i01 * 3 * (size_t) args.ne0_t;
+    device const float4 * f0    = (device const float4 *) (norm + (size_t) (i01 % args.norm_ne1) * args.norm_nb1);
+    device       float4 * y     = dst + (size_t) i01 * (size_t) args.ne0_t;
+
+    const bool use_cache = args.ne0_t <= 4 * (int) ntg.x;
+    float4 cache[4];
+    float sumf = 0.0f;
+
+    if (use_cache) {
+        int k = 0;
+        for (int i00 = (int) tpitg.x; i00 < args.ne0_t; i00 += (int) ntg.x, ++k) {
+            const size_t idx = (size_t) i00 * 3;
+            const float4 a = s_row[idx + 0];
+            const float4 b = s_row[idx + 1];
+            const float4 c = s_row[idx + 2];
+            const float4 xv = w0 * float4(a.x, a.w, b.z, c.y)
+                            + w1 * float4(a.y, b.x, b.w, c.z)
+                            + w2 * float4(a.z, b.y, c.x, c.w);
+            cache[k] = xv;
+            sumf += dot(xv, xv);
+        }
+    } else {
+        for (int i00 = (int) tpitg.x; i00 < args.ne0_t; i00 += (int) ntg.x) {
+            const size_t idx = (size_t) i00 * 3;
+            const float4 a = s_row[idx + 0];
+            const float4 b = s_row[idx + 1];
+            const float4 c = s_row[idx + 2];
+            const float4 xv = w0 * float4(a.x, a.w, b.z, c.y)
+                            + w1 * float4(a.y, b.x, b.w, c.z)
+                            + w2 * float4(a.z, b.y, c.x, c.w);
+            sumf += dot(xv, xv);
+        }
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float scale = 1.0f / sqrt(sumf / (float) args.ne0 + args.eps);
+
+    if (use_cache) {
+        int k = 0;
+        for (int i00 = (int) tpitg.x; i00 < args.ne0_t; i00 += (int) ntg.x, ++k) {
+            y[i00] = (cache[k] * scale) * f0[i00];
+        }
+    } else {
+        for (int i00 = (int) tpitg.x; i00 < args.ne0_t; i00 += (int) ntg.x) {
+            const size_t idx = (size_t) i00 * 3;
+            const float4 a = s_row[idx + 0];
+            const float4 b = s_row[idx + 1];
+            const float4 c = s_row[idx + 2];
+            const float4 xv = w0 * float4(a.x, a.w, b.z, c.y)
+                            + w1 * float4(a.y, b.x, b.w, c.z)
+                            + w2 * float4(a.z, b.y, c.x, c.w);
+            y[i00] = (xv * scale) * f0[i00];
+        }
+    }
+}
