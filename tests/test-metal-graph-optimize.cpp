@@ -11771,6 +11771,544 @@ static int run_c5_adversarial_cases() {
     return failures;
 }
 
+static int run_c9_q2k_mxfp4_w64_cases() {
+    ggml_backend_dev_t dev_gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!dev_gpu || !dev_cpu) {
+        return 0;
+    }
+    ggml_backend_t gpu = ggml_backend_dev_init(dev_gpu, nullptr);
+    ggml_backend_t cpu = ggml_backend_dev_init(dev_cpu, nullptr);
+    if (!gpu || !cpu) {
+        if (gpu) { ggml_backend_free(gpu); }
+        if (cpu) { ggml_backend_free(cpu); }
+        return 1;
+    }
+
+    auto xorshift = [](uint32_t & s) -> uint32_t {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        return s;
+    };
+
+    auto make_quant_and_ref = [&](ggml_type type, int64_t nrows, int64_t ncols, uint32_t seed,
+            std::vector<uint8_t> & qout, std::vector<float> & dqout) {
+        const size_t tsz   = ggml_type_size(type);
+        const int64_t nblk = (nrows * ncols) / ggml_blck_size(type);
+        qout.resize((size_t) nblk * tsz);
+        uint32_t st = seed ? seed : 1u;
+        for (int64_t b = 0; b < nblk; ++b) {
+            uint8_t * p = qout.data() + (size_t) b * tsz;
+            for (size_t j = 0; j < tsz; ++j) {
+                p[j] = (uint8_t) (xorshift(st) & 0xFFu);
+            }
+            if (type == GGML_TYPE_Q2_K) {
+                const float d0 = ((float) (xorshift(st) & 1023u) / 512.0f) - 1.0f;
+                const float d1 = ((float) (xorshift(st) & 1023u) / 512.0f) - 1.0f;
+                const ggml_fp16_t h0 = ggml_fp32_to_fp16(d0);
+                const ggml_fp16_t h1 = ggml_fp32_to_fp16(d1);
+                std::memcpy(p + 80, &h0, sizeof(h0));
+                std::memcpy(p + 82, &h1, sizeof(h1));
+            } else if (type == GGML_TYPE_MXFP4) {
+                p[0] = (uint8_t) (122u + (xorshift(st) % 11u));
+            }
+        }
+        const ggml_type_traits * tr = ggml_get_type_traits(type);
+        const size_t rbytes = ggml_row_size(type, ncols);
+        dqout.resize((size_t) nrows * ncols);
+        for (int64_t r = 0; r < nrows; ++r) {
+            tr->to_float(qout.data() + (size_t) r * rbytes, dqout.data() + (size_t) r * ncols, ncols);
+        }
+    };
+
+    int failures = 0;
+    int passed   = 0;
+
+    // 1. Dense MUL_MAT (T0 v2 + mul_mm_w64 dequantize_words)
+    auto check_mm = [&](const char * name, ggml_type t, int64_t k, int64_t m, int64_t n, double tol) {
+        std::vector<uint8_t> aq;
+        std::vector<float> adq;
+        make_quant_and_ref(t, m, k, (uint32_t) (211 + k + m * 7 + n * 19 + (int) t), aq, adq);
+
+        uint32_t st = (uint32_t) (613 + k + m + n * 13);
+        std::vector<float> bf((size_t) (k * n));
+        for (float & v : bf) {
+            v = ((float) (xorshift(st) & 1023u) / 512.0f) - 1.0f;
+        }
+
+        ggml_context * ctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * a   = ggml_new_tensor_2d(ctx, t, k, m);
+        ggml_tensor * b   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+        ggml_backend_tensor_set(a, aq.data(), 0, aq.size());
+        ggml_backend_tensor_set(b, bf.data(), 0, ggml_nbytes(b));
+
+        ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_graph_compute(gpu, gf);
+
+        std::vector<float> got((size_t) ggml_nelements(out));
+        ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+        ggml_free(ctx_gf);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+
+        double sse = 0.0, ssq = 0.0;
+        bool finite = true;
+        for (int64_t c = 0; c < n && finite; ++c) {
+            const float * bp = bf.data() + (size_t) c * k;
+            for (int64_t r = 0; r < m; ++r) {
+                const float * ap = adq.data() + (size_t) r * k;
+                double ref = 0.0;
+                for (int64_t kk = 0; kk < k; ++kk) {
+                    ref += (double) ap[kk] * (double) bp[kk];
+                }
+                const float gv = got[(size_t) (c * m + r)];
+                if (!std::isfinite(gv)) {
+                    finite = false;
+                    break;
+                }
+                const double d = (double) gv - ref;
+                sse += d * d;
+                ssq += ref * ref;
+            }
+        }
+        const double nmse = ssq > 0.0 ? sse / ssq : sse;
+        const bool ok = finite && nmse <= tol;
+        if (!ok) {
+            std::printf("C9 w64 MM  %-30s: finite=%d nmse=%.3e (tol=%.1e): FAIL\n", name, (int) finite, nmse, tol);
+            failures++;
+        } else {
+            passed++;
+        }
+    };
+
+    // 2. MUL_MAT_ID (T0 v2, T1 FM=4 uniform/skewed/masked, T2 TM16/TM32)
+    // dmoe_mode: 0 = normal, 1 = narrow DMoE publish (op_params[1]=0), 2 = wide DMoE publish (op_params[1]=1)
+    auto check_id = [&](const char * name, ggml_type t, int64_t k, int64_t m, int64_t n_tok,
+            int n_exp, int n_used, bool bcast, int skip_mode, bool skewed, int dmoe_mode, double tol) {
+        std::vector<uint8_t> aq;
+        std::vector<float> adq;
+        make_quant_and_ref(t, m * n_exp, k, (uint32_t) (509 + k + m * 3 + n_tok * 11 + (int) t), aq, adq);
+
+        const int64_t b_ne11 = bcast ? 1 : n_used;
+        uint32_t st = (uint32_t) (919 + k + m + n_tok * 7 + skip_mode * 37 + (skewed ? 131 : 0));
+        std::vector<float> bf((size_t) (k * b_ne11 * n_tok));
+        for (float & v : bf) {
+            v = ((float) (xorshift(st) & 1023u) / 512.0f) - 1.0f;
+        }
+        std::vector<int32_t> idv((size_t) (n_used * n_tok));
+        for (int64_t tok = 0; tok < n_tok; ++tok) {
+            for (int u = 0; u < n_used; ++u) {
+                int32_t eid;
+                if (skewed) {
+                    // concentrate ~80% of slots onto experts 0..2 so FM=4 hits multiple nr=4 blocks plus nr=1..3 tails
+                    eid = ((tok * 5 + u) % 5 != 0) ? (int32_t) (u % std::min(n_exp, 3))
+                                                   : (int32_t) ((3 + tok + u * 7) % n_exp);
+                } else {
+                    eid = (int32_t) ((tok * 3 + u * 5) % n_exp);
+                }
+                if (skip_mode == 2 || (skip_mode == 1 && ((tok + u) % 5 == 0))) {
+                    eid = -1;
+                }
+                idv[(size_t) (tok * n_used + u)] = eid;
+            }
+        }
+
+        ggml_context * ctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * as  = ggml_new_tensor_3d(ctx, t, k, m, n_exp);
+        ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, b_ne11, n_tok);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+
+        ggml_backend_tensor_set(as,  aq.data(),  0, aq.size());
+        ggml_backend_tensor_set(b,   bf.data(),  0, ggml_nbytes(b));
+        ggml_backend_tensor_set(ids, idv.data(), 0, ggml_nbytes(ids));
+        const bool dmoe_skip = dmoe_mode != 0;
+        const float sentinel = dmoe_skip ? 42.25f : std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> init_dst((size_t) ggml_nelements(out), sentinel);
+        ggml_backend_tensor_set(out, init_dst.data(), 0, ggml_nbytes(out));
+
+        ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+        ggml_build_forward_expand(gf, out);
+        if (dmoe_skip) {
+            ids->op = GGML_OP_TOSH_DMOE_PUBLISH;
+            std::memset(ids->op_params, 0, sizeof(ids->op_params));
+            if (dmoe_mode == 2) {
+                ggml_set_op_params_i32(ids, 1, 1);
+            }
+        }
+        ggml_backend_graph_compute(gpu, gf);
+
+        std::vector<float> got((size_t) ggml_nelements(out));
+        ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+        ggml_free(ctx_gf);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+
+        double sse = 0.0, ssq = 0.0;
+        int bad_skip = 0;
+        bool finite  = true;
+        for (int64_t tok = 0; tok < n_tok && finite; ++tok) {
+            for (int u = 0; u < n_used && finite; ++u) {
+                const int32_t eid = idv[(size_t) (tok * n_used + u)];
+                const size_t off  = (size_t) ((tok * n_used + u) * m);
+                if (eid < 0) {
+                    const float exp_v = dmoe_skip ? 42.25f : 0.0f;
+                    for (int64_t r = 0; r < m; ++r) {
+                        const float gv = got[off + (size_t) r];
+                        if (std::isnan(gv) || gv != exp_v) {
+                            bad_skip++;
+                        }
+                    }
+                } else {
+                    const float * bp = bf.data() + (size_t) (tok * b_ne11 + (bcast ? 0 : u)) * k;
+                    for (int64_t r = 0; r < m; ++r) {
+                        const float * ap = adq.data() + (size_t) ((int64_t) eid * m + r) * k;
+                        double ref = 0.0;
+                        for (int64_t kk = 0; kk < k; ++kk) {
+                            ref += (double) ap[kk] * (double) bp[kk];
+                        }
+                        const float gv = got[off + (size_t) r];
+                        if (!std::isfinite(gv)) {
+                            finite = false;
+                            break;
+                        }
+                        const double d = (double) gv - ref;
+                        sse += d * d;
+                        ssq += ref * ref;
+                    }
+                }
+            }
+        }
+        const double nmse = ssq > 0.0 ? sse / ssq : sse;
+        const bool ok = finite && bad_skip == 0 && nmse <= tol;
+        if (!ok) {
+            std::printf("C9 w64 ID  %-30s: finite=%d bad_skip=%d nmse=%.3e: FAIL\n", name, (int) finite, bad_skip, nmse);
+            failures++;
+        } else {
+            passed++;
+        }
+    };
+
+    // Dense MUL_MAT cases (all 6 T0 v2 sw variants + mul_mm_w64 dequantize_words)
+    check_mm("q2k_k256_m17_n1",     GGML_TYPE_Q2_K,  256,  17,   1, 1e-7);
+    check_mm("q2k_k1024_m2049_n1",  GGML_TYPE_Q2_K,  1024, 2049, 1, 1e-7); // v2_sw32r4
+    check_mm("q2k_k256_m2051_n8",   GGML_TYPE_Q2_K,  256,  2051, 8, 1e-7); // v2_sw16r8 (eff_rows >= 16384)
+    check_mm("q2k_k512_m129_n32",   GGML_TYPE_Q2_K,  512,  129, 32, 5e-4);
+    check_mm("mxfp4_k32_m17_n1",    GGML_TYPE_MXFP4, 32,   17,   1, 1e-7); // v2_sw8r4
+    check_mm("mxfp4_k96_m129_n1",   GGML_TYPE_MXFP4, 96,   129,  1, 1e-7); // v2_sw8r4
+    check_mm("mxfp4_k768_m577_n1",  GGML_TYPE_MXFP4, 768,  577,  1, 1e-7); // v2_sw16r4
+    check_mm("mxfp4_k1280_m1025_n1",GGML_TYPE_MXFP4, 1280, 1025, 1, 1e-7); // v2_sw32r8
+    check_mm("mxfp4_k512_m129_n32", GGML_TYPE_MXFP4, 512,  129, 32, 5e-4);
+
+    // T0 v2 (n=1 and sparse T <= ne02, ne21 <= 32, covering all 6 id v2 sw variants) with masked -1, all -1, and dmoe_skip
+    check_id("q2k_t0_m17_skip1",      GGML_TYPE_Q2_K,  512,  17,   1, 8,  4, true,  1, false, 0, 1e-7); // sw16r4
+    check_id("q2k_t0_m129_skip2",     GGML_TYPE_Q2_K,  512,  129,  1, 8,  4, false, 2, false, 0, 1e-7);
+    check_id("q2k_t0_m513_dmoe",      GGML_TYPE_Q2_K,  1024, 513,  1, 8,  4, false, 1, false, 1, 1e-7); // sw32r4
+    check_id("q2k_t0_m513_sw16r8",    GGML_TYPE_Q2_K,  512,  513,  8, 32, 4, true,  1, false, 0, 1e-7); // sw16r8 (eff_rows=16416)
+    check_id("q2k_t0_sparse_t16",     GGML_TYPE_Q2_K,  512,  75,   4, 32, 4, true,  1, false, 0, 1e-7);
+    check_id("mxfp4_t0_k32_m17",      GGML_TYPE_MXFP4, 32,   17,   1, 8,  4, true,  1, false, 0, 1e-7); // sw8r4
+    check_id("mxfp4_t0_k512_m17",     GGML_TYPE_MXFP4, 512,  17,   1, 8,  4, true,  1, false, 0, 1e-7); // sw16r4
+    check_id("mxfp4_t0_k96_m129",     GGML_TYPE_MXFP4, 96,   129,  1, 8,  4, false, 2, false, 0, 1e-7);
+    check_id("mxfp4_t0_k768_dmoe",    GGML_TYPE_MXFP4, 768,  513,  1, 8,  4, false, 1, false, 1, 1e-7); // sw32r8
+    check_id("mxfp4_t0_sparse_t16",   GGML_TYPE_MXFP4, 768,  75,   4, 32, 4, true,  1, false, 0, 1e-7);
+
+    // T1 FM=4 streaming (1.0 < avg <= 2.0 on ne02 <= 64): tiny M=1/3/5, non-divisible M, bcast/per-slot, masked -1, all -1, wide DMoE, skewed, short K
+    check_id("q2k_t1_m1_skewed",      GGML_TYPE_Q2_K,  256,  1,    12, 32, 4, true,  1, true,  0, 1e-7);
+    check_id("q2k_t1_m5_skewed",      GGML_TYPE_Q2_K,  256,  5,    12, 32, 4, true,  1, true,  0, 1e-7);
+    check_id("q2k_t1_m17_bcast",      GGML_TYPE_Q2_K,  256,  17,   12, 32, 4, true,  0, false, 0, 1e-7);
+    check_id("q2k_t1_m75_perslot",    GGML_TYPE_Q2_K,  512,  75,   12, 32, 4, false, 1, false, 0, 1e-7);
+    check_id("q2k_t1_m129_skewed",    GGML_TYPE_Q2_K,  512,  129,  16, 32, 4, true,  1, true,  0, 1e-7);
+    check_id("q2k_t1_m75_alldrop",    GGML_TYPE_Q2_K,  256,  75,   12, 32, 4, true,  2, false, 0, 1e-7);
+    check_id("q2k_t1_wide_dmoe",      GGML_TYPE_Q2_K,  256,  33,   12, 32, 4, true,  1, true,  2, 1e-7);
+    check_id("mxfp4_t1_k32_m1",       GGML_TYPE_MXFP4, 32,   1,    12, 32, 4, true,  1, true,  0, 1e-7);
+    check_id("mxfp4_t1_k64_m5",       GGML_TYPE_MXFP4, 64,   5,    12, 32, 4, true,  1, true,  0, 1e-7);
+    check_id("mxfp4_t1_k32_m17",      GGML_TYPE_MXFP4, 32,   17,   12, 32, 4, true,  0, false, 0, 1e-7);
+    check_id("mxfp4_t1_k96_m75",      GGML_TYPE_MXFP4, 96,   75,   12, 32, 4, false, 1, false, 0, 1e-7);
+    check_id("mxfp4_t1_k512_skewed",  GGML_TYPE_MXFP4, 512,  129,  16, 32, 4, true,  1, true,  0, 1e-7);
+    check_id("mxfp4_t1_k768_alldrop", GGML_TYPE_MXFP4, 768,  75,   12, 32, 4, true,  2, false, 0, 1e-7);
+    check_id("mxfp4_t1_wide_dmoe",    GGML_TYPE_MXFP4, 96,   33,   12, 32, 4, true,  1, true,  2, 1e-7);
+    check_id("mxfp4_t1_widek_n32",    GGML_TYPE_MXFP4, 768,  75,   32, 128, 4, true, 1, true,  0, 1e-7); // ne02>=128, k>=768, 0.25<avg<=1 -> T1 FM=4
+
+    // T2 TM16 (avg=8, 10, plus ne21 > 32 with avg <= 1) and T2 TM32 (avg=16) with non-divisible M, -1 masks, and wide DMoE
+    check_id("q2k_tm16_avg8",         GGML_TYPE_Q2_K,  512,  75,   32, 16, 4, true,  1, false, 0, 5e-4);
+    check_id("q2k_tm16_wide_dmoe",    GGML_TYPE_Q2_K,  256,  75,   32, 16, 4, true,  1, false, 2, 5e-4);
+    check_id("q2k_tm32_avg16",        GGML_TYPE_Q2_K,  512,  75,   64, 16, 4, true,  1, false, 0, 5e-4);
+    check_id("mxfp4_tm16_n40_sparse", GGML_TYPE_MXFP4, 256,  75,   40, 128, 1, true, 1, true,  0, 5e-4); // ne21=40 > 32, T=40 <= 128, k<768 -> TM16
+    check_id("mxfp4_tm16_avg8",       GGML_TYPE_MXFP4, 512,  75,   32, 16, 4, true,  1, false, 0, 5e-4);
+    check_id("mxfp4_tm16_avg10",      GGML_TYPE_MXFP4, 768,  75,   40, 16, 4, false, 1, false, 0, 5e-4);
+    check_id("mxfp4_tm32_avg16",      GGML_TYPE_MXFP4, 512,  75,   64, 16, 4, true,  1, false, 0, 5e-4);
+
+    // Unaligned src1 view (data % 16 == 4) must safely bypass v2/T1 float4 loads and fall back cleanly
+    for (ggml_type t : { GGML_TYPE_Q2_K, GGML_TYPE_MXFP4 }) {
+        const int64_t K = 256, M = 33, n_exp = 16, n_used = 4, n_tok = 12;
+        std::vector<uint8_t> aq;
+        std::vector<float> adq;
+        make_quant_and_ref(t, M * n_exp, K, (uint32_t) (4001 + (int) t), aq, adq);
+
+        uint32_t st = (uint32_t) (4111 + (int) t);
+        std::vector<float> bf_raw((size_t) (K * n_tok + 1), 0.0f);
+        for (size_t i = 1; i < bf_raw.size(); ++i) {
+            bf_raw[i] = ((float) (xorshift(st) & 1023u) / 512.0f) - 1.0f;
+        }
+        std::vector<int32_t> idv((size_t) (n_used * n_tok));
+        for (int64_t tok = 0; tok < n_tok; ++tok) {
+            for (int u = 0; u < n_used; ++u) {
+                idv[(size_t) (tok * n_used + u)] = (int32_t) ((tok * 3 + u * 5) % n_exp);
+            }
+        }
+        ggml_context * ctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * as   = ggml_new_tensor_3d(ctx, t, K, M, n_exp);
+        ggml_tensor * braw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K * n_tok + 1);
+        ggml_tensor * b    = ggml_view_3d(ctx, braw, K, 1, n_tok, (size_t) K * sizeof(float), (size_t) K * sizeof(float), sizeof(float));
+        ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+        ggml_tensor * out  = ggml_mul_mat_id(ctx, as, b, ids);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+        ggml_backend_tensor_set(as,   aq.data(),     0, aq.size());
+        ggml_backend_tensor_set(braw, bf_raw.data(), 0, ggml_nbytes(braw));
+        ggml_backend_tensor_set(ids,  idv.data(),    0, ggml_nbytes(ids));
+
+        ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+        ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_graph_compute(gpu, gf);
+
+        std::vector<float> got((size_t) ggml_nelements(out));
+        ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+        ggml_free(ctx_gf);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+
+        double sse = 0.0, ssq = 0.0;
+        bool finite = true;
+        for (int64_t tok = 0; tok < n_tok && finite; ++tok) {
+            const float * bp = bf_raw.data() + 1 + (size_t) tok * K;
+            for (int u = 0; u < n_used && finite; ++u) {
+                const int32_t eid = idv[(size_t) (tok * n_used + u)];
+                const size_t off  = (size_t) ((tok * n_used + u) * M);
+                for (int64_t r = 0; r < M; ++r) {
+                    const float * ap = adq.data() + (size_t) ((int64_t) eid * M + r) * K;
+                    double ref = 0.0;
+                    for (int64_t kk = 0; kk < K; ++kk) {
+                        ref += (double) ap[kk] * (double) bp[kk];
+                    }
+                    const float gv = got[off + (size_t) r];
+                    if (!std::isfinite(gv)) { finite = false; break; }
+                    const double d = (double) gv - ref;
+                    sse += d * d;
+                    ssq += ref * ref;
+                }
+            }
+        }
+        const double nmse = ssq > 0.0 ? sse / ssq : sse;
+        if (!finite || nmse > 5e-4) {
+            std::printf("C9 unaligned src1 %-14s   : finite=%d nmse=%.3e: FAIL\n", ggml_type_name(t), (int) finite, nmse);
+            failures++;
+        } else {
+            passed++;
+        }
+    }
+
+    // 3. Extreme MXFP4 E8M0 exponents (e = 0 subnormal, e = 1, 127, 240 boundary, e = 241, 244 overflow guard)
+    // Tests T0 v2 (n_tok=1), T1 FM=4 (n_tok=8, avg=2.0), and T2 TM16 (n_tok=32, avg=8.0)
+    {
+        const uint8_t exps[6] = { 0u, 1u, 127u, 240u, 241u, 244u };
+        const int64_t K = 64, M = 19, n_exp = 16, n_used = 4;
+        const size_t tsz = ggml_type_size(GGML_TYPE_MXFP4);
+        const int64_t nb = K / 32;
+        const ggml_type_traits * tr = ggml_get_type_traits(GGML_TYPE_MXFP4);
+
+        for (uint8_t ev : exps) {
+            std::vector<uint8_t> aq((size_t) (M * n_exp * nb) * tsz);
+            uint32_t st = 1337u + (uint32_t) ev * 17u;
+            for (int64_t b = 0; b < M * n_exp * nb; ++b) {
+                uint8_t * p = aq.data() + (size_t) b * tsz;
+                p[0] = ev;
+                for (size_t j = 1; j < tsz; ++j) {
+                    p[j] = (uint8_t) (xorshift(st) & 0xFFu);
+                }
+            }
+            std::vector<float> adq((size_t) (M * n_exp * K));
+            const size_t rbytes = ggml_row_size(GGML_TYPE_MXFP4, K);
+            for (int64_t r = 0; r < M * n_exp; ++r) {
+                tr->to_float(aq.data() + (size_t) r * rbytes, adq.data() + (size_t) r * K, K);
+            }
+            // Keep y * e2m1_pk2 (scaled by 2^-14) and final outputs well inside normal FP32 range
+            const float y_scale = (ev == 0u) ? std::ldexp(1.0f, 120)
+                                             : (ev > 200u ? std::ldexp(1.0f, 147 - (int) ev)
+                                                          : std::ldexp(1.0f, 127 - (int) ev));
+            // Note: T2 TM16 converts dequantized weights to fp16 in shared memory, so skip TM16 for exponents outside fp16 range
+            const int64_t tok_counts[3] = { 1, 8, 32 };
+            const int n_modes = (ev >= 120u && ev <= 135u) ? 3 : 2;
+            for (int mi = 0; mi < n_modes; ++mi) {
+                const int64_t n_tok = tok_counts[mi];
+                std::vector<float> bf((size_t) (K * n_tok));
+                for (float & v : bf) {
+                    v = ((((float) (xorshift(st) & 1023u) / 512.0f) - 1.0f)) * y_scale;
+                }
+                std::vector<int32_t> idv((size_t) (n_used * n_tok));
+                for (int64_t tok = 0; tok < n_tok; ++tok) {
+                    for (int u = 0; u < n_used; ++u) {
+                        idv[(size_t) (tok * n_used + u)] = (int32_t) ((tok * 3 + u * 5) % n_exp);
+                    }
+                }
+                ggml_context * ctx = ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true });
+                ggml_tensor * as  = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, K, M, n_exp);
+                ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tok);
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+                ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+                ggml_backend_tensor_set(as,  aq.data(),  0, aq.size());
+                ggml_backend_tensor_set(b,   bf.data(),  0, ggml_nbytes(b));
+                ggml_backend_tensor_set(ids, idv.data(), 0, ggml_nbytes(ids));
+
+                ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+                ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+                ggml_build_forward_expand(gf, out);
+                ggml_backend_graph_compute(gpu, gf);
+
+                std::vector<float> got((size_t) ggml_nelements(out));
+                ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+                ggml_free(ctx_gf);
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+
+                double sse = 0.0, ssq = 0.0;
+                bool finite = true;
+                for (int64_t tok = 0; tok < n_tok && finite; ++tok) {
+                    const float * bp = bf.data() + (size_t) tok * K;
+                    for (int u = 0; u < n_used && finite; ++u) {
+                        const int32_t eid = idv[(size_t) (tok * n_used + u)];
+                        const size_t off  = (size_t) ((tok * n_used + u) * M);
+                        for (int64_t r = 0; r < M; ++r) {
+                            const float * ap = adq.data() + (size_t) ((int64_t) eid * M + r) * K;
+                            double ref = 0.0;
+                            for (int64_t kk = 0; kk < K; ++kk) {
+                                ref += (double) ap[kk] * (double) bp[kk];
+                            }
+                            const float gv = got[off + (size_t) r];
+                            if (!std::isfinite(gv)) {
+                                finite = false;
+                                break;
+                            }
+                            const double d = (double) gv - ref;
+                            sse += d * d;
+                            ssq += ref * ref;
+                        }
+                    }
+                }
+                const double nmse = ssq > 0.0 ? sse / ssq : sse;
+                const double tol  = (mi == 2) ? 5e-4 : 1e-6;
+                const bool ok = finite && nmse <= tol;
+                if (!ok) {
+                    std::printf("C9 MXFP4 exp=%u ntok=%lld           : finite=%d nmse=%.3e: FAIL\n",
+                        (unsigned) ev, (long long) n_tok, (int) finite, nmse);
+                    failures++;
+                } else {
+                    passed++;
+                }
+            }
+        }
+    }
+
+    // 4. Multi-projection moe_cache reuse (MiMo gate(Q2_K)+up(Q2_K)+down(MXFP4) and NemoChonk up(MXFP4)+down(MXFP4))
+    {
+        struct ffn_case {
+            ggml_type w_gu;
+            ggml_type w_dn;
+            bool      has_gate;
+            int64_t   n_exp;
+            int64_t   n_used;
+            int64_t   n_tok;
+            const char * label;
+        };
+        const ffn_case cases[] = {
+            { GGML_TYPE_Q2_K,  GGML_TYPE_MXFP4, true,  32, 4, 16, "MiMo FFN cache T1 FM=4"    },
+            { GGML_TYPE_Q2_K,  GGML_TYPE_MXFP4, true,  16, 4, 32, "MiMo FFN cache T2 TM16"    },
+            { GGML_TYPE_Q2_K,  GGML_TYPE_MXFP4, true,  16, 4, 64, "MiMo FFN cache T2 TM32"    },
+            { GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, false, 32, 4,  4, "NemoChonk FFN T0 sparse"   },
+            { GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, false, 32, 4, 16, "NemoChonk FFN cache T1"    },
+            { GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, false, 16, 4, 40, "NemoChonk FFN cache TM16"  },
+        };
+        for (const auto & fc : cases) {
+            const int64_t D = 256, H = 256;
+            std::vector<int32_t> idv((size_t) (fc.n_used * fc.n_tok));
+            for (int64_t t = 0; t < fc.n_tok; ++t) {
+                for (int64_t u = 0; u < fc.n_used; ++u) {
+                    idv[(size_t) (t * fc.n_used + u)] = (t + u) % 9 == 0 ? -1 : (int32_t) ((t * 5 + u * 3) % fc.n_exp);
+                }
+            }
+            auto eval_ffn = [&](ggml_backend_t backend) {
+                ggml_context * ctx_in = graph_ctx(16);
+                ggml_tensor * x   = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, D, 1, fc.n_tok);
+                ggml_tensor * wg  = fc.has_gate ? ggml_new_tensor_3d(ctx_in, fc.w_gu, D, H, fc.n_exp) : nullptr;
+                ggml_tensor * wu  = ggml_new_tensor_3d(ctx_in, fc.w_gu, D, H, fc.n_exp);
+                ggml_tensor * wd  = ggml_new_tensor_3d(ctx_in, fc.w_dn, H, D, fc.n_exp);
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, fc.n_used, fc.n_tok);
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                fill_tensor_det(x,  17);
+                if (wg) { fill_tensor_det(wg, 29); }
+                fill_tensor_det(wu, 31);
+                fill_tensor_det(wd, 41);
+                ggml_backend_tensor_set(ids, idv.data(), 0, ggml_nbytes(ids));
+
+                ggml_context * ctx = graph_ctx(64);
+                ggml_tensor * u   = ggml_mul_mat_id(ctx, wu, x, ids);
+                ggml_tensor * act = nullptr;
+                if (fc.has_gate) {
+                    ggml_tensor * g = ggml_mul_mat_id(ctx, wg, x, ids);
+                    act = ggml_swiglu_split(ctx, g, u);
+                } else {
+                    act = ggml_sqr(ctx, ggml_relu(ctx, u));
+                }
+                ggml_tensor * out = ggml_mul_mat_id(ctx, wd, act, ids);
+                ggml_cgraph * gf  = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                ggml_backend_graph_compute(backend, gf);
+
+                std::vector<float> res((size_t) ggml_nelements(out));
+                ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return res;
+            };
+            const auto got = eval_ffn(gpu);
+            const auto ref = eval_ffn(cpu);
+            double sse = 0.0, ssq = 0.0;
+            bool finite = true;
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (!std::isfinite(got[i])) { finite = false; break; }
+                const double d = (double) got[i] - (double) ref[i];
+                sse += d * d;
+                ssq += (double) ref[i] * (double) ref[i];
+            }
+            const double nmse = ssq > 0.0 ? sse / ssq : sse;
+            const bool ok = finite && nmse <= 1e-3;
+            if (!ok) {
+                std::printf("C9 FFN %-34s: finite=%d nmse=%.3e: FAIL\n", fc.label, (int) finite, nmse);
+                failures++;
+            } else {
+                passed++;
+            }
+        }
+    }
+
+    std::printf("C9 Q2_K/MXFP4 w64 cases            : %d/%d passed: %s\n", passed, passed + failures, failures == 0 ? "OK" : "FAIL");
+    ggml_backend_free(cpu);
+    ggml_backend_free(gpu);
+    return failures;
+}
+
 int main() {
     const bool fa_amd_env_before = std::getenv("TOSH_FA_AMD") != nullptr;
     const std::vector<device_case> devices = {
@@ -11808,7 +12346,8 @@ int main() {
         run_commit3_glue_cases() +
         run_msa_block_score_cases() +
         run_c5_ssm_kda_gdn_cases() +
-        run_c5_adversarial_cases();
+        run_c5_adversarial_cases() +
+        run_c9_q2k_mxfp4_w64_cases();
     const bool fa_amd_env_ok = (std::getenv("TOSH_FA_AMD") != nullptr) == fa_amd_env_before;
     std::printf("TOSH_FA_AMD env untouched after Metal init: %s\n", fa_amd_env_ok ? "OK" : "FAIL");
     failures += fa_amd_env_ok ? 0 : 1;

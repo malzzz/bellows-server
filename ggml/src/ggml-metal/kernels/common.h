@@ -94,6 +94,11 @@ static inline float e8m0_to_fp32(uint8_t x) {
     return as_type<float>(bits);
 }
 
+// E8M0 scale folded with 2^14 to undo the 2^-14 scale of e2m1_pk2 (valid for x <= 240; caller handles x > 240)
+static inline float e8m0_to_fp32_s14(uint8_t x) {
+    return as_type<float>(((uint32_t) x + 14u) << 23);
+}
+
 // UE4M3: unsigned, 4 exponent bits with bias 7, 3 mantissa bits - the NVFP4 sub-block scale
 static inline float ue4m3_to_fp32(uint8_t x) {
     if (x == 0x7F) {

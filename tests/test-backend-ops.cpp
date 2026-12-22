@@ -17264,6 +17264,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // mimo2 TP4 (256E/8A: Q2_K gate/up m=512 k=4096 b=1, MXFP4 down m=4096 k=512 b=0)
+    // nemochonk (512E/10A: MXFP4 up m=4096 k=768 b=1, MXFP4 down m=768 k=4096 b=0)
+    for (int bs : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K,  GGML_TYPE_F32, 256,  8, true,   512, bs, 4096));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 256,  8, false, 4096, bs,  512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, true,  4096, bs,  768));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 512, 10, false,  768, bs, 4096));
+    }
+
     for (int K : {3, 5}) {
         for (int IC : {256, 2560}) {
             for (int IW_IH : {32, 64, 256}) {

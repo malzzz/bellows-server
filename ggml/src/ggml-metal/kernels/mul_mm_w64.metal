@@ -23,6 +23,8 @@ constant bool  FC_mul_mm_double_buffer [[function_constant(FC_MUL_MM + 8)]];
 constant bool  FC_mul_mm_acc_f32       [[function_constant(FC_MUL_MM + 9)]];
 constant bool  FC_mul_mm_bmap_def      [[function_constant(FC_MUL_MM + 14)]];
 constant bool  FC_mul_mm_bmap = is_function_constant_defined(FC_mul_mm_bmap_def) && FC_mul_mm_bmap_def;
+constant bool  FC_mul_mm_c9_off_def    [[function_constant(FC_MUL_MM + 15)]];
+constant bool  FC_mul_mm_c9_off = is_function_constant_defined(FC_mul_mm_c9_off_def) && FC_mul_mm_c9_off_def;
 
 // NLR rows and NCC columns of the output per lane. NCC 4 with 8 lanes per row block gives a
 // wave 32 columns, which is what keeps the accumulator count equal to the 32-lane path.
@@ -130,7 +132,11 @@ kernel void kernel_mul_mm_w64(
             S0_4x4 temp_a;
             if (loadA) {
                 if (has_dequantize_words<block_q>()) {
-                    dequantize_words(x, il, temp_a);
+                    if (FC_mul_mm_c9_off) {
+                        dequantize_words_legacy(x, il, temp_a);
+                    } else {
+                        dequantize_words(x, il, temp_a);
+                    }
                 } else {
                     dequantize_func(x, il, temp_a);
                 }
@@ -466,7 +472,11 @@ kernel void kernel_mul_mm_id_w64(
         } else {
             S0_4x4 temp_a;
             if (has_dequantize_words<block_q>()) {
-                dequantize_words(x, il, temp_a);
+                if (FC_mul_mm_c9_off) {
+                    dequantize_words_legacy(x, il, temp_a);
+                } else {
+                    dequantize_words(x, il, temp_a);
+                }
             } else {
                 dequantize_func(x, il, temp_a);
             }

@@ -7373,6 +7373,13 @@ static bool ggml_metal_op_mul_mat_id_has_tier1(const ggml_tensor * op) {
     size_t align0 = 0;
     bool shape_ok = false;
     switch (tsrc0) {
+        case GGML_TYPE_MXFP4:
+            if (TOSH_ENV("TOSH_C9_DISABLE") != nullptr || TOSH_ENV("TOSH_MOE_T1_C9_DISABLE") != nullptr) {
+                return false;
+            }
+            shape_ok = ne00 >= 32 && ne00 % 32 == 0;
+            align0   = 1;
+            break;
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_IQ4_NL:
@@ -7387,6 +7394,13 @@ static bool ggml_metal_op_mul_mat_id_has_tier1(const ggml_tensor * op) {
         case GGML_TYPE_Q5_K:
             shape_ok = ne00 >= 256 && ne00 % 256 == 0;
             align0   = 16;
+            break;
+        case GGML_TYPE_Q2_K:
+            if (TOSH_ENV("TOSH_C9_DISABLE") != nullptr || TOSH_ENV("TOSH_MOE_T1_C9_DISABLE") != nullptr) {
+                return false;
+            }
+            shape_ok = ne00 >= 256 && ne00 % 256 == 0;
+            align0   = 2;
             break;
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_IQ1_S:
@@ -7462,11 +7476,16 @@ static ggml_metal_moe_w64_tier ggml_metal_op_mul_mat_id_w64_tier(const ggml_tens
     }();
     static const bool t1_disable = TOSH_ENV("TOSH_MOE_T1_DISABLE") != nullptr;
     static const bool tm16_disable = TOSH_ENV("TOSH_MOE_TM16_DISABLE") != nullptr;
+    static const bool c9_disable = TOSH_ENV("TOSH_C9_DISABLE") != nullptr;
+    static const bool tm16_override = TOSH_ENV("TOSH_MOE_TM16_MAX_AVG") != nullptr;
+    static const bool t1_avg_override = TOSH_ENV("TOSH_MOE_T1_MAX_AVG") != nullptr;
 
     const ggml_type tsrc0 = op->src[0]->type;
     const bool is_fp = (tsrc0 == GGML_TYPE_BF16 || tsrc0 == GGML_TYPE_F16 || tsrc0 == GGML_TYPE_F32);
+    const bool is_c9 = (tsrc0 == GGML_TYPE_Q2_K || tsrc0 == GGML_TYPE_MXFP4);
     const bool can_t2 = ne00 >= 64;
-    const int tm16_cap = is_fp ? tm16_max_avg_fp : tm16_max_avg;
+    const int tm16_cap = is_fp ? tm16_max_avg_fp :
+        ((!c9_disable && !tm16_override && is_c9) ? 12 : tm16_max_avg);
 
     // F16 src1 is supported only by Tier 2 mul_mm_id
     if (op->src[1]->type == GGML_TYPE_F16) {
@@ -7482,6 +7501,35 @@ static ggml_metal_moe_w64_tier ggml_metal_op_mul_mat_id_w64_tier(const ggml_tens
     }
 
     const int avg_cap = is_fp ? t1_max_avg_fp : t1_max_avg;
+    const bool is_c9_active = !c9_disable && is_c9;
+    if (is_c9_active) {
+        const int c9_tok_cap = t1_max_tok > 0 ? t1_max_tok : 64;
+        const bool mxfp4_t1_win =
+            !t1_avg_override && tsrc0 == GGML_TYPE_MXFP4 && ne00 >= 768 && has_t1 &&
+            ne21 <= c9_tok_cap && T * 4 > ne02 && T <= ne02;
+        const int c9_avg_cap = t1_avg_override ? t1_max_avg : (ne02 <= 64 ? 2 : (mxfp4_t1_win ? 1 : 0));
+        const bool c9_v2_ok  =
+            op->src[0]->nb[0] == ggml_type_size(tsrc0) &&
+            op->src[1]->nb[0] == sizeof(float) &&
+            op->src[1]->nb[1] % 16 == 0 &&
+            (op->src[1]->ne[2] == 1 || op->src[1]->nb[2] % 16 == 0) &&
+            ((uintptr_t) op->src[1]->data % 16 == 0) &&
+            TOSH_ENV("TOSH_MVID_W64_DISABLE") == nullptr &&
+            (tsrc0 == GGML_TYPE_MXFP4
+                ? TOSH_ENV("TOSH_MVID_MXFP4_V2_W64_DISABLE") == nullptr
+                : TOSH_ENV("TOSH_MVID_Q2_K_V2_W64_DISABLE") == nullptr);
+        // Real skewed routing favors zero-LDS T0 v2 up to ne21 <= 32 && avg <= 1 (except wide-K MXFP4
+        // where preloaded T1 FM=4 beats both T0 v2 and TM16 across 0.25 < avg <= 1.0), and upgraded
+        // TM16 above ne21 > 32 or avg > 1 on large expert banks; smaller expert banks (ne02 <= 64),
+        // short-K (!can_t2), and explicit positive TOSH_MOE_T1_MAX_AVG overrides use T1 FM=4.
+        const bool force_t1 = t1_avg_override && c9_avg_cap > 0 && has_t1;
+        if (!force_t1 && !mxfp4_t1_win && c9_v2_ok && ne21 <= 32 && T <= ne02) {
+            return GGML_METAL_MOE_W64_T0_MV;
+        }
+        if (has_t1 && (!can_t2 || (ne21 <= c9_tok_cap && T <= ne02 * c9_avg_cap))) {
+            return GGML_METAL_MOE_W64_T1_FM4;
+        }
+    }
     const bool is_iq_lut =
         tsrc0 == GGML_TYPE_IQ3_S   || tsrc0 == GGML_TYPE_IQ3_XXS ||
         tsrc0 == GGML_TYPE_IQ2_S   || tsrc0 == GGML_TYPE_IQ2_XXS ||
@@ -7490,10 +7538,10 @@ static ggml_metal_moe_w64_tier ggml_metal_op_mul_mat_id_w64_tier(const ggml_tens
         tsrc0 == GGML_TYPE_IQ4_NL  || tsrc0 == GGML_TYPE_IQ4_XS  ||
         is_iq_lut || tsrc0 == GGML_TYPE_Q5_0;
     const int tok_cap = t1_max_tok > 0 ? t1_max_tok : (t1_wide_tok ? 32 : 16);
-    if (ne21 <= tok_cap && ((is_iq_lut && T < ne02) || (tsrc0 == GGML_TYPE_Q5_0 && T * 4 < ne02))) {
+    if (!is_c9_active && ne21 <= tok_cap && ((is_iq_lut && T < ne02) || (tsrc0 == GGML_TYPE_Q5_0 && T * 4 < ne02))) {
         return GGML_METAL_MOE_W64_T0_MV;
     }
-    if (has_t1 && (!can_t2 || (ne21 <= tok_cap && T <= ne02 * avg_cap))) {
+    if (!is_c9_active && has_t1 && (!can_t2 || (ne21 <= tok_cap && T <= ne02 * avg_cap))) {
         return GGML_METAL_MOE_W64_T1_FM4;
     }
 

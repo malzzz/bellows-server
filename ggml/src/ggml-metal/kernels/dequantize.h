@@ -963,6 +963,78 @@ void dequantize_words(device const block_q2_K * xb, short il, thread type4x4 & r
 
     const int qoff = 32*((int) il/8) + 16*((int) il & 1);
     const uint4 qw = load_words16((device const uint16_t *)(xb->qs + qoff));
+    const uint sh = 2*((uint) (il/2) & 3u);
+    const float dl = d * (sc & 0xF);
+    const float ml = min * (sc >> 4);
+
+    float4x4 reg_f;
+
+    for (int i = 0; i < 4; ++i) {
+        reg_f[i] = float4(as_type<uchar4>((qw[i] >> sh) & 0x03030303u)) * dl - ml;
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+// 17-byte blocks start on any byte, so five words from the boundary below cover one. The fifth
+// can reach 3 bytes past the block, which stays inside the tensor's padded allocation.
+template <typename type4x4>
+void dequantize_words(device const block_mxfp4 * xb, short il, thread type4x4 & reg) {
+    const uint s = (uint) ((ulong) xb & 3);
+    device const uint * q = (device const uint *) ((device const uint8_t *) xb - s);
+    const uint q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3], q4 = q[4];
+
+    // 64-bit shifts, since s == 3 moves a whole word
+    const uint sh = 8*s + 8;
+    const uint4 w = uint4(uint(as_type<ulong>(uint2(q0, q1)) >> sh), uint(as_type<ulong>(uint2(q1, q2)) >> sh),
+                          uint(as_type<ulong>(uint2(q2, q3)) >> sh), uint(as_type<ulong>(uint2(q3, q4)) >> sh));
+
+    const uint8_t e = uint8_t(q0 >> 8*s);
+    const uint shr = 4*il;
+
+    float4x4 reg_f;
+
+    if (e <= 240u) {
+        const float d = e8m0_to_fp32_s14(e);
+        for (int i = 0; i < 4; ++i) {
+            const uint x = w[i] >> shr;
+            const float2 a = e2m1_pk2(x)      * d;
+            const float2 b = e2m1_pk2(x >> 8) * d;
+            reg_f[i] = float4(a.x, b.x, a.y, b.y);
+        }
+    } else {
+        const float d = e8m0_to_fp32(e);
+        for (int i = 0; i < 4; ++i) {
+            const uint x = w[i] >> shr;
+            const float2 a = (e2m1_pk2(x)      * 16384.0f) * d;
+            const float2 b = (e2m1_pk2(x >> 8) * 16384.0f) * d;
+            reg_f[i] = float4(a.x, b.x, a.y, b.y);
+        }
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+template <typename type4x4>
+void dequantize_words(device const block_nvfp4 * xb, short il, thread type4x4 & reg) {
+    dequantize_nvfp4_s6(xb, il, reg);
+}
+
+// Legacy pre-C9 word dequantizers retained solely for TOSH_C9_DISABLE=1 A/B parity in mul_mm_w64
+template <typename block_q, typename type4x4>
+void dequantize_words_legacy(device const block_q * xb, short il, thread type4x4 & reg) {
+    dequantize_words(xb, il, reg);
+}
+
+template <typename type4x4>
+void dequantize_words_legacy(device const block_q2_K * xb, short il, thread type4x4 & reg) {
+    const half2 dm = as_type<half2>(*((device const uint *) &xb->d));
+    const float d = dm.x;
+    const float min = dm.y;
+    const uint8_t sc = xb->scales[il];
+
+    const int qoff = 32*((int) il/8) + 16*((int) il & 1);
+    const uint4 qw = load_words16((device const uint16_t *)(xb->qs + qoff));
     il = (il/2)%4;
 
     half  coef = il>1 ? (il>2 ? 1/64.h : 1/16.h) : (il>0 ? 1/4.h : 1.h);
@@ -983,15 +1055,12 @@ void dequantize_words(device const block_q2_K * xb, short il, thread type4x4 & r
     reg = (type4x4) reg_f;
 }
 
-// 17-byte blocks start on any byte, so five words from the boundary below cover one. The fifth
-// can reach 3 bytes past the block, which stays inside the tensor's padded allocation.
 template <typename type4x4>
-void dequantize_words(device const block_mxfp4 * xb, short il, thread type4x4 & reg) {
+void dequantize_words_legacy(device const block_mxfp4 * xb, short il, thread type4x4 & reg) {
     const uint s = (uint) ((ulong) xb & 3);
     device const uint * q = (device const uint *) ((device const uint8_t *) xb - s);
     const uint q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3], q4 = q[4];
 
-    // 64-bit shifts, since s == 3 moves a whole word
     const uint sh = 8*s + 8;
     const uint4 w = uint4(uint(as_type<ulong>(uint2(q0, q1)) >> sh), uint(as_type<ulong>(uint2(q1, q2)) >> sh),
                           uint(as_type<ulong>(uint2(q2, q3)) >> sh), uint(as_type<ulong>(uint2(q3, q4)) >> sh));
@@ -1010,11 +1079,6 @@ void dequantize_words(device const block_mxfp4 * xb, short il, thread type4x4 & 
     }
 
     reg = (type4x4) reg_f;
-}
-
-template <typename type4x4>
-void dequantize_words(device const block_nvfp4 * xb, short il, thread type4x4 & reg) {
-    dequantize_nvfp4_s6(xb, il, reg);
 }
 
 template <typename type4x4>
