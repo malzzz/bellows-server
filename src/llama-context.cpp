@@ -28,8 +28,10 @@ static inline size_t tosh_dmoe_private_bytes(void) { return 0; }
 #include <atomic>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -251,6 +253,109 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+
+    if (cparams.cb_eval == nullptr) {
+        const char * trace_path = getenv("TOSH_MOE_TRACE_DUMP");
+        if (trace_path != nullptr && trace_path[0] != '\0') {
+            FILE * fp = fopen(trace_path, "ab");
+            if (fp != nullptr) {
+                moe_trace = std::make_unique<moe_trace_state>();
+                moe_trace->fp = fp;
+                if (const char * s = getenv("TOSH_MOE_TRACE_MIN_TOK")) {
+                    moe_trace->min_tok = std::max(1, atoi(s));
+                }
+                moe_trace->all_projs = getenv("TOSH_MOE_TRACE_ALL_PROJS") != nullptr;
+                cparams.cb_eval = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
+                    auto * st = static_cast<llama_context::moe_trace_state *>(user_data);
+                    if (ask) {
+                        if (t->op != GGML_OP_MUL_MAT_ID || !t->src[0] || !t->src[2]) {
+                            return false;
+                        }
+                        const ggml_tensor * ids = t->src[2];
+                        if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->ne[1] < st->min_tok) {
+                            return false;
+                        }
+                        if (!st->all_projs && !st->seen_ids.insert(ids).second) {
+                            return false;
+                        }
+                        return true;
+                    }
+                    const ggml_tensor * w   = t->src[0];
+                    const ggml_tensor * ids = t->src[2];
+                    const int64_t ne20 = ids->ne[0];
+                    const int64_t ne21 = ids->ne[1];
+                    const size_t  nb21 = ids->nb[1];
+                    if (ne20 <= 0 || ne21 <= 0 || ids->buffer == nullptr || nb21 < (size_t) ne20 * sizeof(int32_t)) {
+                        return true;
+                    }
+                    const size_t span = (size_t) (ne21 - 1) * nb21 + (size_t) ne20 * sizeof(int32_t);
+                    if (span > ggml_nbytes(ids)) {
+                        return true;
+                    }
+                    st->raw_buf.resize(span);
+                    ggml_backend_tensor_get(ids, st->raw_buf.data(), 0, span);
+                    st->compact_buf.resize((size_t) ne20 * (size_t) ne21);
+                    for (int64_t r = 0; r < ne21; ++r) {
+                        memcpy(st->compact_buf.data() + (size_t) r * (size_t) ne20,
+                               st->raw_buf.data() + (size_t) r * nb21,
+                               (size_t) ne20 * sizeof(int32_t));
+                    }
+
+                    int32_t layer_idx = -1;
+                    if (const char * p = strstr(w->name, "blk.")) {
+                        layer_idx = atoi(p + 4);
+                    } else if (const char * p2 = strrchr(t->name, '-')) {
+                        layer_idx = atoi(p2 + 1);
+                    }
+                    int32_t proj_kind = 4;
+                    if (strstr(w->name, "gate_up")) {
+                        proj_kind = 3;
+                    } else if (strstr(w->name, "gate")) {
+                        proj_kind = 0;
+                    } else if (strstr(w->name, "up")) {
+                        proj_kind = 1;
+                    } else if (strstr(w->name, "down")) {
+                        proj_kind = 2;
+                    }
+
+                    struct moe_trace_hdr {
+                        char     magic[8];
+                        int32_t  layer_idx;
+                        int32_t  proj_kind;
+                        int32_t  src0_type;
+                        int32_t  ne00;
+                        int32_t  ne01;
+                        int32_t  ne02;
+                        int32_t  ne20;
+                        int32_t  ne21;
+                        uint64_t eval_seq;
+                    } hdr;
+                    memcpy(hdr.magic, "MOETRC01", 8);
+                    hdr.layer_idx = layer_idx;
+                    hdr.proj_kind = proj_kind;
+                    hdr.src0_type = (int32_t) w->type;
+                    hdr.ne00      = (int32_t) w->ne[0];
+                    hdr.ne01      = (int32_t) w->ne[1];
+                    hdr.ne02      = (int32_t) w->ne[2];
+                    hdr.ne20      = (int32_t) ne20;
+                    hdr.ne21      = (int32_t) ne21;
+                    hdr.eval_seq  = st->eval_seq;
+
+                    static std::mutex trace_mtx;
+                    std::lock_guard<std::mutex> lk(trace_mtx);
+                    fwrite(&hdr, sizeof(hdr), 1, st->fp);
+                    fwrite(st->compact_buf.data(), sizeof(int32_t), st->compact_buf.size(), st->fp);
+                    fflush(st->fp);
+                    return true;
+                };
+                cparams.cb_eval_user_data = moe_trace.get();
+                LLAMA_LOG_INFO("%s: MoE routing trace capture enabled -> %s (min_tok=%d, all_projs=%d)\n",
+                        __func__, trace_path, moe_trace->min_tok, (int) moe_trace->all_projs);
+            } else {
+                LLAMA_LOG_WARN("%s: failed to open TOSH_MOE_TRACE_DUMP path '%s' for writing\n", __func__, trace_path);
+            }
+        }
+    }
 
     cparams.ctx_other = nullptr;
 
@@ -740,6 +845,11 @@ llama_context::~llama_context() {
     llama_tosh_dmoe_context_closed();
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (moe_trace && moe_trace->fp) {
+        fclose(moe_trace->fp);
+        moe_trace->fp = nullptr;
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -4015,6 +4125,11 @@ ggml_status llama_context::graph_compute(
                 copy_experts.shared.insert(node->src[0]);
             }
         }
+    }
+
+    if (moe_trace) {
+        moe_trace->seen_ids.clear();
+        moe_trace->eval_seq++;
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);

@@ -379,6 +379,7 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 llama_build(test-backend-allreduce.cpp LINK ggml)
+llama_build(test-moe-routing.cpp LINK ggml)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)

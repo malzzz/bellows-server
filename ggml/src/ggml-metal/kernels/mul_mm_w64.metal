@@ -25,6 +25,8 @@ constant bool  FC_mul_mm_bmap_def      [[function_constant(FC_MUL_MM + 14)]];
 constant bool  FC_mul_mm_bmap = is_function_constant_defined(FC_mul_mm_bmap_def) && FC_mul_mm_bmap_def;
 constant bool  FC_mul_mm_c9_off_def    [[function_constant(FC_MUL_MM + 15)]];
 constant bool  FC_mul_mm_c9_off = is_function_constant_defined(FC_mul_mm_c9_off_def) && FC_mul_mm_c9_off_def;
+constant bool  FC_mul_mm_adaptive_def  [[function_constant(FC_MUL_MM + 16)]];
+constant bool  FC_mul_mm_adaptive = is_function_constant_defined(FC_mul_mm_adaptive_def) && FC_mul_mm_adaptive_def;
 
 // NLR rows and NCC columns of the output per lane. NCC 4 with 8 lanes per row block gives a
 // wave 32 columns, which is what keeps the accumulator count equal to the 32-lane path.
@@ -127,6 +129,23 @@ kernel void kernel_mul_mm_w64(
                 // row-major within the 8x8 block so (k, k+1) pairs sit contiguous for the
                 // packed-half2 compute loop below
                 *(sa + 64*ib + 8*lx + ly) = loop_k + 16*il + i < args.ne00 ? *((device T0 *) x + i) : 0;
+            }
+        } else if (is_same<bf16e4x4, block_q>::value && FC_mul_mm_bc_inp) {
+            if (!FC_mul_mm_double_buffer) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            for (short i = 0; loadA && i < 16; i++) {
+                const short sx = 2*il0 + i/8;
+                const short sy = (tiitg/NL0)/8;
+
+                const short lx = (tiitg/NL0)%8;
+                const short ly = i%8;
+
+                const short ib = 8*sx + sy;
+
+                *(sa + 64*ib + 8*lx + ly) = loop_k + 16*il + i < args.ne00
+                    ? (S0) as_type<float>((uint) *((device const ushort *) x + i) << 16) : (S0) 0;
             }
         } else {
             S0_4x4 temp_a;
@@ -469,6 +488,21 @@ kernel void kernel_mul_mm_id_w64(
                 // row-major within the 8x8 block so (k, k+1) pairs sit contiguous
                 *(sa + 64*ib + 8*lx + ly) = loop_k + 16*il + i < args.ne00 ? (S0) *((device T0 *) x + i) : (S0) 0;
             }
+        } else if (is_same<bf16e4x4, block_q>::value && FC_mul_mm_bc_inp) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (short i = 0; i < 16; i++) {
+                const short sx = 2*il0 + i/8;
+                const short sy = (tiitg/NL0)/8;
+
+                const short lx = (tiitg/NL0)%8;
+                const short ly = i%8;
+
+                const short ib = 8*sx + sy;
+
+                *(sa + 64*ib + 8*lx + ly) = loop_k + 16*il + i < args.ne00
+                    ? (S0) as_type<float>((uint) *((device const ushort *) x + i) << 16) : (S0) 0;
+            }
         } else {
             S0_4x4 temp_a;
             if (has_dequantize_words<block_q>()) {
@@ -639,6 +673,48 @@ kernel void kernel_mul_mm_id_w64(
                     for (short cc = 0; cc < NCC; cc++) {
                         acc[rr][cc] += (float) pacc[rr][cc][0] + (float) pacc[rr][cc][1];
                     }
+                }
+            } else if (FC_mul_mm_adaptive && NCC == 2 && nr1 <= 8) {
+                vec<S0,2> pacc0[NLR];
+                for (short rr = 0; rr < NLR; rr++) {
+                    pacc0[rr] = 0;
+                }
+                for (short ik = 0; ik < NK/8; ik++) {
+                    FOR_UNROLL (short k = 0; k < 8; k += 2) {
+                        const vec<S1,2> bv0 = *(threadgroup const vec<S1,2> *)(lsmb + 8*lc + k);
+                        for (short rr = 0; rr < NLR; rr++) {
+                            const vec<S0,2> av = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k);
+                            pacc0[rr] = vec<S0,2>(av)*vec<S0,2>(bv0) + pacc0[rr];
+                        }
+                    }
+                    lsma += 8*64;
+                    lsmb += bstride;
+                }
+                for (short rr = 0; rr < NLR; rr++) {
+                    acc[rr][0] += (float) pacc0[rr][0] + (float) pacc0[rr][1];
+                }
+            } else if (FC_mul_mm_adaptive && NCC == 4 && nr1 <= 16) {
+                vec<S0,2> pacc2[NLR][2];
+                for (short rr = 0; rr < NLR; rr++) {
+                    pacc2[rr][0] = 0;
+                    pacc2[rr][1] = 0;
+                }
+                for (short ik = 0; ik < NK/8; ik++) {
+                    FOR_UNROLL (short k = 0; k < 8; k += 2) {
+                        const vec<S1,2> bv0 = *(threadgroup const vec<S1,2> *)(lsmb +  0 + 8*lc + k);
+                        const vec<S1,2> bv1 = *(threadgroup const vec<S1,2> *)(lsmb + 64 + 8*lc + k);
+                        for (short rr = 0; rr < NLR; rr++) {
+                            const vec<S0,2> av = *(threadgroup const vec<S0,2> *)(lsma + 64*rr + 8*lr + k);
+                            pacc2[rr][0] = vec<S0,2>(av)*vec<S0,2>(bv0) + pacc2[rr][0];
+                            pacc2[rr][1] = vec<S0,2>(av)*vec<S0,2>(bv1) + pacc2[rr][1];
+                        }
+                    }
+                    lsma += 8*64;
+                    lsmb += bstride;
+                }
+                for (short rr = 0; rr < NLR; rr++) {
+                    acc[rr][0] += (float) pacc2[rr][0][0] + (float) pacc2[rr][0][1];
+                    acc[rr][1] += (float) pacc2[rr][1][0] + (float) pacc2[rr][1][1];
                 }
             } else {
                 vec<S0,2> pacc[NLR][NCC];

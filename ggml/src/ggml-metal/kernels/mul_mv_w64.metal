@@ -9,6 +9,8 @@
 constant bool  FC_mul_mv_align [[function_constant(FC_MUL_MV + 8)]];
 // ids of a mixed expert layer mark host-run experts with -1
 constant bool  FC_mul_mv_id_skip [[function_constant(FC_MUL_MV + 9)]];
+// compact blockmap mode for routing-aware hybrid MoE dispatch (tile_m == 1)
+constant bool  FC_mul_mv_id_bmap [[function_constant(FC_MUL_MV + 11)]];
 
 // The 22-, 34-, 98-, 110- and 210-byte blocks leave every other one two bytes short of a word,
 // and a dword read there is undefined on a card that requires natural alignment. The constant
@@ -8462,21 +8464,63 @@ kernel void kernel_mul_mv_id_w64(
         device const char * src1,
         device       char * dst,
         device const char * ids,
+        device const uint32_t * bmap,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort3 ntg [[threads_per_threadgroup]]) {
-    const int iid1 = tgpig.z/args.nei0;
-    const int idx  = tgpig.z%args.nei0;
+    int iid1;
+    int idx;
+    int32_t i02;
 
-    tgpig.z = 0;
+    if (FC_mul_mv_id_bmap) {
+        const uint bi = tgpig.y;
+        tgpig.y = 0;
+        tgpig.z = 0;
 
-    const int32_t i02 = ((device const int32_t *) (ids + iid1*args.nbi1))[idx];
+        const uint32_t n_blks = bmap[0];
+        if (bi >= n_blks) {
+            return;
+        }
+        const uint32_t tag     = bmap[4 + 2 * bi + 0];
+        const uint32_t r_start = bmap[4 + 2 * bi + 1];
+        device const int32_t * sorted = (device const int32_t *) ids;
 
-    if (FC_mul_mv_id_skip && i02 < 0) {
-        return;
+        if ((tag & 0x80000000u) != 0u) {
+            if (tgpig.x != 0) {
+                return;
+            }
+            const short  nr  = (short) ((tag >> 16) & 0x7FFFu);
+            const ushort nth = ntg.x * ntg.y * ntg.z;
+            for (short c = 0; c < nr; ++c) {
+                const int f      = sorted[r_start + c];
+                const int idx_c  = f % args.nei0;
+                const int iid1_c = f / args.nei0;
+                device float * dst_f32 = (device float *) (dst + ((int64_t) idx_c * args.ne0 + (int64_t) iid1_c * args.ne1 * args.ne0) * sizeof(float));
+                for (int i0 = tiitg; i0 < args.ne0; i0 += nth) {
+                    dst_f32[i0] = 0.0f;
+                }
+            }
+            return;
+        }
+
+        const int f = sorted[r_start];
+        iid1 = f / args.nei0;
+        idx  = f % args.nei0;
+        i02  = (int32_t) (tag & 0xFFFFu);
+    } else {
+        iid1 = tgpig.z/args.nei0;
+        idx  = tgpig.z%args.nei0;
+
+        tgpig.z = 0;
+
+        i02 = ((device const int32_t *) (ids + iid1*args.nbi1))[idx];
+
+        if (FC_mul_mv_id_skip && i02 < 0) {
+            return;
+        }
     }
 
     const int64_t i11 = idx % args.ne11;
@@ -10171,6 +10215,7 @@ kernel void kernel_mul_mv_id_v2_w64(
         device const char * src1,
         device       char * dst,
         device const char * ids,
+        device const uint32_t * bmap,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig [[threadgroup_position_in_grid]],
         uint3  tgpg  [[threadgroups_per_grid]],
@@ -10178,15 +10223,56 @@ kernel void kernel_mul_mv_id_v2_w64(
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort3 nth  [[threads_per_threadgroup]]) {
-    const int iid1 = tgpig.z / args.nei0;
-    const int idx  = tgpig.z % args.nei0;
+    int iid1;
+    int idx;
+    int32_t i02;
 
-    tgpig.z = 0;
+    if (FC_mul_mv_id_bmap) {
+        const uint bi = tgpig.y;
+        tgpig.y = 0;
+        tgpig.z = 0;
 
-    const int32_t i02 = ((device const int32_t *) (ids + iid1 * args.nbi1))[idx];
+        const uint32_t n_blks = bmap[0];
+        if (bi >= n_blks) {
+            return;
+        }
+        const uint32_t tag     = bmap[4 + 2 * bi + 0];
+        const uint32_t r_start = bmap[4 + 2 * bi + 1];
+        device const int32_t * sorted = (device const int32_t *) ids;
 
-    if (FC_mul_mv_id_skip && i02 < 0) {
-        return;
+        if ((tag & 0x80000000u) != 0u) {
+            if (tgpig.x != 0) {
+                return;
+            }
+            const short  nr   = (short) ((tag >> 16) & 0x7FFFu);
+            const ushort n_th = nth.x * nth.y * nth.z;
+            for (short c = 0; c < nr; ++c) {
+                const int f      = sorted[r_start + c];
+                const int idx_c  = f % args.nei0;
+                const int iid1_c = f / args.nei0;
+                device float * dst_f32 = (device float *) (dst + ((int64_t) idx_c * args.ne0 + (int64_t) iid1_c * args.ne1 * args.ne0) * sizeof(float));
+                for (int i0 = tiitg; i0 < args.ne0; i0 += n_th) {
+                    dst_f32[i0] = 0.0f;
+                }
+            }
+            return;
+        }
+
+        const int f = sorted[r_start];
+        iid1 = f / args.nei0;
+        idx  = f % args.nei0;
+        i02  = (int32_t) (tag & 0xFFFFu);
+    } else {
+        iid1 = tgpig.z / args.nei0;
+        idx  = tgpig.z % args.nei0;
+
+        tgpig.z = 0;
+
+        i02 = ((device const int32_t *) (ids + iid1 * args.nbi1))[idx];
+
+        if (FC_mul_mv_id_skip && i02 < 0) {
+            return;
+        }
     }
 
     const int64_t i11 = idx % args.ne11;

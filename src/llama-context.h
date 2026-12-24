@@ -579,6 +579,18 @@ private:
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
 
+    // opt-in MoE routing trace capture (env: TOSH_MOE_TRACE_DUMP)
+    struct moe_trace_state {
+        FILE * fp = nullptr;
+        uint64_t eval_seq = 0;
+        int32_t min_tok = 1;
+        bool all_projs = false;
+        std::unordered_set<const ggml_tensor *> seen_ids;
+        std::vector<uint8_t> raw_buf;
+        std::vector<int32_t> compact_buf;
+    };
+    std::unique_ptr<moe_trace_state> moe_trace;
+
     // true after the prism.hadamard coverage check passes on a reserved graph
 
     // perf

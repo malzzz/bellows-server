@@ -796,6 +796,14 @@ typedef struct {
     int32_t  tile_m;
     int32_t  n_wg;
     int32_t  emit_tail;
+    int32_t  tile_m1;
+    int32_t  tile_m2;
+    int32_t  cut0;
+    int32_t  cut1;
+    uint32_t map1_u32_off;
+    uint32_t map2_u32_off;
+    uint32_t ind_u32_off;
+    uint32_t grid_x[12];
 } ggml_metal_kargs_moe_scatter;
 
 typedef struct {

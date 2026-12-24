@@ -83,35 +83,110 @@ static inline void moe_emit_blockmap(
         ushort sgitg,
         ushort sgptg) {
     const int n_emit = args.emit_tail ? (args.ne + 1) : args.ne;
-    const uint32_t tile_m = (uint32_t) args.tile_m;
-    uint32_t running_blk = 0u;
+    const uint32_t tm0  = (uint32_t) args.tile_m;
+    const uint32_t tm1  = (uint32_t) args.tile_m1;
+    const uint32_t tm2  = (uint32_t) args.tile_m2;
+    const uint32_t cut0 = (uint32_t) args.cut0;
+    const uint32_t cut1 = (uint32_t) args.cut1;
+
+    uint32_t run0 = 0u;
+    uint32_t run1 = 0u;
+    uint32_t run2 = 0u;
+
+    device uint32_t * map1 = map_out + args.map1_u32_off;
+    device uint32_t * map2 = map_out + args.map2_u32_off;
 
     for (int base = 0; base < n_emit; base += 256) {
         const int b = base + (int) tiitg;
-        const uint32_t cnt_b  = (b < n_emit) ? (off_s[b + 1] - off_s[b]) : 0u;
-        const uint32_t nblk_b = cnt_b > 0u ? (cnt_b + tile_m - 1u) / tile_m : 0u;
+        const uint32_t cnt_b = (b < n_emit) ? (off_s[b + 1] - off_s[b]) : 0u;
+        const bool is_tail   = (b == args.ne);
 
-        uint32_t chunk_tot = 0u;
-        const uint32_t blk_off = moe_wg256_excl_scan(nblk_b, running_blk, wg_scan, tiisg, sgitg, sgptg, chunk_tot);
-        running_blk += chunk_tot;
+        uint32_t nb0 = 0u;
+        uint32_t nb1 = 0u;
+        uint32_t nb2 = 0u;
+        if (b < n_emit && cnt_b > 0u) {
+            if (is_tail || tm1 == 0u || cnt_b <= cut0) {
+                nb0 = (cnt_b + tm0 - 1u) / tm0;
+            } else if (tm2 == 0u || cnt_b <= cut1) {
+                nb1 = (cnt_b + tm1 - 1u) / tm1;
+            } else {
+                nb2 = (cnt_b + tm2 - 1u) / tm2;
+            }
+        }
+
+        uint32_t tot0 = 0u;
+        const uint32_t off0 = moe_wg256_excl_scan(nb0, run0, wg_scan, tiisg, sgitg, sgptg, tot0);
+        run0 += tot0;
+
+        uint32_t off1 = 0u;
+        if (tm1 > 0u) {
+            uint32_t tot1 = 0u;
+            off1 = moe_wg256_excl_scan(nb1, run1, wg_scan, tiisg, sgitg, sgptg, tot1);
+            run1 += tot1;
+        }
+
+        uint32_t off2 = 0u;
+        if (tm2 > 0u) {
+            uint32_t tot2 = 0u;
+            off2 = moe_wg256_excl_scan(nb2, run2, wg_scan, tiisg, sgitg, sgptg, tot2);
+            run2 += tot2;
+        }
 
         if (b < n_emit && cnt_b > 0u) {
             const uint32_t start = off_s[b];
             const uint32_t end   = off_s[b + 1];
-            const bool is_tail   = (b == args.ne);
-            for (uint32_t k = 0u; k < nblk_b; ++k) {
-                const uint32_t r0  = start + k * tile_m;
-                const uint32_t nr  = min(tile_m, end - r0);
-                const uint32_t tag = is_tail ? (MOE_MAP_TAIL_BIT | (nr << 16)) : ((uint32_t) b | (nr << 16));
-                const uint32_t bi  = blk_off + k;
-                map_out[4 + 2 * bi + 0] = tag;
-                map_out[4 + 2 * bi + 1] = r0;
+            if (nb0 > 0u) {
+                for (uint32_t k = 0u; k < nb0; ++k) {
+                    const uint32_t r0  = start + k * tm0;
+                    const uint32_t nr  = min(tm0, end - r0);
+                    const uint32_t tag = is_tail ? (MOE_MAP_TAIL_BIT | (nr << 16)) : ((uint32_t) b | (nr << 16));
+                    const uint32_t bi  = off0 + k;
+                    map_out[4 + 2 * bi + 0] = tag;
+                    map_out[4 + 2 * bi + 1] = r0;
+                }
+            } else if (nb1 > 0u) {
+                for (uint32_t k = 0u; k < nb1; ++k) {
+                    const uint32_t r0  = start + k * tm1;
+                    const uint32_t nr  = min(tm1, end - r0);
+                    const uint32_t tag = (uint32_t) b | (nr << 16);
+                    const uint32_t bi  = off1 + k;
+                    map1[4 + 2 * bi + 0] = tag;
+                    map1[4 + 2 * bi + 1] = r0;
+                }
+            } else if (nb2 > 0u) {
+                for (uint32_t k = 0u; k < nb2; ++k) {
+                    const uint32_t r0  = start + k * tm2;
+                    const uint32_t nr  = min(tm2, end - r0);
+                    const uint32_t tag = (uint32_t) b | (nr << 16);
+                    const uint32_t bi  = off2 + k;
+                    map2[4 + 2 * bi + 0] = tag;
+                    map2[4 + 2 * bi + 1] = r0;
+                }
             }
         }
     }
 
     if (tiitg == 0) {
-        map_out[0] = running_blk;
+        map_out[0] = run0;
+        if (tm1 > 0u) {
+            map1[0] = run1;
+        }
+        if (tm2 > 0u) {
+            map2[0] = run2;
+        }
+
+        device uint32_t * ind = map_out + args.ind_u32_off;
+        const uint32_t runs[3] = { run0, run1, run2 };
+        for (int t = 0; t < 3; ++t) {
+            const uint32_t r = runs[t];
+            for (int s = 0; s < 4; ++s) {
+                const uint32_t gx = args.grid_x[4 * t + s];
+                ind[4 * (4 * t + s) + 0] = r > 0u ? gx : 0u;
+                ind[4 * (4 * t + s) + 1] = r;
+                ind[4 * (4 * t + s) + 2] = r > 0u ? 1u : 0u;
+                ind[4 * (4 * t + s) + 3] = 0u;
+            }
+        }
     }
 }
 

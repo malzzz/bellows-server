@@ -231,7 +231,8 @@ struct ggml_metal_op {
         int32_t  ne21           = 0;
         uint64_t nb21           = 0;
         int32_t  emit_tail      = 0;
-        int32_t  tile_m         = 0;
+        int32_t  tile_m[3]      = { 0, 0, 0 };
+        int32_t  cut[2]         = { 0, 0 };
         void *   scr_metal      = nullptr;
         size_t   scr_offs       = 0;
         size_t   scr_size       = 0;
@@ -241,6 +242,9 @@ struct ggml_metal_op {
         size_t   off_size       = 0;
         size_t   map_offs       = 0;
         size_t   map_size       = 0;
+        size_t   map_bucket_offs[3] = { 0, 0, 0 };
+        size_t   ind_offs       = 0;
+        uint32_t ind_grid_x[12] = {};
     } moe_cache;
 
     int                      gdn_plan_idx = -1;
@@ -7492,8 +7496,11 @@ size_t ggml_metal_op_mul_mat_id_extra_scratch(const ggml_tensor * op, int simd_w
     const size_t off_bytes    = GGML_PAD((size_t) (ne02 + 2) * sizeof(uint32_t), 16);
     const int64_t n_wg        = T > 4096 ? (T + 2047) / 2048 : 0;
     const size_t bcnt_bytes   = n_wg > 0 ? GGML_PAD((size_t) n_wg * (size_t) (ne02 + 1) * sizeof(uint32_t), 16) : 0;
-    const int64_t map_cap     = ggml_metal_op_mul_mat_id_max_blocks(ne02, ne20, ne21, 4);
-    const size_t map_bytes    = GGML_PAD((size_t) (4 + 2 * map_cap) * sizeof(uint32_t), 16);
+    const size_t map0_u32     = GGML_PAD((size_t) (4 + 2 * T), 4);
+    const size_t map1_u32     = GGML_PAD((size_t) (4 + 2 * ggml_metal_op_mul_mat_id_max_blocks(ne02, ne20, ne21, 16)), 4);
+    const size_t map2_u32     = GGML_PAD((size_t) (4 + 2 * ggml_metal_op_mul_mat_id_max_blocks(ne02, ne20, ne21, 32)), 4);
+    const size_t ind_u32      = 48;
+    const size_t map_bytes    = (map0_u32 + map1_u32 + map2_u32 + ind_u32) * sizeof(uint32_t);
     const size_t compact      = sorted_bytes + off_bytes + std::max(bcnt_bytes, map_bytes);
 
     if (TOSH_ENV("TOSH_W64_MMID_LEGACY") != nullptr) {
@@ -7888,31 +7895,297 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         TOSH_ENV("TOSH_W64_MMID_LEGACY") == nullptr;
 
     if (use_w64_compact) {
-        const ggml_metal_moe_w64_tier tier = ggml_metal_op_mul_mat_id_w64_tier(op);
+        struct moe_w64_plan {
+            int32_t n_tiers = 0; // 0 = direct T0 (no scatter), 1 = single compact tier, 2..3 = hybrid
+            ggml_metal_moe_w64_tier tier[3] = { GGML_METAL_MOE_W64_T0_MV, GGML_METAL_MOE_W64_T0_MV, GGML_METAL_MOE_W64_T0_MV };
+            int32_t tile_m[3] = { 0, 0, 0 };
+            int32_t cut[2]    = { 0, 0 };
+            ggml_metal_pipeline_with_params ppl[3] = {};
+            uint32_t grid_x[3] = { 0, 0, 0 };
+            int32_t  tptg0[3]  = { 0, 0, 0 };
+            int32_t  tptg1[3]  = { 1, 1, 1 };
+            int64_t  map_cap[3] = { 0, 0, 0 };
+        };
 
-        if (tier != GGML_METAL_MOE_W64_T0_MV) {
+        auto resolve_bucket = [&](const ggml_tensor * node, ggml_metal_moe_w64_tier t,
+                                  ggml_metal_pipeline_with_params & out_ppl,
+                                  int32_t & out_tm, uint32_t & out_gx, int32_t & out_tptg0, int32_t & out_tptg1) -> bool {
+            const int64_t k_ne00 = node->src[0]->ne[0];
+            const int64_t k_ne01 = node->src[0]->ne[1];
+            const int64_t k_ne20 = node->src[2]->ne[0];
+            const int64_t k_ne21 = node->src[2]->ne[1];
+            const ggml_type tsrc0 = node->src[0]->type;
+
+            if (t == GGML_METAL_MOE_W64_T0_MV) {
+                out_ppl = ggml_metal_library_get_pipeline_mul_mv_id_ex(lib, node, true);
+                if (!out_ppl.pipeline) {
+                    return false;
+                }
+                if (ggml_is_quantized(tsrc0) && k_ne00 < (int64_t) out_ppl.nsg * (int64_t) out_ppl.nr0) {
+                    return false;
+                }
+                int ntg0;
+                if (tsrc0 == GGML_TYPE_F32 || tsrc0 == GGML_TYPE_F16 || tsrc0 == GGML_TYPE_BF16 ||
+                    tsrc0 == GGML_TYPE_Q8_0 || tsrc0 == GGML_TYPE_F8_E4M3) {
+                    ntg0 = (int) ((k_ne01 + out_ppl.nr0 - 1) / out_ppl.nr0);
+                } else {
+                    ntg0 = (int) ((k_ne01 + (int64_t) out_ppl.nr0 * out_ppl.nsg - 1) / ((int64_t) out_ppl.nr0 * out_ppl.nsg));
+                    if (out_ppl.ntg > 0) {
+                        const int64_t ne123 = k_ne20 * k_ne21;
+                        const int cap = std::max(1, (int) ((out_ppl.ntg + ne123 - 1) / ne123));
+                        ntg0 = std::min(ntg0, cap);
+                    }
+                }
+                out_tm    = 1;
+                out_gx    = (uint32_t) std::max(1, ntg0);
+                out_tptg0 = 64;
+                out_tptg1 = out_ppl.nsg;
+                return true;
+            }
+            if (t == GGML_METAL_MOE_W64_T1_FM4) {
+                out_ppl   = ggml_metal_library_get_pipeline_moe_t1(lib, node);
+                out_tm    = 4;
+                out_gx    = (uint32_t) ((k_ne01 + out_ppl.nr0 - 1) / out_ppl.nr0);
+                out_tptg0 = 64 * out_ppl.nsg;
+                out_tptg1 = 1;
+                return out_ppl.pipeline != nullptr;
+            }
+            const int req_tile = t == GGML_METAL_MOE_W64_T2_TM16 ? 16 :
+                                 (t == GGML_METAL_MOE_W64_T2_TM64 ? 64 : 32);
+            out_ppl   = ggml_metal_library_get_pipeline_mul_mm_id_ex(lib, node, req_tile, true);
+            out_tm    = out_ppl.nr1;
+            out_gx    = (uint32_t) ((k_ne01 + 63) / 64);
+            out_tptg0 = 128;
+            out_tptg1 = 1;
+            return out_ppl.pipeline != nullptr;
+        };
+
+        auto make_plan = [&](const ggml_tensor * node) -> moe_w64_plan {
+            moe_w64_plan p;
+            const int64_t p_ne00 = node->src[0]->ne[0];
+            const int64_t p_ne02 = node->src[0]->ne[2];
+            const int64_t p_ne20 = node->src[2]->ne[0];
+            const int64_t p_ne21 = node->src[2]->ne[1];
+            const int64_t p_T    = p_ne20 * p_ne21;
+            const ggml_type tsrc0 = node->src[0]->type;
+
+            if ((node->src[2]->op == GGML_OP_TOSH_DMOE_PUBLISH && ggml_get_op_params_i32(node->src[2], 1) == 0) ||
+                TOSH_ENV("TOSH_W64_MMID_PREFILL_DISABLE") != nullptr ||
+                p_ne21 <= 1) {
+                return p;
+            }
+
+            static const int t0_max = []() {
+                const char * s = TOSH_ENV("TOSH_MOE_T0_MAX");
+                return s ? atoi(s) : 16;
+            }();
+            if (p_T <= t0_max) {
+                return p;
+            }
+
+            static const bool c12_disable    = TOSH_ENV("TOSH_C12_DISABLE")        != nullptr;
+            static const bool hybrid_disable = c12_disable || TOSH_ENV("TOSH_MOE_HYBRID_DISABLE") != nullptr;
+            static const bool hybrid_force   = !c12_disable && TOSH_ENV("TOSH_MOE_HYBRID_FORCE")  != nullptr;
+            static const bool legacy_forced  =
+                TOSH_ENV("TOSH_MOE_T1_DISABLE")     != nullptr ||
+                TOSH_ENV("TOSH_MOE_TM16_DISABLE")   != nullptr ||
+                TOSH_ENV("TOSH_MOE_T1_MAX_AVG")     != nullptr ||
+                TOSH_ENV("TOSH_MOE_T1_MAX_TOK")     != nullptr ||
+                TOSH_ENV("TOSH_MOE_TM16_MAX_AVG")   != nullptr ||
+                TOSH_ENV("TOSH_MOE_TM32_MAX_AVG")   != nullptr ||
+                TOSH_ENV("TOSH_C9_DISABLE")         != nullptr;
+            static const char * cold_ov_str = TOSH_ENV("TOSH_MOE_HYBRID_COLD");
+            static const int cut0_ov = []() {
+                const char * s = TOSH_ENV("TOSH_MOE_HYBRID_CUT0");
+                return s ? atoi(s) : -1;
+            }();
+            static const int cut1_ov = []() {
+                const char * s = TOSH_ENV("TOSH_MOE_HYBRID_CUT1");
+                return s ? atoi(s) : -1;
+            }();
+
+            const bool is_iq_lut =
+                tsrc0 == GGML_TYPE_IQ1_S   || tsrc0 == GGML_TYPE_IQ1_M ||
+                tsrc0 == GGML_TYPE_IQ2_XXS || tsrc0 == GGML_TYPE_IQ2_S ||
+                tsrc0 == GGML_TYPE_IQ3_XXS || tsrc0 == GGML_TYPE_IQ3_S;
+            // Wide-K MXFP4 (ne00 >= 768) and IQ LUTs stay on single-tier T1/T0 through ne21 <= 32.
+            const int64_t min_hybrid_tok = (is_iq_lut || (tsrc0 == GGML_TYPE_MXFP4 && p_ne00 >= 768)) ? 33 : 32;
+
+            const bool use_hybrid =
+                !hybrid_disable &&
+                (hybrid_force || !legacy_forced) &&
+                node->src[1]->type == GGML_TYPE_F32 &&
+                node->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(node) &&
+                p_ne00 >= 64 &&
+                p_ne02 >= 16 &&
+                (hybrid_force ? (p_ne21 >= 8) : (p_ne21 >= min_hybrid_tok));
+
+            if (use_hybrid) {
+                const bool has_t1 = ggml_metal_op_mul_mat_id_has_tier1(node);
+                ggml_metal_moe_w64_tier cold_t = GGML_METAL_MOE_W64_T0_MV;
+                int32_t cut0 = 4;
+                int32_t cut1 = 16;
+                int32_t tm32_min_avg = 8;
+
+                switch (tsrc0) {
+                    case GGML_TYPE_IQ1_S:
+                    case GGML_TYPE_IQ1_M:
+                    case GGML_TYPE_IQ2_XXS:
+                    case GGML_TYPE_IQ2_S:
+                    case GGML_TYPE_IQ3_XXS:
+                    case GGML_TYPE_IQ3_S:
+                        cold_t       = GGML_METAL_MOE_W64_T0_MV;
+                        cut0         = 6;
+                        cut1         = 16;
+                        tm32_min_avg = 4;
+                        break;
+                    case GGML_TYPE_IQ4_NL:
+                        cold_t       = has_t1 ? GGML_METAL_MOE_W64_T1_FM4 : GGML_METAL_MOE_W64_T0_MV;
+                        cut0         = 6;
+                        cut1         = 16;
+                        tm32_min_avg = 4;
+                        break;
+                    case GGML_TYPE_MXFP4:
+                        if (p_ne00 >= 768 && has_t1) {
+                            cold_t = GGML_METAL_MOE_W64_T1_FM4;
+                            cut0   = 4;
+                        } else {
+                            cold_t = GGML_METAL_MOE_W64_T0_MV;
+                            cut0   = 3;
+                        }
+                        cut1         = 16;
+                        tm32_min_avg = 8;
+                        break;
+                    case GGML_TYPE_Q2_K:
+                        cold_t       = GGML_METAL_MOE_W64_T0_MV;
+                        cut0         = 3;
+                        cut1         = 16;
+                        tm32_min_avg = 8;
+                        break;
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q5_K:
+                    case GGML_TYPE_Q6_K:
+                    case GGML_TYPE_IQ4_XS:
+                    case GGML_TYPE_Q5_0:
+                    case GGML_TYPE_Q8_0:
+                        cold_t       = GGML_METAL_MOE_W64_T0_MV;
+                        cut0         = 4;
+                        cut1         = 16;
+                        tm32_min_avg = 6;
+                        break;
+                    default:
+                        cold_t       = has_t1 ? GGML_METAL_MOE_W64_T1_FM4 : GGML_METAL_MOE_W64_T0_MV;
+                        cut0         = 4;
+                        cut1         = 16;
+                        tm32_min_avg = 8;
+                        break;
+                }
+
+                if (cold_ov_str != nullptr) {
+                    if (strcmp(cold_ov_str, "t0") == 0) {
+                        cold_t = GGML_METAL_MOE_W64_T0_MV;
+                    } else if (strcmp(cold_ov_str, "fm4") == 0 && has_t1) {
+                        cold_t = GGML_METAL_MOE_W64_T1_FM4;
+                    }
+                }
+                if (cut0_ov >= 0) {
+                    cut0 = cut0_ov;
+                }
+                if (cut1_ov >= 0) {
+                    cut1 = cut1_ov;
+                } else if (p_T < p_ne02 * tm32_min_avg) {
+                    cut1 = 0;
+                }
+
+                if (p_T > cut0) {
+                    ggml_metal_pipeline_with_params ppl0, ppl1, ppl2;
+                    int32_t tm0 = 0, tm1 = 0, tm2 = 0;
+                    uint32_t gx0 = 0, gx1 = 0, gx2 = 0;
+                    int32_t t0_0 = 0, t0_1 = 1, t1_0 = 0, t1_1 = 1, t2_0 = 0, t2_1 = 1;
+
+                    bool ok0 = resolve_bucket(node, cold_t, ppl0, tm0, gx0, t0_0, t0_1);
+                    if (!ok0 && cold_t == GGML_METAL_MOE_W64_T0_MV && has_t1) {
+                        cold_t = GGML_METAL_MOE_W64_T1_FM4;
+                        ok0 = resolve_bucket(node, cold_t, ppl0, tm0, gx0, t0_0, t0_1);
+                    }
+                    bool ok1 = ok0 && resolve_bucket(node, GGML_METAL_MOE_W64_T2_TM16, ppl1, tm1, gx1, t1_0, t1_1) && (tm1 == 16);
+
+                    if (ok0 && ok1) {
+                        const bool want_t2 = (cut1 > cut0 && p_T > cut1);
+                        bool ok2 = false;
+                        if (want_t2) {
+                            ok2 = resolve_bucket(node, GGML_METAL_MOE_W64_T2_TM32, ppl2, tm2, gx2, t2_0, t2_1) && (tm2 == 32);
+                        }
+
+                        p.n_tiers   = ok2 ? 3 : 2;
+                        p.tier[0]   = cold_t;
+                        p.tier[1]   = GGML_METAL_MOE_W64_T2_TM16;
+                        p.tier[2]   = ok2 ? GGML_METAL_MOE_W64_T2_TM32 : GGML_METAL_MOE_W64_T0_MV;
+                        p.tile_m[0] = tm0;
+                        p.tile_m[1] = tm1;
+                        p.tile_m[2] = ok2 ? tm2 : 0;
+                        p.cut[0]    = cut0;
+                        p.cut[1]    = ok2 ? cut1 : 0;
+                        p.ppl[0]    = ppl0;
+                        p.ppl[1]    = ppl1;
+                        p.ppl[2]    = ppl2;
+                        p.grid_x[0] = gx0;
+                        p.grid_x[1] = gx1;
+                        p.grid_x[2] = ok2 ? gx2 : 0;
+                        p.tptg0[0]  = t0_0; p.tptg1[0] = t0_1;
+                        p.tptg0[1]  = t1_0; p.tptg1[1] = t1_1;
+                        p.tptg0[2]  = t2_0; p.tptg1[2] = t2_1;
+                        p.map_cap[0] = tm0 == 1 ? p_T : ggml_metal_op_mul_mat_id_max_blocks(p_ne02, p_ne20, p_ne21, tm0);
+                        p.map_cap[1] = ggml_metal_op_mul_mat_id_max_blocks(p_ne02, p_ne20, p_ne21, tm1);
+                        p.map_cap[2] = ok2 ? ggml_metal_op_mul_mat_id_max_blocks(p_ne02, p_ne20, p_ne21, tm2) : 0;
+                        return p;
+                    }
+                }
+            }
+
+            // Sparse large-bank small batches (avg < 1) favor direct T0 over FM4 scatter on K-quants / IQ4_XS.
+            const bool sparse_k_t0 =
+                !hybrid_disable && !legacy_forced &&
+                p_ne02 >= 128 && p_ne21 <= 24 && p_T < p_ne02 &&
+                (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q5_K ||
+                 tsrc0 == GGML_TYPE_Q6_K || tsrc0 == GGML_TYPE_IQ4_XS);
+            if (sparse_k_t0) {
+                return p;
+            }
+
+            // single-tier fallback (with exact GPU indirect dispatch)
+            const ggml_metal_moe_w64_tier tier = ggml_metal_op_mul_mat_id_w64_tier(node);
+            if (tier == GGML_METAL_MOE_W64_T0_MV) {
+                return p;
+            }
+            if (resolve_bucket(node, tier, p.ppl[0], p.tile_m[0], p.grid_x[0], p.tptg0[0], p.tptg1[0])) {
+                p.n_tiers    = 1;
+                p.tier[0]    = tier;
+                p.map_cap[0] = ggml_metal_op_mul_mat_id_max_blocks(p_ne02, p_ne20, p_ne21, p.tile_m[0]);
+            }
+            return p;
+        };
+
+        const moe_w64_plan plan = make_plan(op);
+
+        if (plan.n_tiers > 0) {
             const int64_t T = (int64_t) ne20 * (int64_t) ne21;
             const int32_t emit_tail = (op->src[2]->op != GGML_OP_TOSH_DMOE_PUBLISH) ? 1 : 0;
-
-            ggml_metal_pipeline_with_params main_ppl;
-            int32_t tile_m = 4;
-            if (tier == GGML_METAL_MOE_W64_T1_FM4) {
-                main_ppl = ggml_metal_library_get_pipeline_moe_t1(lib, op);
-                tile_m   = 4;
-            } else {
-                const int req_tile = tier == GGML_METAL_MOE_W64_T2_TM16 ? 16 :
-                                     (tier == GGML_METAL_MOE_W64_T2_TM64 ? 64 : 32);
-                main_ppl = ggml_metal_library_get_pipeline_mul_mm_id_ex(lib, op, req_tile, true);
-                tile_m   = main_ppl.nr1;
-            }
 
             const size_t sorted_bytes = GGML_PAD((size_t) T * sizeof(int32_t), 16);
             const size_t off_bytes    = GGML_PAD((size_t) (ne02_run + 2) * sizeof(uint32_t), 16);
             const int32_t n_wg        = T > 4096 ? (int32_t) ((T + 2047) / 2048) : 0;
             const size_t bcnt_bytes   = n_wg > 0 ? GGML_PAD((size_t) n_wg * (size_t) (ne02_run + 1) * sizeof(uint32_t), 16) : 0;
-            const int64_t map_cap     = ggml_metal_op_mul_mat_id_max_blocks(ne02_run, ne20, ne21, tile_m);
-            const size_t map_bytes    = GGML_PAD((size_t) (4 + 2 * map_cap) * sizeof(uint32_t), 16);
-            const size_t scr_size     = sorted_bytes + off_bytes + std::max(bcnt_bytes, map_bytes);
+
+            const size_t map0_u32  = GGML_PAD((size_t) (4 + 2 * plan.map_cap[0]), 4);
+            const size_t map1_u32  = plan.tile_m[1] > 0 ? GGML_PAD((size_t) (4 + 2 * plan.map_cap[1]), 4) : 0;
+            const size_t map2_u32  = plan.tile_m[2] > 0 ? GGML_PAD((size_t) (4 + 2 * plan.map_cap[2]), 4) : 0;
+            const size_t ind_u32   = 48;
+            const size_t map_bytes = (map0_u32 + map1_u32 + map2_u32 + ind_u32) * sizeof(uint32_t);
+            const size_t scr_size  = sorted_bytes + off_bytes + std::max(bcnt_bytes, map_bytes);
+
+            GGML_ASSERT(scr_size <= ggml_metal_op_mul_mat_id_extra_scratch(op, props_dev->simd_width));
 
             ggml_metal_buffer_id my_sorted = bid_dst;
             my_sorted.offs += ggml_nbytes(op);
@@ -7923,7 +8196,9 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_buffer_id my_bcnt_map = my_off;
             my_bcnt_map.offs += off_bytes;
 
-            static const bool cache_disable = TOSH_ENV("TOSH_MOE_CACHE_DISABLE") != nullptr;
+            static const bool cache_disable    = TOSH_ENV("TOSH_MOE_CACHE_DISABLE")    != nullptr;
+            static const bool indirect_disable = TOSH_ENV("TOSH_C12_DISABLE")          != nullptr ||
+                                                 TOSH_ENV("TOSH_MOE_INDIRECT_DISABLE") != nullptr;
 
             const size_t ids_span = std::max<size_t>(
                 ggml_nbytes(op->src[2]),
@@ -7947,9 +8222,87 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                 ctx->moe_cache.emit_tail == emit_tail;
 
             ggml_metal_buffer_id bid_sorted = my_sorted;
-            ggml_metal_buffer_id bid_map    = my_bcnt_map;
+            ggml_metal_buffer_id bid_map[3] = {
+                my_bcnt_map,
+                { my_bcnt_map.metal, my_bcnt_map.offs + map0_u32 * sizeof(uint32_t) },
+                { my_bcnt_map.metal, my_bcnt_map.offs + (map0_u32 + map1_u32) * sizeof(uint32_t) },
+            };
+            ggml_metal_buffer_id bid_ind_base = {
+                my_bcnt_map.metal,
+                my_bcnt_map.offs + (map0_u32 + map1_u32 + map2_u32) * sizeof(uint32_t)
+            };
+            uint32_t active_grid_x[12] = {};
+
+            auto collect_lookahead_grid_x = [&](uint32_t (&gx_out)[12]) {
+                memset(gx_out, 0, sizeof(gx_out));
+                auto add_gx = [&](int b, uint32_t gx) {
+                    if (gx == 0) {
+                        return;
+                    }
+                    for (int s = 0; s < 4; ++s) {
+                        if (gx_out[4 * b + s] == gx) {
+                            return;
+                        }
+                        if (gx_out[4 * b + s] == 0) {
+                            gx_out[4 * b + s] = gx;
+                            return;
+                        }
+                    }
+                };
+                for (int b = 0; b < plan.n_tiers; ++b) {
+                    add_gx(b, plan.grid_x[b]);
+                }
+                const int look_hi = std::min(ctx->n_nodes(), idx + 16);
+                for (int j = idx + 1; j < look_hi; ++j) {
+                    const ggml_tensor * nj = ctx->node(j);
+                    if (ggml_is_empty(nj) || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                        continue;
+                    }
+                    // stop lookahead if an intervening compute op mutates src2 (ids)
+                    if (nj->op != GGML_OP_NONE && nj->op != GGML_OP_RESHAPE && nj->op != GGML_OP_VIEW &&
+                        nj->op != GGML_OP_TRANSPOSE && nj->op != GGML_OP_PERMUTE && nj->buffer != nullptr &&
+                        !ggml_backend_buffer_is_host(nj->buffer)) {
+                        const ggml_metal_buffer_id bid_nj = ggml_metal_get_buffer_id(nj);
+                        if (ggml_metal_range_overlaps(bid_nj.metal, bid_nj.offs, bid_nj.offs + ggml_nbytes(nj),
+                                                      bid_src2.metal, bid_src2.offs, bid_src2.offs + ids_span)) {
+                            break;
+                        }
+                    }
+                    if (nj->op != GGML_OP_MUL_MAT_ID || !nj->src[0] || !nj->src[1] || !nj->src[2] ||
+                        ggml_is_empty(nj->src[0]) || ggml_is_empty(nj->src[1]) ||
+                        nj->src[0]->ne[2] != ne02_run) {
+                        continue;
+                    }
+                    bool same_ids = (nj->src[2] == op->src[2]);
+                    if (!same_ids && nj->src[2]->ne[0] == ne20 && nj->src[2]->ne[1] == ne21 &&
+                        nj->src[2]->nb[1] == nb21 &&
+                        ((nj->src[2]->op != GGML_OP_TOSH_DMOE_PUBLISH) ? 1 : 0) == emit_tail &&
+                        nj->src[2]->buffer != nullptr && !ggml_backend_buffer_is_host(nj->src[2]->buffer)) {
+                        const ggml_metal_buffer_id bid_nj2 = ggml_metal_get_buffer_id(nj->src[2]);
+                        same_ids = (bid_nj2.metal == bid_src2.metal && bid_nj2.offs == bid_src2.offs);
+                    }
+                    if (!same_ids) {
+                        continue;
+                    }
+                    const moe_w64_plan pj = make_plan(nj);
+                    if (pj.n_tiers == plan.n_tiers &&
+                        pj.tile_m[0] == plan.tile_m[0] && pj.tile_m[1] == plan.tile_m[1] && pj.tile_m[2] == plan.tile_m[2] &&
+                        pj.cut[0] == plan.cut[0] && pj.cut[1] == plan.cut[1]) {
+                        for (int b = 0; b < plan.n_tiers; ++b) {
+                            add_gx(b, pj.grid_x[b]);
+                        }
+                    }
+                }
+            };
 
             auto & mc = ctx->moe_cache;
+            const bool policy_match =
+                mc.tile_m[0] == plan.tile_m[0] &&
+                mc.tile_m[1] == plan.tile_m[1] &&
+                mc.tile_m[2] == plan.tile_m[2] &&
+                mc.cut[0]    == plan.cut[0] &&
+                mc.cut[1]    == plan.cut[1];
+
             const bool map_disjoint_core =
                 !ggml_metal_range_overlaps(my_bcnt_map.metal, my_bcnt_map.offs, my_bcnt_map.offs + map_bytes,
                                            mc.ids_metal, mc.ids_offs, mc.ids_offs + mc.ids_size) &&
@@ -7958,25 +8311,32 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                 !ggml_metal_range_overlaps(my_bcnt_map.metal, my_bcnt_map.offs, my_bcnt_map.offs + map_bytes,
                                            mc.scr_metal, mc.off_offs, mc.off_offs + mc.off_size);
 
-            if (cache_key_match && mc.map_valid && mc.tile_m == tile_m) {
-                // full cross-op hit: reuse both sorted and blockmap with zero scatter/barrier
+            if (cache_key_match && mc.map_valid && policy_match) {
+                // full cross-op hit: reuse sorted, all bucket blockmaps, and indirect dispatch table
                 if (ctx->debug_graph > 1) {
-                    GGML_LOG_DEBUG("%s: moe_cache full hit (tile_m=%d)\n", __func__, tile_m);
+                    GGML_LOG_DEBUG("%s: moe_cache full hit (tm=%d,%d,%d cut=%d,%d)\n",
+                        __func__, plan.tile_m[0], plan.tile_m[1], plan.tile_m[2], plan.cut[0], plan.cut[1]);
                 }
                 bid_sorted = { mc.scr_metal, mc.sorted_offs };
-                bid_map    = { mc.scr_metal, mc.map_offs };
+                for (int b = 0; b < 3; ++b) {
+                    bid_map[b] = { mc.scr_metal, mc.map_bucket_offs[b] };
+                }
+                bid_ind_base = { mc.scr_metal, mc.ind_offs };
+                memcpy(active_grid_x, mc.ind_grid_x, sizeof(active_grid_x));
                 mc.read_in_flight = ctx->use_concurrency;
             } else if (cache_key_match && map_disjoint_core) {
-                // partial hit: reuse sorted + off, emit only single-WG blockmap for new tile_m
+                // partial hit: reuse sorted + off, emit only single-WG blockmap for new policy
                 if (ctx->debug_graph > 1) {
-                    GGML_LOG_DEBUG("%s: moe_cache partial hit (tile_m=%d -> %d)\n", __func__, mc.tile_m, tile_m);
+                    GGML_LOG_DEBUG("%s: moe_cache partial hit (tm=%d,%d,%d -> %d,%d,%d)\n",
+                        __func__, mc.tile_m[0], mc.tile_m[1], mc.tile_m[2],
+                        plan.tile_m[0], plan.tile_m[1], plan.tile_m[2]);
                 }
                 bid_sorted = { mc.scr_metal, mc.sorted_offs };
                 ggml_metal_buffer_id cached_off = { mc.scr_metal, mc.off_offs };
 
                 const bool map_overlaps_cached =
                     mc.map_valid &&
-                    ggml_metal_range_overlaps(bid_map.metal, bid_map.offs, bid_map.offs + map_bytes,
+                    ggml_metal_range_overlaps(my_bcnt_map.metal, my_bcnt_map.offs, my_bcnt_map.offs + map_bytes,
                                               mc.scr_metal, mc.map_offs, mc.map_offs + mc.map_size);
                 if (map_overlaps_cached) {
                     if (mc.read_in_flight) {
@@ -7985,39 +8345,58 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                     mc.map_valid = false;
                 }
 
+                collect_lookahead_grid_x(active_grid_x);
                 ggml_metal_kargs_moe_scatter sargs = {
-                    /*.ne        =*/ ne02_run,
-                    /*.ne20      =*/ ne20,
-                    /*.ne21      =*/ ne21,
-                    /*.nb21      =*/ nb21,
-                    /*.tile_m    =*/ tile_m,
-                    /*.n_wg      =*/ 1,
-                    /*.emit_tail =*/ emit_tail,
+                    /*.ne           =*/ ne02_run,
+                    /*.ne20         =*/ ne20,
+                    /*.ne21         =*/ ne21,
+                    /*.nb21         =*/ nb21,
+                    /*.tile_m       =*/ plan.tile_m[0],
+                    /*.n_wg         =*/ 1,
+                    /*.emit_tail    =*/ emit_tail,
+                    /*.tile_m1      =*/ plan.tile_m[1],
+                    /*.tile_m2      =*/ plan.tile_m[2],
+                    /*.cut0         =*/ plan.cut[0],
+                    /*.cut1         =*/ plan.cut[1],
+                    /*.map1_u32_off =*/ (uint32_t) map0_u32,
+                    /*.map2_u32_off =*/ (uint32_t) (map0_u32 + map1_u32),
+                    /*.ind_u32_off  =*/ (uint32_t) (map0_u32 + map1_u32 + map2_u32),
+                    /*.grid_x       =*/ {},
                 };
+                memcpy(sargs.grid_x, active_grid_x, sizeof(active_grid_x));
+
                 auto p_bmap = ggml_metal_library_get_pipeline_moe_scatter(lib, "blockmap");
                 ggml_metal_encoder_set_pipeline(enc, p_bmap);
                 ggml_metal_encoder_set_bytes   (enc, &sargs, sizeof(sargs), 0);
-                ggml_metal_encoder_set_buffer  (enc, cached_off, 1);
-                ggml_metal_encoder_set_buffer  (enc, bid_map,    2);
+                ggml_metal_encoder_set_buffer  (enc, cached_off,  1);
+                ggml_metal_encoder_set_buffer  (enc, my_bcnt_map, 2);
                 ggml_metal_encoder_set_threadgroup_memory_size(enc, p_bmap.smem, 0);
                 ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 256, 1, 1);
 
                 ggml_metal_op_concurrency_reset(ctx);
                 if (!mc.map_valid &&
-                    bid_map.metal == mc.scr_metal &&
-                    bid_map.offs >= mc.scr_offs &&
-                    bid_map.offs + map_bytes <= mc.scr_offs + mc.scr_size) {
-                    mc.map_offs  = bid_map.offs;
-                    mc.map_size  = map_bytes;
-                    mc.tile_m    = tile_m;
+                    my_bcnt_map.metal == mc.scr_metal &&
+                    my_bcnt_map.offs >= mc.scr_offs &&
+                    my_bcnt_map.offs + map_bytes <= mc.scr_offs + mc.scr_size) {
+                    mc.map_offs = my_bcnt_map.offs;
+                    mc.map_size = map_bytes;
+                    for (int b = 0; b < 3; ++b) {
+                        mc.tile_m[b] = plan.tile_m[b];
+                        mc.map_bucket_offs[b] = bid_map[b].offs;
+                    }
+                    mc.cut[0] = plan.cut[0];
+                    mc.cut[1] = plan.cut[1];
+                    mc.ind_offs = bid_ind_base.offs;
+                    memcpy(mc.ind_grid_x, active_grid_x, sizeof(active_grid_x));
                     mc.map_valid = true;
                 }
                 mc.read_in_flight = ctx->use_concurrency;
             } else {
                 // cache miss: ensure any previous in-flight cache reader finishes if dst or scratch aliases
                 if (ctx->debug_graph > 1) {
-                    GGML_LOG_DEBUG("%s: moe_cache miss (valid=%d dst_hits=%d key_match=%d tile_m=%d)\n",
-                        __func__, (int) mc.valid, (int) dst_hits_cache, (int) cache_key_match, tile_m);
+                    GGML_LOG_DEBUG("%s: moe_cache miss (valid=%d dst_hits=%d key_match=%d tm=%d,%d,%d)\n",
+                        __func__, (int) mc.valid, (int) dst_hits_cache, (int) cache_key_match,
+                        plan.tile_m[0], plan.tile_m[1], plan.tile_m[2]);
                 }
                 if (mc.valid &&
                     ggml_metal_op_moe_cache_range_hits(ctx, bid_dst.metal, bid_dst.offs, bid_dst.offs + dst_bytes + scr_size)) {
@@ -8027,15 +8406,25 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                     mc.valid = false;
                 }
 
+                collect_lookahead_grid_x(active_grid_x);
                 ggml_metal_kargs_moe_scatter sargs = {
-                    /*.ne        =*/ ne02_run,
-                    /*.ne20      =*/ ne20,
-                    /*.ne21      =*/ ne21,
-                    /*.nb21      =*/ nb21,
-                    /*.tile_m    =*/ tile_m,
-                    /*.n_wg      =*/ n_wg > 0 ? n_wg : 1,
-                    /*.emit_tail =*/ emit_tail,
+                    /*.ne           =*/ ne02_run,
+                    /*.ne20         =*/ ne20,
+                    /*.ne21         =*/ ne21,
+                    /*.nb21         =*/ nb21,
+                    /*.tile_m       =*/ plan.tile_m[0],
+                    /*.n_wg         =*/ n_wg > 0 ? n_wg : 1,
+                    /*.emit_tail    =*/ emit_tail,
+                    /*.tile_m1      =*/ plan.tile_m[1],
+                    /*.tile_m2      =*/ plan.tile_m[2],
+                    /*.cut0         =*/ plan.cut[0],
+                    /*.cut1         =*/ plan.cut[1],
+                    /*.map1_u32_off =*/ (uint32_t) map0_u32,
+                    /*.map2_u32_off =*/ (uint32_t) (map0_u32 + map1_u32),
+                    /*.ind_u32_off  =*/ (uint32_t) (map0_u32 + map1_u32 + map2_u32),
+                    /*.grid_x       =*/ {},
                 };
+                memcpy(sargs.grid_x, active_grid_x, sizeof(active_grid_x));
 
                 if (n_wg == 0) {
                     auto p_1wg = ggml_metal_library_get_pipeline_moe_scatter(lib, "scatter_blockmap_1wg");
@@ -8106,7 +8495,12 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                     mc.ne21           = ne21;
                     mc.nb21           = nb21;
                     mc.emit_tail      = emit_tail;
-                    mc.tile_m         = tile_m;
+                    for (int b = 0; b < 3; ++b) {
+                        mc.tile_m[b] = plan.tile_m[b];
+                        mc.map_bucket_offs[b] = bid_map[b].offs;
+                    }
+                    mc.cut[0]         = plan.cut[0];
+                    mc.cut[1]         = plan.cut[1];
                     mc.scr_metal      = my_sorted.metal;
                     mc.scr_offs       = my_sorted.offs;
                     mc.scr_size       = scr_size;
@@ -8116,70 +8510,124 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                     mc.off_size       = off_bytes;
                     mc.map_offs       = my_bcnt_map.offs;
                     mc.map_size       = map_bytes;
+                    mc.ind_offs       = bid_ind_base.offs;
+                    memcpy(mc.ind_grid_x, active_grid_x, sizeof(active_grid_x));
                 }
             }
 
-            if (tier == GGML_METAL_MOE_W64_T1_FM4) {
-                ggml_metal_kargs_moe_t1 t1_args = {
-                    /*.ne00 =*/ ne00,
-                    /*.ne01 =*/ ne01,
-                    /*.ne02 =*/ ne02_run,
-                    /*.nb00 =*/ nb00,
-                    /*.nb01 =*/ nb01,
-                    /*.nb02 =*/ nb02,
-                    /*.ne11 =*/ ne11,
-                    /*.nb11 =*/ nb11,
-                    /*.nb12 =*/ nb12,
-                    /*.ne20 =*/ ne20,
-                    /*.ne0  =*/ ne0,
-                    /*.ne1  =*/ ne1,
-                };
+            // dispatch all disjoint buckets back-to-back without inter-bucket barriers
+            for (int b = 0; b < plan.n_tiers; ++b) {
+                const ggml_metal_moe_w64_tier bt = plan.tier[b];
+                const auto & ppl = plan.ppl[b];
 
-                ggml_metal_encoder_set_pipeline(enc, main_ppl);
-                ggml_metal_encoder_set_bytes   (enc, &t1_args, sizeof(t1_args), 0);
-                ggml_metal_encoder_set_buffer  (enc, bid_src0,   1);
-                ggml_metal_encoder_set_buffer  (enc, bid_src1,   2);
-                ggml_metal_encoder_set_buffer  (enc, bid_map,    3);
-                ggml_metal_encoder_set_buffer  (enc, bid_sorted, 4);
-                ggml_metal_encoder_set_buffer  (enc, bid_dst,    5);
+                if (bt == GGML_METAL_MOE_W64_T0_MV) {
+                    ggml_metal_kargs_mul_mv_id mv_args = {
+                        /*.nei0 =*/ ne20,
+                        /*.nei1 =*/ ne21,
+                        /*.nbi1 =*/ nb21,
+                        /*.ne00 =*/ ne00,
+                        /*.ne01 =*/ ne01,
+                        /*.ne02 =*/ ne02_run,
+                        /*.nb00 =*/ nb00,
+                        /*.nb01 =*/ nb01,
+                        /*.nb02 =*/ nb02,
+                        /*.ne10 =*/ ne10,
+                        /*.ne11 =*/ ne11,
+                        /*.ne12 =*/ ne12,
+                        /*.ne13 =*/ ne13,
+                        /*.nb10 =*/ nb10,
+                        /*.nb11 =*/ nb11,
+                        /*.nb12 =*/ nb12,
+                        /*.ne0  =*/ ne0,
+                        /*.ne1  =*/ ne1,
+                        /*.nb1  =*/ nb1,
+                        /*.nr0  =*/ ppl.nr0,
+                    };
 
-                if (main_ppl.smem > 0) {
-                    ggml_metal_encoder_set_threadgroup_memory_size(enc, main_ppl.smem, 0);
+                    ggml_metal_encoder_set_pipeline(enc, ppl);
+                    ggml_metal_encoder_set_bytes   (enc, &mv_args, sizeof(mv_args), 0);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src0,   1);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src1,   2);
+                    ggml_metal_encoder_set_buffer  (enc, bid_dst,    3);
+                    ggml_metal_encoder_set_buffer  (enc, bid_sorted, 4);
+                    ggml_metal_encoder_set_buffer  (enc, bid_map[b], 5);
+                    ggml_metal_encoder_set_threadgroup_memory_size(enc, ppl.smem, 0);
+                } else if (bt == GGML_METAL_MOE_W64_T1_FM4) {
+                    ggml_metal_kargs_moe_t1 t1_args = {
+                        /*.ne00 =*/ ne00,
+                        /*.ne01 =*/ ne01,
+                        /*.ne02 =*/ ne02_run,
+                        /*.nb00 =*/ nb00,
+                        /*.nb01 =*/ nb01,
+                        /*.nb02 =*/ nb02,
+                        /*.ne11 =*/ ne11,
+                        /*.nb11 =*/ nb11,
+                        /*.nb12 =*/ nb12,
+                        /*.ne20 =*/ ne20,
+                        /*.ne0  =*/ ne0,
+                        /*.ne1  =*/ ne1,
+                    };
+
+                    ggml_metal_encoder_set_pipeline(enc, ppl);
+                    ggml_metal_encoder_set_bytes   (enc, &t1_args, sizeof(t1_args), 0);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src0,   1);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src1,   2);
+                    ggml_metal_encoder_set_buffer  (enc, bid_map[b], 3);
+                    ggml_metal_encoder_set_buffer  (enc, bid_sorted, 4);
+                    ggml_metal_encoder_set_buffer  (enc, bid_dst,    5);
+                    if (ppl.smem > 0) {
+                        ggml_metal_encoder_set_threadgroup_memory_size(enc, ppl.smem, 0);
+                    }
+                } else {
+                    ggml_metal_kargs_mul_mm_id mm_args = {
+                        /*.ne00  =*/ ne00,
+                        /*.ne02  =*/ ne02_run,
+                        /*.nb01  =*/ nb01,
+                        /*.nb02  =*/ nb02,
+                        /*.nb03  =*/ nb03,
+                        /*.ne11  =*/ ne11,
+                        /*.nb10  =*/ nb10,
+                        /*.nb11  =*/ nb11,
+                        /*.nb12  =*/ nb12,
+                        /*.nb13  =*/ nb13,
+                        /*.ne20  =*/ ne20,
+                        /*.ne21  =*/ ne21,
+                        /*.ne0   =*/ ne0,
+                        /*.ne1   =*/ ne1,
+                        /*.r2    =*/ r2,
+                        /*.r3    =*/ r3,
+                    };
+
+                    ggml_metal_encoder_set_pipeline(enc, ppl);
+                    ggml_metal_encoder_set_bytes   (enc, &mm_args, sizeof(mm_args), 0);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src0,   1);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src1,   2);
+                    ggml_metal_encoder_set_buffer  (enc, bid_map[b], 3);
+                    ggml_metal_encoder_set_buffer  (enc, bid_sorted, 4);
+                    ggml_metal_encoder_set_buffer  (enc, bid_dst,    5);
+                    ggml_metal_encoder_set_buffer  (enc, bid_sorted, 6);
+                    ggml_metal_encoder_set_threadgroup_memory_size(enc, ppl.smem, 0);
                 }
 
-                const int n_y = (ne01 + main_ppl.nr0 - 1) / main_ppl.nr0;
-                ggml_metal_encoder_dispatch_threadgroups(enc, n_y, (int) map_cap, 1, 64 * main_ppl.nsg, 1, 1);
-            } else {
-                ggml_metal_kargs_mul_mm_id args = {
-                    /*.ne00  =*/ ne00,
-                    /*.ne02  =*/ ne02_run,
-                    /*.nb01  =*/ nb01,
-                    /*.nb02  =*/ nb02,
-                    /*.nb03  =*/ nb03,
-                    /*.ne11  =*/ ne11,
-                    /*.nb10  =*/ nb10,
-                    /*.nb11  =*/ nb11,
-                    /*.nb12  =*/ nb12,
-                    /*.nb13  =*/ nb13,
-                    /*.ne20  =*/ ne20,
-                    /*.ne21  =*/ ne21,
-                    /*.ne0   =*/ ne0,
-                    /*.ne1   =*/ ne1,
-                    /*.r2    =*/ r2,
-                    /*.r3    =*/ r3,
-                };
+                int ind_slot = -1;
+                if (!indirect_disable) {
+                    for (int s = 0; s < 4; ++s) {
+                        if (active_grid_x[4 * b + s] == plan.grid_x[b]) {
+                            ind_slot = s;
+                            break;
+                        }
+                    }
+                }
 
-                ggml_metal_encoder_set_pipeline(enc, main_ppl);
-                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-                ggml_metal_encoder_set_buffer  (enc, bid_src0,   1);
-                ggml_metal_encoder_set_buffer  (enc, bid_src1,   2);
-                ggml_metal_encoder_set_buffer  (enc, bid_map,    3);
-                ggml_metal_encoder_set_buffer  (enc, bid_sorted, 4);
-                ggml_metal_encoder_set_buffer  (enc, bid_dst,    5);
-                ggml_metal_encoder_set_buffer  (enc, bid_sorted, 6);
-
-                ggml_metal_encoder_set_threadgroup_memory_size(enc, main_ppl.smem, 0);
-                ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + 63) / 64, (int) map_cap, 1, 128, 1, 1);
+                if (ind_slot >= 0) {
+                    ggml_metal_buffer_id bid_ind = {
+                        bid_ind_base.metal,
+                        bid_ind_base.offs + (size_t) (4 * (4 * b + ind_slot)) * sizeof(uint32_t)
+                    };
+                    ggml_metal_encoder_dispatch_threadgroups_indirect(enc, bid_ind, plan.tptg0[b], plan.tptg1[b], 1);
+                } else {
+                    ggml_metal_encoder_dispatch_threadgroups(enc, (int) plan.grid_x[b], (int) plan.map_cap[b], 1, plan.tptg0[b], plan.tptg1[b], 1);
+                }
             }
 
             return 1;
@@ -8374,6 +8822,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, bid_src1, 2);
         ggml_metal_encoder_set_buffer(enc, bid_dst,  3);
         ggml_metal_encoder_set_buffer(enc, bid_src2, 4);
+        ggml_metal_encoder_set_buffer(enc, bid_src2, 5);
 
         const int64_t _ne1 = 1;
         const int64_t ne123 = ne20*ne21;

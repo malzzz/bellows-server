@@ -3253,11 +3253,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_ex(ggm
     const char * tile_sfx = wide ? "_w" : (narrow16 ? "_n" : "");
     const bool c9_off = w64 && (tsrc0 == GGML_TYPE_Q2_K || tsrc0 == GGML_TYPE_MXFP4) &&
                         TOSH_ENV("TOSH_C9_DISABLE") != nullptr;
+    // Skip dead half-tile accumulators in wave64 TM16 (nr1 <= 8) and TM32 (nr1 <= 16) when VGPR occupancy is unchanged.
+    const bool adapt_default = !(narrow16 && tsrc0 == GGML_TYPE_IQ4_NL);
+    const bool adapt_mm = w64 && !wide && !acc_f32 &&
+                          TOSH_ENV("TOSH_C12_DISABLE") == nullptr &&
+                          TOSH_ENV("TOSH_MMID_ADAPTIVE_DISABLE") == nullptr &&
+                          (adapt_default || TOSH_ENV("TOSH_MMID_ADAPTIVE_ENABLE") != nullptr);
 
     snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s%s%s%s%s", infix, ggml_metal_tname_pair(lib, tsrc0, tsrc1), ggml_type_name(tsrc1),
              suffix, tile_sfx, w64 ? "_w64" : "", half_id ? "_h" : "");
-    snprintf(name, 256, "%s_bci=%d_mm=%d_af=%d_amax=%d_bmap=%d%s", base, bc_inp, use_mm_manual, acc_f32, amax, bmap ? 1 : 0,
-             c9_off ? "_c9off=1" : "");
+    snprintf(name, 256, "%s_bci=%d_mm=%d_af=%d_amax=%d_bmap=%d%s%s", base, bc_inp, use_mm_manual, acc_f32, amax, bmap ? 1 : 0,
+             c9_off ? "_c9off=1" : "", adapt_mm ? "_ad=1" : "");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -3272,6 +3278,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_ex(ggm
         }
         if (c9_off) {
             ggml_metal_cv_set_bool(cv, true,      FC_MUL_MM + 15);
+        }
+        if (adapt_mm) {
+            ggml_metal_cv_set_bool(cv, true,      FC_MUL_MM + 16);
         }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
@@ -3290,7 +3299,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     return ggml_metal_library_get_pipeline_mul_mm_id_ex(lib, op, 0, false);
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_metal_library_t lib, const ggml_tensor * op) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_ex(ggml_metal_library_t lib, const ggml_tensor * op, bool bmap) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
 
@@ -3795,9 +3804,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     // only the ids a mixed expert layer publishes can be -1
     const bool id_skip = op->src[2] != nullptr && op->src[2]->op == GGML_OP_TOSH_DMOE_PUBLISH;
 
+    if (bmap && !id_w64) {
+        ggml_metal_pipeline_with_params empty = {};
+        return empty;
+    }
+
     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s%s", ggml_metal_tname_pair(lib, tsrc0, tsrc1), ggml_type_name(tsrc1), suffix, id_w64 ? "_w64" : "");
     const bool mxfp4_lut = ggml_metal_mxfp4_lut(lib, tsrc0);
-    snprintf(name, 256, "%s_nsg=%d_nw=%d_a4=%d_a8=%d_al=%d_sk=%d_lut=%d", base, nsg, nw, row4, row8, align, id_skip, mxfp4_lut);
+    snprintf(name, 256, "%s_nsg=%d_nw=%d_a4=%d_a8=%d_al=%d_sk=%d_lut=%d_bm=%d", base, nsg, nw, row4, row8, align, id_skip, mxfp4_lut, (id_w64 && bmap) ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -3813,6 +3827,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         ggml_metal_cv_set_bool (cv, align, FC_MUL_MV + 8);
         ggml_metal_cv_set_bool (cv, id_skip, FC_MUL_MV + 9);
         ggml_metal_cv_set_bool (cv, mxfp4_lut, FC_MUL_MV + 10);
+        if (id_w64) {
+            ggml_metal_cv_set_bool (cv, bmap, FC_MUL_MV + 11);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -3829,6 +3846,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     }
 
     return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_metal_library_t lib, const ggml_tensor * op) {
+    return ggml_metal_library_get_pipeline_mul_mv_id_ex(lib, op, false);
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax(ggml_metal_library_t lib, const ggml_tensor * op) {
