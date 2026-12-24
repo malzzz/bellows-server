@@ -1490,12 +1490,14 @@ struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add_dst(ggml_m
 
 struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add_rms_mul(ggml_metal_device_t dev, int n_peers, bool peer_f16) {
     static ggml_metal_device_t        devs[8];
+    static struct ggml_metal_pipeline pls0[8];
     static struct ggml_metal_pipeline pls[8][2][3];
+    static dispatch_once_t            once0[8];
     static dispatch_once_t            once[8];
     static os_unfair_lock             lock = OS_UNFAIR_LOCK_INIT;
 
     struct ggml_metal_pipeline_with_params res = { 0 };
-    if (n_peers < 1 || n_peers > 3) {
+    if (n_peers < 0 || n_peers > 3) {
         return res;
     }
     os_unfair_lock_lock(&lock);
@@ -1506,6 +1508,104 @@ struct ggml_metal_pipeline_with_params ggml_metal_device_pipeline_add_rms_mul(gg
     }
     os_unfair_lock_unlock(&lock);
     if (i == 8) {
+        return res;
+    }
+    if (n_peers == 0) {
+        dispatch_once(&once0[i], ^{
+            static const char * src =
+                "#include <metal_stdlib>\n"
+                "using namespace metal;\n"
+                "static inline float add_rms_reduce_sum(float sumf, threadgroup float * shmem,\n"
+                "        ushort sg, ushort ti, ushort nsg) {\n"
+                "    sumf = simd_sum(sumf);\n"
+                "    if (nsg > 1) {\n"
+                "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+                "        if (ti == 0) { shmem[sg] = sumf; }\n"
+                "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+                "        sumf = simd_sum(shmem[ti]);\n"
+                "    }\n"
+                "    return sumf;\n"
+                "}\n"
+                "kernel void kernel_add2_rms_mul_f32_4(\n"
+                "        device const float4 * a [[buffer(0)]], device const float4 * res [[buffer(1)]],\n"
+                "        device float4 * x [[buffer(2)]], device const float4 * w [[buffer(3)]],\n"
+                "        device float4 * y [[buffer(4)]], constant uint & n4 [[buffer(5)]],\n"
+                "        constant float & eps [[buffer(6)]], constant uint & ne00 [[buffer(7)]],\n"
+                "        threadgroup float * shmem [[threadgroup(0)]],\n"
+                "        uint row [[threadgroup_position_in_grid]], ushort tp [[thread_position_in_threadgroup]],\n"
+                "        ushort sg [[simdgroup_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]],\n"
+                "        ushort ntg [[threads_per_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]]) {\n"
+                "    if (nsg > 1 && sg == 0) { shmem[ti] = 0.0f; }\n"
+                "    const ulong r = (ulong) row * n4;\n"
+                "    if (n4 <= ntg) {\n"
+                "        float4 v0 = float4(0.0f);\n"
+                "        float sumf = 0.0f;\n"
+                "        if (tp < n4) {\n"
+                "            v0 = a[r + tp] + res[r + tp];\n"
+                "            x[r + tp] = v0;\n"
+                "            sumf = dot(v0, v0);\n"
+                "        }\n"
+                "        sumf = add_rms_reduce_sum(sumf, shmem, sg, ti, nsg);\n"
+                "        const float scale = 1.0f / sqrt(sumf / ne00 + eps);\n"
+                "        if (tp < n4) {\n"
+                "            y[r + tp] = (v0 * scale) * w[tp];\n"
+                "        }\n"
+                "    } else if (n4 <= 2u * ntg) {\n"
+                "        const uint i0 = tp;\n"
+                "        const uint i1 = tp + ntg;\n"
+                "        const float4 v0 = a[r + i0] + res[r + i0];\n"
+                "        x[r + i0] = v0;\n"
+                "        float sumf = dot(v0, v0);\n"
+                "        float4 v1 = float4(0.0f);\n"
+                "        if (i1 < n4) {\n"
+                "            v1 = a[r + i1] + res[r + i1];\n"
+                "            x[r + i1] = v1;\n"
+                "            sumf += dot(v1, v1);\n"
+                "        }\n"
+                "        sumf = add_rms_reduce_sum(sumf, shmem, sg, ti, nsg);\n"
+                "        const float scale = 1.0f / sqrt(sumf / ne00 + eps);\n"
+                "        y[r + i0] = (v0 * scale) * w[i0];\n"
+                "        if (i1 < n4) {\n"
+                "            y[r + i1] = (v1 * scale) * w[i1];\n"
+                "        }\n"
+                "    } else {\n"
+                "        float sumf = 0.0f;\n"
+                "        for (uint i = tp; i < n4; i += ntg) {\n"
+                "            const float4 v = a[r + i] + res[r + i];\n"
+                "            x[r + i] = v;\n"
+                "            sumf += dot(v, v);\n"
+                "        }\n"
+                "        sumf = add_rms_reduce_sum(sumf, shmem, sg, ti, nsg);\n"
+                "        const float scale = 1.0f / sqrt(sumf / ne00 + eps);\n"
+                "        for (uint i = tp; i < n4; i += ntg) {\n"
+                "            y[r + i] = (x[r + i] * scale) * w[i];\n"
+                "        }\n"
+                "    }\n"
+                "}\n";
+            id<MTLDevice> mtl = (id<MTLDevice>) ggml_metal_device_get_obj(dev);
+            NSError * err = nil;
+            id<MTLLibrary> lib = [mtl newLibraryWithSource:[NSString stringWithUTF8String:src] options:nil error:&err];
+            if (lib == nil) {
+                GGML_LOG_ERROR("%s: failed to compile kernel_add2_rms_mul_f32_4: %s\n",
+                        __func__, err ? [[err localizedDescription] UTF8String] : "unknown");
+            }
+            id<MTLFunction> fn = [lib newFunctionWithName:@"kernel_add2_rms_mul_f32_4"];
+            pls0[i].obj = fn != nil ? [mtl newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (pls0[i].obj != nil) {
+                GGML_LOG_DEBUG("%s: loaded %-40s %p | th_max = %4d | th_width = %4d\n",
+                        __func__, "kernel_add2_rms_mul_f32_4", (void *) pls0[i].obj,
+                        (int) [pls0[i].obj maxTotalThreadsPerThreadgroup],
+                        (int) [pls0[i].obj threadExecutionWidth]);
+            } else if (lib != nil) {
+                GGML_LOG_ERROR("%s: failed to create pipeline kernel_add2_rms_mul_f32_4: %s\n",
+                        __func__, err ? [[err localizedDescription] UTF8String] : "unknown");
+            }
+            [fn release];
+            [lib release];
+        });
+        if (pls0[i].obj != nil) {
+            res.pipeline = &pls0[i];
+        }
         return res;
     }
     dispatch_once(&once[i], ^{

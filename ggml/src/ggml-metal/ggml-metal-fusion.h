@@ -75,6 +75,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_RELU_CLAMP_SQR,    // SCALE + TANH + SCALE + RELU + SQR
     GGML_METAL_FUSION_HC3_WRITE,         // MUL_MAT(w[1,3], u) + MUL_MAT(mix[3,3], streams) + ADD
     GGML_METAL_FUSION_HC3_READ_NORM,     // MUL_MAT(w[3,1], streams) + [RESHAPE] + RMS_NORM + MUL(norm)
+    GGML_METAL_FUSION_ADD_RMS_NORM_MUL,  // ADD + RMS_NORM + MUL (plain residual, n_peers == 0)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

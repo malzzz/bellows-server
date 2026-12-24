@@ -4657,9 +4657,105 @@ static const std::vector<ggml_op> ops_mul_mat_add     = { GGML_OP_MUL_MAT, GGML_
 static const std::vector<ggml_op> ops_mul_mat_multi_4 = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
 static const std::vector<ggml_op> ops_mul_mat_multi_3 = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
 static const std::vector<ggml_op> ops_mul_mat_multi_2 = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
-static const std::vector<ggml_op> ops_relu_clamp_sqr  = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
-static const std::vector<ggml_op> ops_hc3_write       = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD };
-static const std::vector<ggml_op> ops_hc3_read_norm   = { GGML_OP_MUL_MAT, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_relu_clamp_sqr   = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
+static const std::vector<ggml_op> ops_hc3_write        = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_hc3_read_norm    = { GGML_OP_MUL_MAT, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_add_rms_norm_mul = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+
+// Plain residual ADD + RMS_NORM + MUL (n_peers == 0): emits both the residual sum (add) and
+// the weighted RMS norm output (mul), eliding single-use rms_norm.
+static bool ggml_metal_fusion_check_add_rms_norm_mul(
+        const ggml_metal_fusion      * fusion,
+        const ggml_tensor * const    * nodes,
+        const ggml_cgraph            * gf,
+        const int                    * node_idxs,
+              int                      idx,
+              ggml_metal_fusion_mode   mode) {
+    GGML_UNUSED(fusion);
+
+    const char * dis = getenv("TOSH_ADD_RMS_MUL_DISABLE");
+    if (dis != nullptr && dis[0] != '\0' && dis[0] != '0') {
+        return false;
+    }
+
+    const ggml_tensor * add  = nodes[0];
+    const ggml_tensor * rms  = nodes[1];
+    const ggml_tensor * mul  = nodes[2];
+    const ggml_tensor * src0 = add->src[0];
+    const ggml_tensor * src1 = add->src[1];
+
+    if (!src0 || !src1) {
+        return false;
+    }
+
+    if (add->type  != GGML_TYPE_F32 || !ggml_is_contiguous(add)  ||
+        src0->type != GGML_TYPE_F32 || !ggml_is_contiguous(src0) ||
+        src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
+        !ggml_are_same_shape(src0, add) || !ggml_are_same_shape(src1, add)) {
+        return false;
+    }
+
+    if (rms->src[0] != add || rms->view_src != nullptr ||
+        rms->type != GGML_TYPE_F32 || !ggml_is_contiguous(rms) ||
+        ggml_node_get_use_count(gf, node_idxs[idx + 1]) != 1) {
+        return false;
+    }
+
+    const ggml_tensor * w = mul->src[0] == rms ? mul->src[1]
+                          : (mul->src[1] == rms ? mul->src[0] : nullptr);
+    if (!w || w == rms ||
+        mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) ||
+        w->type   != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
+        w->ne[0]  != add->ne[0]    || ggml_nrows(w) != 1 ||
+        !ggml_are_same_shape(mul, add)) {
+        return false;
+    }
+
+    const int64_t ne00  = add->ne[0];
+    const int64_t nrows = ggml_nrows(add);
+    if (ne00 <= 0 || ne00 % 4 != 0 || ne00 > UINT32_MAX || nrows <= 0 || nrows > INT32_MAX) {
+        return false;
+    }
+
+    // Above 8192 elements (2 x float4 per thread at ntg=1024), the fallback re-reads x from
+    // global memory, so cap rows at 64 to avoid an extra HBM pass on large prefill.
+    int64_t max_rows = ne00 > 8192 ? 64 : 0;
+    if (const char * env_rows = getenv("TOSH_ADD_RMS_MUL_MAX_ROWS")) {
+        const int64_t v = std::atoll(env_rows);
+        if (v > 0) {
+            max_rows = max_rows > 0 ? std::min(max_rows, v) : v;
+        }
+    }
+    if (max_rows > 0 && nrows > max_rows) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        const ggml_metal_buffer_id bid_src0 = ggml_metal_fusion_buffer_id(src0);
+        const ggml_metal_buffer_id bid_src1 = ggml_metal_fusion_buffer_id(src1);
+        const ggml_metal_buffer_id bid_add  = ggml_metal_fusion_buffer_id(add);
+        const ggml_metal_buffer_id bid_w    = ggml_metal_fusion_buffer_id(w);
+        const ggml_metal_buffer_id bid_mul  = ggml_metal_fusion_buffer_id(mul);
+
+        if (!bid_src0.metal || !bid_src1.metal || !bid_add.metal || !bid_w.metal || !bid_mul.metal ||
+            bid_src0.offs % 16 != 0 || bid_src1.offs % 16 != 0 ||
+            bid_add.offs  % 16 != 0 || bid_w.offs    % 16 != 0 || bid_mul.offs % 16 != 0) {
+            return false;
+        }
+
+        if ((ggml_metal_fusion_overlap(add, src0) && add->data != src0->data) ||
+            (ggml_metal_fusion_overlap(add, src1) && add->data != src1->data) ||
+            (ggml_metal_fusion_overlap(mul, src0) && mul->data != src0->data) ||
+            (ggml_metal_fusion_overlap(mul, src1) && mul->data != src1->data) ||
+            ggml_metal_fusion_overlap(mul, add) ||
+            ggml_metal_fusion_overlap(w,   add) ||
+            ggml_metal_fusion_overlap(w,   mul)) {
+            return false;
+        }
+    }
+
+    return true;
+}
 
 // SCALE(1/limit) + TANH + SCALE(limit) + RELU + SQR
 static bool ggml_metal_fusion_check_relu_clamp_sqr(
@@ -5040,9 +5136,10 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_DENSE_GATE_UP_ACT, ops_dense_gu_glu,      {}, true, ggml_metal_fusion_check_dense_gu_act },
     { GGML_METAL_FUSION_RMS_NORM_MUL_ROPE, ops_rms_norm_mul_rope, {}, true, ggml_metal_fusion_check_rms_norm_mul_rope },
-    { GGML_METAL_FUSION_RELU_CLAMP_SQR,    ops_relu_clamp_sqr,    {}, false, ggml_metal_fusion_check_relu_clamp_sqr },
-    { GGML_METAL_FUSION_HC3_WRITE,         ops_hc3_write,         {}, true,  ggml_metal_fusion_check_hc3_write },
-    { GGML_METAL_FUSION_HC3_READ_NORM,     ops_hc3_read_norm,     {}, true,  ggml_metal_fusion_check_hc3_read_norm },
+    { GGML_METAL_FUSION_RELU_CLAMP_SQR,    ops_relu_clamp_sqr,    {},  false, ggml_metal_fusion_check_relu_clamp_sqr },
+    { GGML_METAL_FUSION_HC3_WRITE,         ops_hc3_write,         {},  true,  ggml_metal_fusion_check_hc3_write },
+    { GGML_METAL_FUSION_HC3_READ_NORM,     ops_hc3_read_norm,     {},  true,  ggml_metal_fusion_check_hc3_read_norm },
+    { GGML_METAL_FUSION_ADD_RMS_NORM_MUL,  ops_add_rms_norm_mul,  {0}, false, ggml_metal_fusion_check_add_rms_norm_mul },
 };
 
 // ---- gated_delta_net unified analysis ------------------------------------
@@ -6227,6 +6324,36 @@ void ggml_metal_fusion_add_alloc_deps(
                 }
             }
             seen.insert(node);
+        }
+
+        if (fusion->id == GGML_METAL_FUSION_ADD_RMS_NORM_MUL) {
+            ggml_tensor * add_t = gf->nodes[idxs[i]];
+            for (ggml_tensor * v = add_t; v != nullptr; v = v->view_src) {
+                add_alloc_dep(user_data, v, until);
+            }
+        }
+
+        // On non-MMA GPUs, MUL_MAT_ADD does not fire and the following ADD+RMS_NORM+MUL does;
+        // keep ADD's inputs and sum alive until MUL so the allocator cannot shift-alias them.
+        if (fusion->id == GGML_METAL_FUSION_MUL_MAT_ADD && i + 1 < n_idxs) {
+            int len2 = 1;
+            const ggml_metal_fusion * f2 = ggml_metal_fusion_next(
+                    gf, idxs.data(), n_idxs, i + 1, GGML_METAL_FUSION_STRUCTURAL, &len2);
+            if (f2 && ggml_metal_fusion_get_id(f2) == GGML_METAL_FUSION_ADD_RMS_NORM_MUL) {
+                ggml_tensor * add_t  = gf->nodes[idxs[i + 1]];
+                ggml_tensor * rms_t  = gf->nodes[idxs[i + 2]];
+                ggml_tensor * until2 = gf->nodes[idxs[i + len2]];
+                ggml_tensor * w_t    = until2->src[0] == rms_t ? until2->src[1] : until2->src[0];
+                auto keep_until2 = [&](ggml_tensor * t) {
+                    for (ggml_tensor * v = t; v != nullptr; v = v->view_src) {
+                        add_alloc_dep(user_data, v, until2);
+                    }
+                };
+                keep_until2(add_t->src[0]);
+                keep_until2(add_t->src[1]);
+                keep_until2(add_t);
+                keep_until2(w_t);
+            }
         }
 
         i += len - 1;
