@@ -508,6 +508,9 @@ llama_context::llama_context(
             if (backend == nullptr) {
                 throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
             }
+            if (dev.is_meta && llm_arch_prefers_f32_allreduce(model.arch)) {
+                ggml_backend_meta_set_allreduce_f32(backend, true);
+            }
             backends.emplace_back(backend);
         }
 
@@ -532,6 +535,9 @@ llama_context::llama_context(
                 ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, nullptr);
                 if (backend == nullptr) {
                     throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
+                }
+                if (dev_other.is_meta && (llm_arch_prefers_f32_allreduce(model.arch) || llm_arch_prefers_f32_allreduce(model_other->arch))) {
+                    ggml_backend_meta_set_allreduce_f32(backend, true);
                 }
                 backends.emplace_back(backend);
             }

@@ -1167,6 +1167,7 @@ struct ggml_backend_metal_comm_context {
     bool                                hierarchical = false;
     bool                                bridged_group = false;
     bool                                peer_enabled = true;
+    bool                                allreduce_f32_hint = false;
     int                                 stage_f16_env = -1;
     int64_t                             peer_min_batch = 32;
     int64_t                             peer_min_elems = -1;
@@ -1345,6 +1346,18 @@ static void ggml_backend_metal_comm_flush_enc_holds(ggml_backend_metal_comm_cont
         ctxs[i] = (ggml_metal_t) comm_ctx->backends[i]->context;
     }
     ggml_metal_flush_held_encoders(ctxs.data(), n_backends);
+}
+
+static void ggml_backend_metal_comm_set_f32(void * comm_ctx_v, bool force_f32) {
+    auto * comm_ctx = (ggml_backend_metal_comm_context *) comm_ctx_v;
+    if (comm_ctx == nullptr) {
+        return;
+    }
+    ggml_backend_metal_comm_flush_enc_holds(comm_ctx);
+    comm_ctx->allreduce_f32_hint = force_f32;
+    if (comm_ctx->os_ring != nullptr) {
+        ggml_metal_os_ring_set_f32_hint(comm_ctx->os_ring, force_f32);
+    }
 }
 
 static void ggml_backend_metal_comm_prepare_allreduce(void * comm_ctx_v, ggml_tensor ** tensors) {
@@ -1564,7 +1577,9 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
         for (size_t i = 0; i < n_backends; i++) {
             ctxs[i] = (ggml_metal_t) comm_ctx->backends[i]->context;
         }
-        if (ggml_metal_allreduce_oneshot(&comm_ctx->os_ring, ctxs, tensors, n_backends, comm_ctx->seq_round + 1, (uint32_t) zero_mask)) {
+        if (ggml_metal_allreduce_oneshot_ex(&comm_ctx->os_ring, ctxs, tensors, n_backends,
+                                            comm_ctx->seq_round + 1, (uint32_t) zero_mask,
+                                            comm_ctx->allreduce_f32_hint)) {
             comm_ctx->seq_round++;
             return true;
         }
@@ -1859,6 +1874,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_comm_prepare_allreduce") == 0) {
         return (void *)ggml_backend_metal_comm_prepare_allreduce;
+    }
+    if (strcmp(name, "ggml_backend_comm_set_f32") == 0) {
+        return (void *)ggml_backend_metal_comm_set_f32;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;

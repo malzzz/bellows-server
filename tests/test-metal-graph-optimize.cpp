@@ -5504,25 +5504,55 @@ static int run_tier2b_tp2_cases() {
         ok &= ggml_metal_peer_min_batch_cpy()         == 128;
         ok &= ggml_metal_oneshot_f16_active()         == direct_oneshot_enabled;
 
-        // Precision policy (ONESHOT_F32) must not alter collective size threshold
+        // Precision policy (ONESHOT_F32 / per-model hint) must not alter collective size threshold
+        ok &= ggml_metal_oneshot_f16_mode_for(false)  == -1;
+        ok &= ggml_metal_oneshot_f16_mode_for(true)   ==  0;
+
         setenv("TOSH_MGPU_ONESHOT_F32", "1", 1);
         ok &= !ggml_metal_oneshot_f16_active();
+        ok &= ggml_metal_oneshot_f16_mode_for(false)  ==  0;
+        ok &= ggml_metal_oneshot_f16_mode_for(true)   ==  0;
         ok &= ggml_metal_peer_min_elems_for(4)        == 327680;
         ok &= ggml_metal_peer_min_batch_for(4, false) == 128;
+
+        // TOSH_MGPU_ONESHOT_F32=0 explicitly opts out of per-model FP32 hint -> auto-f16 batch>=4
+        setenv("TOSH_MGPU_ONESHOT_F32", "0", 1);
+        ok &= ggml_metal_oneshot_f16_active()         == direct_oneshot_enabled;
+        ok &= ggml_metal_oneshot_f16_mode_for(false)  == -1;
+        ok &= ggml_metal_oneshot_f16_mode_for(true)   == -1;
         unsetenv("TOSH_MGPU_ONESHOT_F32");
 
         setenv("TOSH_MGPU_PEER_MIN_BATCH", "", 1);
         setenv("TOSH_MGPU_PEER_MIN_ELEMS", "", 1);
+        setenv("TOSH_MGPU_ONESHOT_F32", "", 1);
         setenv("TOSH_MGPU_ONESHOT_F16", "", 1);
         ok &= ggml_metal_peer_min_elems_for(4)        == 327680;
         ok &= ggml_metal_peer_min_batch_for(4, true)  == 128;
         ok &= ggml_metal_peer_min_batch_cpy()         == 128;
         ok &= ggml_metal_oneshot_f16_active()         == direct_oneshot_enabled;
+        ok &= ggml_metal_oneshot_f16_mode_for(false)  == -1;
+        ok &= ggml_metal_oneshot_f16_mode_for(true)   ==  0;
 
         setenv("TOSH_MGPU_ONESHOT_F16", "0", 1);
         ok &= !ggml_metal_oneshot_f16_active();
+        ok &= ggml_metal_oneshot_f16_mode_for(false)  ==  0;
+        ok &= ggml_metal_oneshot_f16_mode_for(true)   ==  0;
         setenv("TOSH_MGPU_ONESHOT_F16", "1", 1);
-        ok &= ggml_metal_oneshot_f16_active() == direct_oneshot_enabled;
+        ok &= ggml_metal_oneshot_f16_active()         == direct_oneshot_enabled;
+        ok &= ggml_metal_oneshot_f16_mode_for(false)  ==  1;
+        ok &= ggml_metal_oneshot_f16_mode_for(true)   ==  1;
+        // ONESHOT_F32=1 takes precedence over ONESHOT_F16=1; ONESHOT_F32=0 defers to ONESHOT_F16=0/1
+        setenv("TOSH_MGPU_ONESHOT_F32", "1", 1);
+        ok &= ggml_metal_oneshot_f16_mode_for(false)  ==  0;
+        ok &= ggml_metal_oneshot_f16_mode_for(true)   ==  0;
+        setenv("TOSH_MGPU_ONESHOT_F32", "0", 1);
+        ok &= ggml_metal_oneshot_f16_mode_for(false)  ==  1;
+        ok &= ggml_metal_oneshot_f16_mode_for(true)   ==  1;
+        setenv("TOSH_MGPU_ONESHOT_F16", "0", 1);
+        ok &= ggml_metal_oneshot_f16_mode_for(false)  ==  0;
+        ok &= ggml_metal_oneshot_f16_mode_for(true)   ==  0;
+        unsetenv("TOSH_MGPU_ONESHOT_F32");
+        unsetenv("TOSH_MGPU_ONESHOT_F16");
 
         // Backward-compatible row-count override disables element gate when PEER_MIN_ELEMS is unset
         setenv("TOSH_MGPU_PEER_MIN_BATCH", "256", 1);
@@ -5668,6 +5698,215 @@ static int run_tier2b_tp2_cases() {
         }
         failures += all_ok ? 0 : 1;
         ggml_backend_free(b0);
+    }
+
+    // 6c. Hardware per-backend FP32 AllReduce policy (ggml_backend_meta_set_allreduce_f32):
+    // Cancelling F32 partials at batch=4 lose 100% of signal under F16 one-shot (half ULP at 1024 is 1.0)
+    // while exact FP32 one-shot recovers max_err == 0.0. Tests global default, hinted F32, concurrent
+    // backend isolation, dynamic post-alloc toggle with ring->cap growth (64 KiB -> 128 KiB), and env opt-outs.
+    if (gpus.size() >= 2 && direct_oneshot_enabled) {
+        const char * old_f32 = std::getenv("TOSH_MGPU_ONESHOT_F32");
+        const char * old_f16 = std::getenv("TOSH_MGPU_ONESHOT_F16");
+        std::string saved_f32 = old_f32 ? old_f32 : "";
+        std::string saved_f16 = old_f16 ? old_f16 : "";
+
+        // Null, non-meta (single GPU / CPU), and 1-GPU Meta (comm_ctx == nullptr) backends must be safe no-ops
+        ggml_backend_t b_single = ggml_backend_dev_init(gpus[0], nullptr);
+        auto get_split_single = [](const ggml_tensor *, void *) -> ggml_backend_meta_split_state {
+            ggml_backend_meta_split_state s = {};
+            s.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+            s.nr[0] = 1;
+            s.n_segments = 1;
+            return s;
+        };
+        ggml_backend_dev_t mdev_1 = ggml_backend_meta_device(gpus.data(), 1, get_split_single, nullptr);
+        ggml_backend_t meta_1 = ggml_backend_dev_init(mdev_1, nullptr);
+        ggml_backend_meta_set_allreduce_f32(nullptr,  true);
+        ggml_backend_meta_set_allreduce_f32(b_single, true);
+        ggml_backend_meta_set_allreduce_f32(cpu,      true);
+        ggml_backend_meta_set_allreduce_f32(meta_1,   true);
+        ggml_backend_free(meta_1);
+        ggml_backend_free(b_single);
+
+        auto run_cancel_case = [&](size_t n_devs) -> bool {
+            std::vector<ggml_backend_dev_t> devs(gpus.begin(), gpus.begin() + n_devs);
+            const int64_t D  = 4096; // 4096 x 4 x 4B = 65536 B: F16 ring cap=64KiB, F32 toggle grows to 128KiB
+            const int64_t nt = 4;    // batch >= 4 triggers auto-f16 when F32 policy is off
+            const int64_t K  = (int64_t) n_devs;
+
+            struct cancel_ud { size_t n_devs; };
+            cancel_ud ud_a = { n_devs };
+            cancel_ud ud_b = { n_devs };
+            cancel_ud ud_c = { n_devs };
+            cancel_ud ud_d = { n_devs };
+            cancel_ud ud_e = { n_devs };
+            auto get_split_cancel = [](const ggml_tensor * t, void * p) -> ggml_backend_meta_split_state {
+                const auto * u = (const cancel_ud *) p;
+                ggml_backend_meta_split_state s = {};
+                if (std::strcmp(t->name, "x_split") == 0 || std::strcmp(t->name, "w_split") == 0) {
+                    s.axis = GGML_BACKEND_SPLIT_AXIS_0;
+                    for (size_t j = 0; j < u->n_devs; ++j) { s.ne[j] = 1; }
+                } else {
+                    s.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+                }
+                s.nr[0] = 1;
+                s.n_segments = 1;
+                return s;
+            };
+
+            // Exact powers-of-two per-die partials: large cancelling terms + small signal below half ULP
+            const float partials[4] = {
+                 1024.0f + 0.125f,
+                -1024.0f + 0.0625f,
+                  512.0f + 0.03125f,
+                 -512.0f + 0.015625f,
+            };
+            float expected = 0.0f;
+            for (size_t j = 0; j < n_devs; ++j) { expected += partials[j]; }
+
+            auto eval_err = [&](ggml_backend_t meta, bool toggle_async_f32 = false) -> float {
+                ggml_context * ctx_in = graph_ctx(16);
+                ggml_tensor * x = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, nt);
+                ggml_tensor * w = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, D);
+                ggml_tensor * r = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, D, nt);
+                ggml_set_name(x, "x_split");
+                ggml_set_name(w, "w_split");
+                ggml_set_name(r, "res");
+
+                ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, meta);
+                std::vector<float> vx((size_t) (K * nt), 1.0f);
+                std::vector<float> vw((size_t) (K * D), 0.0f);
+                std::vector<float> vr((size_t) (D * nt), 0.0f);
+                for (int64_t d = 0; d < D; ++d) {
+                    for (size_t j = 0; j < n_devs; ++j) {
+                        vw[(size_t) (d * K + (int64_t) j)] = partials[j];
+                    }
+                }
+                ggml_backend_tensor_set(x, vx.data(), 0, vx.size() * sizeof(float));
+                ggml_backend_tensor_set(w, vw.data(), 0, vw.size() * sizeof(float));
+                ggml_backend_tensor_set(r, vr.data(), 0, vr.size() * sizeof(float));
+
+                ggml_context * ctx = graph_ctx(16);
+                ggml_tensor * part = ggml_mul_mat(ctx, w, x);
+                ggml_tensor * out  = ggml_add(ctx, part, r);
+                ggml_set_output(out);
+
+                ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+                ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+                ggml_build_forward_expand(gf, out);
+
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(meta));
+                ggml_gallocr_alloc_graph(galloc, gf);
+                if (toggle_async_f32) {
+                    // Submit async under current policy, flip to F32 mid-flight without syncing, then recompute
+                    ggml_backend_graph_compute_async(meta, gf);
+                    ggml_backend_meta_set_allreduce_f32(meta, true);
+                    ggml_backend_graph_compute_async(meta, gf);
+                    ggml_backend_synchronize(meta);
+                } else {
+                    ggml_backend_graph_compute(meta, gf);
+                }
+
+                std::vector<float> got((size_t) (D * nt));
+                ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+
+                float max_err = 0.0f;
+                for (float v : got) {
+                    max_err = std::max(max_err, std::fabs(v - expected));
+                }
+
+                ggml_gallocr_free(galloc);
+                ggml_free(ctx_gf);
+                ggml_free(ctx);
+                ggml_backend_buffer_free(buf_in);
+                ggml_free(ctx_in);
+                return max_err;
+            };
+
+            unsetenv("TOSH_MGPU_ONESHOT_F32");
+            unsetenv("TOSH_MGPU_ONESHOT_F16");
+
+            ggml_backend_dev_t mdev_a = ggml_backend_meta_device(devs.data(), n_devs, get_split_cancel, &ud_a);
+            ggml_backend_dev_t mdev_b = ggml_backend_meta_device(devs.data(), n_devs, get_split_cancel, &ud_b);
+            ggml_backend_t meta_a = ggml_backend_dev_init(mdev_a, nullptr);
+            ggml_backend_t meta_b = ggml_backend_dev_init(mdev_b, nullptr);
+            ggml_backend_meta_set_allreduce_f32(meta_b, true);
+
+            const float err_def_1 = eval_err(meta_a); // global default: auto-f16 truncates
+            const float err_f32_1 = eval_err(meta_b); // per-model hint: exact FP32
+            const float err_iso   = eval_err(meta_a); // isolation: meta_a still F16
+
+            // Mid-flight async toggle on meta_a: F16 (cap=64KiB) -> F32 (grows cap=128KiB without intermediate sync)
+            const float err_grow1 = eval_err(meta_a, /*toggle_async_f32 =*/ true);
+            const float err_grow2 = eval_err(meta_a); // F32 fused pub path
+            ggml_backend_meta_set_allreduce_f32(meta_a, false);
+            const float err_back  = eval_err(meta_a);
+
+            ggml_backend_free(meta_a);
+            ggml_backend_free(meta_b);
+
+            // Env opt-out: TOSH_MGPU_ONESHOT_F32=0 reverts hinted backend to auto-f16
+            setenv("TOSH_MGPU_ONESHOT_F32", "0", 1);
+            ggml_backend_dev_t mdev_c = ggml_backend_meta_device(devs.data(), n_devs, get_split_cancel, &ud_c);
+            ggml_backend_t meta_c = ggml_backend_dev_init(mdev_c, nullptr);
+            ggml_backend_meta_set_allreduce_f32(meta_c, true);
+            const float err_optout = eval_err(meta_c);
+            ggml_backend_free(meta_c);
+            unsetenv("TOSH_MGPU_ONESHOT_F32");
+
+            // Explicit F16 override: TOSH_MGPU_ONESHOT_F16=1 overrides hinted backend to F16
+            setenv("TOSH_MGPU_ONESHOT_F16", "1", 1);
+            ggml_backend_dev_t mdev_d = ggml_backend_meta_device(devs.data(), n_devs, get_split_cancel, &ud_d);
+            ggml_backend_t meta_d = ggml_backend_dev_init(mdev_d, nullptr);
+            ggml_backend_meta_set_allreduce_f32(meta_d, true);
+            const float err_force16 = eval_err(meta_d);
+            ggml_backend_free(meta_d);
+            unsetenv("TOSH_MGPU_ONESHOT_F16");
+
+            // Explicit F32 override: TOSH_MGPU_ONESHOT_F32=1 upgrades unhinted backend to exact FP32
+            setenv("TOSH_MGPU_ONESHOT_F32", "1", 1);
+            ggml_backend_dev_t mdev_e = ggml_backend_meta_device(devs.data(), n_devs, get_split_cancel, &ud_e);
+            ggml_backend_t meta_e = ggml_backend_dev_init(mdev_e, nullptr);
+            const float err_force32 = eval_err(meta_e);
+            ggml_backend_free(meta_e);
+            unsetenv("TOSH_MGPU_ONESHOT_F32");
+
+            // Card 0 keeps its own partial in F32; peers j >= 1 round to F16 (ULP at 1024 is 1.0, at 512 is 0.5).
+            float expected_f16_err = 0.0f;
+            for (size_t j = 1; j < n_devs; ++j) {
+                const float f16_peer = ggml_fp16_to_fp32(ggml_fp32_to_fp16(partials[j]));
+                expected_f16_err += partials[j] - f16_peer;
+            }
+            expected_f16_err = std::fabs(expected_f16_err);
+
+            auto is_f16_err = [&](float e) { return std::fabs(e - expected_f16_err) < 1e-6f; };
+            const bool ok = is_f16_err(err_def_1) &&
+                            (err_f32_1 == 0.0f) &&
+                            is_f16_err(err_iso) &&
+                            (err_grow1 == 0.0f) &&
+                            (err_grow2 == 0.0f) &&
+                            is_f16_err(err_back) &&
+                            is_f16_err(err_optout) &&
+                            is_f16_err(err_force16) &&
+                            (err_force32 == 0.0f);
+            std::printf("meta_allreduce_f32[%zu-GPU]: def=%.5f f32=%.5f iso=%.5f grow=%.5f/%.5f back=%.5f optout=%.5f f16=%.5f env32=%.5f: %s\n",
+                        n_devs, err_def_1, err_f32_1, err_iso, err_grow1, err_grow2, err_back, err_optout, err_force16, err_force32,
+                        ok ? "OK" : "FAIL");
+            return ok;
+        };
+
+        bool ok6c = run_cancel_case(2);
+        if (gpus.size() >= 3) {
+            ok6c &= run_cancel_case(3);
+        }
+        if (gpus.size() >= 4) {
+            ok6c &= run_cancel_case(4);
+        }
+
+        if (old_f32) { setenv("TOSH_MGPU_ONESHOT_F32", saved_f32.c_str(), 1); } else { unsetenv("TOSH_MGPU_ONESHOT_F32"); }
+        if (old_f16) { setenv("TOSH_MGPU_ONESHOT_F16", saved_f16.c_str(), 1); } else { unsetenv("TOSH_MGPU_ONESHOT_F16"); }
+
+        failures += ok6c ? 0 : 1;
     }
 
     ggml_backend_free(cpu);

@@ -2908,6 +2908,7 @@ struct ggml_backend_meta_context {
     void *                                 comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t   comm_allreduce = nullptr;
     ggml_backend_comm_prepare_allreduce_t  comm_prepare   = nullptr;
+    ggml_backend_comm_set_f32_t            comm_set_f32   = nullptr;
 
     // Each slot holds what only depends on the graph's shape: the per-device subgraphs and the
     // sizes derived from them. Swapping moves that state in and out of the live members.
@@ -3016,6 +3017,9 @@ struct ggml_backend_meta_context {
             comm_prepare = (ggml_backend_comm_prepare_allreduce_t)
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_prepare_allreduce");
+            comm_set_f32 = (ggml_backend_comm_set_f32_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_set_f32");
         }
     }
 
@@ -3071,6 +3075,16 @@ extern "C" void ggml_backend_meta_reset_shape_slot(ggml_backend_t meta_backend, 
     }
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) meta_backend->context;
     backend_ctx->shape_reset(slot);
+}
+
+extern "C" void ggml_backend_meta_set_allreduce_f32(ggml_backend_t meta_backend, bool force_f32) {
+    if (meta_backend == nullptr || !ggml_backend_is_meta(meta_backend)) {
+        return;
+    }
+    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) meta_backend->context;
+    if (backend_ctx->comm_ctx != nullptr && backend_ctx->comm_set_f32 != nullptr) {
+        backend_ctx->comm_set_f32(backend_ctx->comm_ctx, force_f32);
+    }
 }
 
 static const char * ggml_backend_meta_get_name(ggml_backend_t backend) {

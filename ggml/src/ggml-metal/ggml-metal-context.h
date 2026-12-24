@@ -66,6 +66,7 @@ bool ggml_metal_cpy_xdev_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst,
 int64_t ggml_metal_peer_min_batch_for(size_t n_backends, bool oneshot_f16);
 int64_t ggml_metal_peer_min_elems_for(size_t n_backends);
 int64_t ggml_metal_peer_min_batch_cpy(void);
+int     ggml_metal_oneshot_f16_mode_for(bool f32_hint);
 bool    ggml_metal_oneshot_f16_active(void);
 bool    ggml_metal_collective_prefer_events(size_t n_backends, const struct ggml_tensor * t,
                                             int64_t peer_min_batch, int64_t peer_min_elems);
@@ -78,10 +79,14 @@ bool ggml_metal_xdev_prepare(ggml_metal_t ctx_self, ggml_metal_t ctx_peer, size_
 // Dedicated per-group 2-slot shared-host publish ring for one-shot decode collectives.
 struct ggml_metal_os_ring;
 void ggml_metal_os_ring_free(struct ggml_metal_os_ring * ring);
+void ggml_metal_os_ring_set_f32_hint(struct ggml_metal_os_ring * ring, bool f32_hint);
 
 // One-shot all-reduce for decode batches: every card publishes once into its dedicated
 // 2-slot shared-host ring and all partners read from it without ev_x_done round-trips.
 // Returns false, having encoded nothing, when the group cannot run it.
+bool ggml_metal_allreduce_oneshot_ex(struct ggml_metal_os_ring ** p_ring, ggml_metal_t * ctxs,
+                                     struct ggml_tensor ** tensors, size_t n, uint64_t seq, uint32_t zero_mask,
+                                     bool f32_hint);
 bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_metal_t * ctxs,
                                   struct ggml_tensor ** tensors, size_t n, uint64_t seq, uint32_t zero_mask);
 

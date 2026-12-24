@@ -1667,6 +1667,16 @@ bool llm_arch_mmid_down_bf16(const llm_arch & arch) {
     }
 }
 
+// RELU_SQR + HC=3 produces large cancelling per-die partials that drift under FP16 one-shot AllReduce
+bool llm_arch_prefers_f32_allreduce(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_NEMOCHONK:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool llama_arch_supports_save(llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_SENSENOVA_U1:

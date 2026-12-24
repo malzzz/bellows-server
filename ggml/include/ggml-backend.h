@@ -231,6 +231,7 @@ extern "C" {
     typedef void   (*ggml_backend_comm_free_t)(void * comm_ctx);
     typedef bool   (*ggml_backend_comm_allreduce_tensor_t)(void * comm_ctx, struct ggml_tensor ** tensors);
     typedef void   (*ggml_backend_comm_prepare_allreduce_t)(void * comm_ctx, struct ggml_tensor ** tensors);
+    typedef void   (*ggml_backend_comm_set_f32_t)(void * comm_ctx, bool force_f32);
 
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
@@ -476,6 +477,9 @@ extern "C" {
     GGML_API void ggml_backend_meta_reset_shape_slot(ggml_backend_t meta_backend, int slot);
     GGML_API void ggml_backend_meta_buffer_set_shape_slot(ggml_backend_buffer_t buffer, int slot);
     GGML_API void ggml_backend_meta_buffer_reset_shape_slot(ggml_backend_buffer_t buffer, int slot);
+
+    // hint the meta backend communicator to prefer FP32 precision for reduced-precision collectives
+    GGML_API void ggml_backend_meta_set_allreduce_f32(ggml_backend_t meta_backend, bool force_f32);
 
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);

@@ -3594,20 +3594,25 @@ static int64_t tosh_batch_of(const struct ggml_tensor * t) {
 
 static bool ggml_metal_oneshot_enabled(void);
 
-static int ggml_metal_oneshot_f16_env_mode(void) {
+int ggml_metal_oneshot_f16_mode_for(bool f32_hint) {
     const char * s32 = getenv("TOSH_MGPU_ONESHOT_F32");
     const char * s16 = getenv("TOSH_MGPU_ONESHOT_F16");
-    if (s32 != NULL && s32[0] == '1') {
+    const bool has_s32 = s32 != NULL && s32[0] != '\0';
+    const bool has_s16 = s16 != NULL && s16[0] != '\0';
+    if (has_s32 && s32[0] == '1') {
         return 0;
     }
-    if (s16 != NULL && s16[0] != '\0') {
+    if (has_s16) {
         return s16[0] == '0' ? 0 : 1;
     }
-    return -1; // auto: F16 for batch >= 4, F32 for batch < 4
+    if (has_s32 && s32[0] == '0') {
+        return -1; // explicit opt-out from per-model FP32 hint
+    }
+    return f32_hint ? 0 : -1; // auto: F16 for batch >= 4, F32 for batch < 4
 }
 
 bool ggml_metal_oneshot_f16_active(void) {
-    return ggml_metal_oneshot_enabled() && ggml_metal_oneshot_f16_env_mode() != 0;
+    return ggml_metal_oneshot_enabled() && ggml_metal_oneshot_f16_mode_for(false) != 0;
 }
 
 int64_t ggml_metal_peer_min_batch_for(size_t n_backends, bool oneshot_f16) {
@@ -3745,9 +3750,24 @@ struct ggml_metal_os_ring {
     size_t              cap;         // bytes per host[i] (slot 0 at 0, slot 1 at cap/2)
     uint64_t            round;       // monotonic round (1, 2, ...); slot = round & 1
     int                 f16_mode;    // 0 = force f32, 1 = force f16, -1 = auto (f16 when batch >= 4)
+    bool                f32_hint;    // per-model default FP32 policy hint (overridden by env)
+    bool                policy_f32;  // true when f16_mode == 0 comes from f32_hint rather than env
     int64_t             peer_min_batch;
     int64_t             peer_min_elems;
 };
+
+static void ggml_metal_os_ring_apply_f32_hint(struct ggml_metal_os_ring * ring, bool f32_hint) {
+    ring->f32_hint   = f32_hint;
+    ring->f16_mode   = ggml_metal_oneshot_f16_mode_for(f32_hint);
+    ring->policy_f32 = f32_hint && ring->f16_mode == 0 && ggml_metal_oneshot_f16_mode_for(false) != 0;
+}
+
+void ggml_metal_os_ring_set_f32_hint(struct ggml_metal_os_ring * ring, bool f32_hint) {
+    if (ring == NULL) {
+        return;
+    }
+    ggml_metal_os_ring_apply_f32_hint(ring, f32_hint);
+}
 
 void ggml_metal_os_ring_free(struct ggml_metal_os_ring * ring) {
     if (ring == NULL) {
@@ -3903,8 +3923,9 @@ void ggml_metal_prepare_oneshot_pub(struct ggml_metal_os_ring * ring, ggml_metal
 #endif
 }
 
-bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_metal_t * ctxs,
-                                  struct ggml_tensor ** tensors, size_t n, uint64_t seq, uint32_t zero_mask) {
+bool ggml_metal_allreduce_oneshot_ex(struct ggml_metal_os_ring ** p_ring, ggml_metal_t * ctxs,
+                                     struct ggml_tensor ** tensors, size_t n, uint64_t seq, uint32_t zero_mask,
+                                     bool f32_hint) {
 #if TARGET_OS_OSX
     GGML_UNUSED(seq);
     if (p_ring == NULL || n < 2 || n > 4 || !ggml_metal_oneshot_enabled()) {
@@ -3925,7 +3946,7 @@ bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_meta
             return false;
         }
         ring->n = n;
-        ring->f16_mode = ggml_metal_oneshot_f16_env_mode();
+        ggml_metal_os_ring_apply_f32_hint(ring, f32_hint);
         ring->peer_min_batch = ggml_metal_peer_min_batch_for(n, ring->f16_mode != 0);
         ring->peer_min_elems = ggml_metal_peer_min_elems_for(n);
         for (size_t i = 0; i < n; ++i) {
@@ -3942,6 +3963,8 @@ bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_meta
             ctxs[i]->has_os_ring = true;
         }
         *p_ring = ring;
+    } else if (ring->f32_hint != f32_hint) {
+        ggml_metal_os_ring_apply_f32_hint(ring, f32_hint);
     }
     if (ring->n != n) {
         ggml_metal_flush_held_encoders(ctxs, n);
@@ -4061,11 +4084,16 @@ bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_meta
         return false;
     }
 
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
+    static _Atomic uint32_t logged_mask = 0;
+    const uint32_t mode_idx = ring->f16_mode == 1 ? 1u
+                            : ring->f16_mode == 0 ? (ring->policy_f32 ? 3u : 2u)
+                            : 0u;
+    const uint32_t bit = 1u << ((uint32_t) (n - 2) * 4u + mode_idx);
+    if ((atomic_fetch_or_explicit(&logged_mask, bit, memory_order_relaxed) & bit) == 0u) {
         fprintf(stderr, "ggml_metal: one-shot all-reduce enabled for %zu-card groups (dedicated 2-slot ring, %s)\n",
-                n, ring->f16_mode == 1 ? "f16" : ring->f16_mode == 0 ? "f32" : "auto-f16 batch>=4");
+                n, ring->f16_mode == 1 ? "f16"
+                 : ring->f16_mode == 0 ? (ring->policy_f32 ? "f32, model policy" : "f32")
+                 : "auto-f16 batch>=4");
     }
 
     const bool trace = tosh_mgpu_trace();
@@ -4322,9 +4350,14 @@ bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_meta
 
     return true;
 #else
-    GGML_UNUSED(p_ring); GGML_UNUSED(ctxs); GGML_UNUSED(tensors); GGML_UNUSED(n); GGML_UNUSED(seq); GGML_UNUSED(zero_mask);
+    GGML_UNUSED(p_ring); GGML_UNUSED(ctxs); GGML_UNUSED(tensors); GGML_UNUSED(n); GGML_UNUSED(seq); GGML_UNUSED(zero_mask); GGML_UNUSED(f32_hint);
     return false;
 #endif
+}
+
+bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_metal_t * ctxs,
+                                  struct ggml_tensor ** tensors, size_t n, uint64_t seq, uint32_t zero_mask) {
+    return ggml_metal_allreduce_oneshot_ex(p_ring, ctxs, tensors, n, seq, zero_mask, false);
 }
 
 // A buffer per copy is most of what a token creates, and creating one contends on Metal's
