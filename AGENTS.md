@@ -73,6 +73,7 @@ Assisted-by: MODEL-NAME
 ## Local References
 
 - [docs/optimization-matrix.md](docs/optimization-matrix.md)
+- [docs/optimization-roadmap.md](docs/optimization-roadmap.md)
 - [docs/build.md](docs/build.md)
 - [docs/multi-gpu.md](docs/multi-gpu.md)
 - [docs/speculative.md](docs/speculative.md)

@@ -4800,16 +4800,16 @@ static int run_tier2b_tp2_cases() {
                 { 256,   1, {  64,  64,  64,  64 }, false,           "oneshot nt=1 (auto F32)"  },
                 { 256,   4, {  64,  64,  64,  64 }, true,            "oneshot nt=4 (auto F16)"  },
                 { 256,  32, {  64,  64,  64,  64 }, true,            "oneshot nt=32 (auto F16)" },
-                { 256, 512, {  64,  64,  64,  64 }, hier_f16 != 0,   "hier balanced nt=512"     },
-                { 256, 512, {   0, 128,   0, 128 }, hier_f16 != 0,   "hier leaders_zero nt=512" },
-                { 256, 512, { 128,   0, 128,   0 }, hier_f16 != 0,   "hier foll_zero nt=512"    },
-                { 256, 512, {   0,  64,  64, 128 }, hier_f16 != 0,   "hier lead0_zero nt=512"   },
-                { 256, 512, {  64,   0,  64, 128 }, hier_f16 != 0,   "hier foll0_zero nt=512"   },
-                { 256, 512, {   0,   0, 128, 128 }, hier_f16 != 0,   "hier grp0_zero nt=512"    },
-                { 256, 512, { 128, 128,   0,   0 }, hier_f16 != 0,   "hier grp1_zero nt=512"    },
-                { 256, 512, {   0, 256,   0,   0 }, false,           "hier only_foll0 nt=512"   },
-                { 256, 512, {   0,   0, 256,   0 }, false,           "hier only_lead1 nt=512"   },
-                {   6, 513, {  64,  64,  64,  64 }, hier_f16 != 0,   "hier non_vec4 D=6 nt=513" },
+                { 256, 512, {  64,  64,  64,  64 }, true,            "oneshot 131K<328K autoF16"},
+                { 640, 512, {  64,  64,  64,  64 }, hier_f16 != 0,   "hier balanced 328K"       },
+                { 640, 512, {   0, 128,   0, 128 }, hier_f16 != 0,   "hier leaders_zero 328K"   },
+                { 640, 512, { 128,   0, 128,   0 }, hier_f16 != 0,   "hier foll_zero 328K"      },
+                { 640, 512, {   0,  64,  64, 128 }, hier_f16 != 0,   "hier lead0_zero 328K"     },
+                { 640, 512, {  64,   0,  64, 128 }, hier_f16 != 0,   "hier foll0_zero 328K"     },
+                { 640, 512, {   0,   0, 128, 128 }, hier_f16 != 0,   "hier grp0_zero 328K"      },
+                { 640, 512, { 128, 128,   0,   0 }, hier_f16 != 0,   "hier grp1_zero 328K"      },
+                { 640, 512, {   0, 256,   0,   0 }, false,           "hier only_foll0 328K"     },
+                { 640, 512, {   0,   0, 256,   0 }, false,           "hier only_lead1 328K"     },
             };
 
             struct tp4_split_ud { int64_t shards[4]; };
@@ -4904,6 +4904,72 @@ static int run_tier2b_tp2_cases() {
                 std::printf("TP4[%s] %-26s: vs_gpu=%.6g (<=%.4g) vs_cpu=%.6g (<=%.4g): %s\n",
                     hier_f16 ? "hier-F16" : "hier-F32", tc.label, max_rel_gpu, tol_gpu, max_rel_cpu, tol_cpu, ok ? "OK" : "FAIL");
                 failures += ok ? 0 : 1;
+            }
+
+            // Force hierarchical on non-vec4 D=6 nt=513 (3078 elems) via TOSH_MGPU_PEER_MIN_ELEMS=0
+            {
+                const char * old_pme = std::getenv("TOSH_MGPU_PEER_MIN_ELEMS");
+                std::string saved_pme = old_pme ? old_pme : "";
+                setenv("TOSH_MGPU_PEER_MIN_ELEMS", "0", 1);
+                ggml_backend_t meta_nv4 = ggml_backend_dev_init(meta_dev, nullptr);
+                if (old_pme) { setenv("TOSH_MGPU_PEER_MIN_ELEMS", saved_pme.c_str(), 1); } else { unsetenv("TOSH_MGPU_PEER_MIN_ELEMS"); }
+
+                const tp4_case tc = { 6, 513, { 64, 64, 64, 64 }, hier_f16 != 0, "hier non_vec4 D=6 nt=513" };
+                for (int j = 0; j < 4; ++j) { ud.shards[j] = tc.shards[j]; }
+                const int64_t H = 256;
+                auto run_nv4 = [&](ggml_backend_t backend) {
+                    ggml_context * ctx_in = graph_ctx(32);
+                    ggml_tensor * x      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, tc.D, tc.nt);
+                    ggml_tensor * w_up   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, tc.D, H);
+                    ggml_tensor * w_down = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, H, tc.D);
+                    ggml_tensor * res    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, tc.D, tc.nt);
+                    ggml_set_name(x, "x");
+                    ggml_set_name(w_up, "w_up");
+                    ggml_set_name(w_down, "w_down");
+                    ggml_set_name(res, "res");
+                    ggml_backend_buffer_t buf_in = ggml_backend_alloc_ctx_tensors(ctx_in, backend);
+                    fill_tensor_det(x,      17);
+                    fill_tensor_det(w_up,   23);
+                    fill_tensor_det(w_down, 31);
+                    fill_tensor_det(res,    37);
+                    ggml_context * ctx = graph_ctx(32);
+                    ggml_tensor * h    = ggml_mul_mat(ctx, w_up, x);
+                    ggml_tensor * hs   = ggml_scale(ctx, h, 1.0f / 64.0f);
+                    ggml_tensor * part = ggml_mul_mat(ctx, w_down, hs);
+                    ggml_tensor * out  = ggml_add(ctx, part, res);
+                    ggml_set_output(out);
+                    ggml_context * ctx_gf = ggml_init({ ggml_graph_overhead(), nullptr, true });
+                    ggml_cgraph * gf = ggml_new_graph(ctx_gf);
+                    ggml_build_forward_expand(gf, out);
+                    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                    ggml_gallocr_alloc_graph(galloc, gf);
+                    ggml_backend_graph_compute(backend, gf);
+                    std::vector<float> vals((size_t) ggml_nelements(out));
+                    ggml_backend_tensor_get(out, vals.data(), 0, ggml_nbytes(out));
+                    ggml_gallocr_free(galloc);
+                    ggml_free(ctx_gf);
+                    ggml_free(ctx);
+                    ggml_backend_buffer_free(buf_in);
+                    ggml_free(ctx_in);
+                    return vals;
+                };
+                const auto g  = run_nv4(meta_nv4);
+                const auto g1 = run_nv4(gpu0);
+                const auto c  = run_nv4(cpu);
+                float max_rel_cpu = 0.0f, max_rel_gpu = 0.0f;
+                bool finite = true;
+                for (size_t k = 0; k < g.size(); ++k) {
+                    if (!std::isfinite(g[k])) { finite = false; break; }
+                    max_rel_cpu = std::max(max_rel_cpu, std::fabs(g[k] - c[k])  / std::max(1.0f, std::fabs(c[k])));
+                    max_rel_gpu = std::max(max_rel_gpu, std::fabs(g[k] - g1[k]) / std::max(1.0f, std::fabs(g1[k])));
+                }
+                const float tol_cpu = 1.5e-2f;
+                const float tol_gpu = tc.expect_f16 ? 5e-3f : 1e-4f;
+                const bool ok = finite && max_rel_cpu <= tol_cpu && max_rel_gpu <= tol_gpu;
+                std::printf("TP4[%s] %-26s: vs_gpu=%.6g (<=%.4g) vs_cpu=%.6g (<=%.4g): %s\n",
+                    hier_f16 ? "hier-F16" : "hier-F32", tc.label, max_rel_gpu, tol_gpu, max_rel_cpu, tol_cpu, ok ? "OK" : "FAIL");
+                failures += ok ? 0 : 1;
+                ggml_backend_free(meta_nv4);
             }
 
             ggml_backend_free(gpu0);
@@ -5018,8 +5084,8 @@ static int run_tier2b_tp2_cases() {
                 return vals;
             };
 
-            // run D=256 then D=512 on the same meta comm_ctx to exercise tmp_f16 growth + alternating link sync
-            for (int64_t D : { (int64_t) 256, (int64_t) 512 }) {
+            // run D=640 (327680 elems) then D=1024 (524288 elems) on the same meta comm_ctx to exercise tmp_f16 growth + alternating link sync
+            for (int64_t D : { (int64_t) 640, (int64_t) 1024 }) {
                 const auto g  = run_ml(meta, D, 512);
                 const auto g1 = run_ml(gpu0, D, 512);
                 float max_rel = 0.0f;
@@ -5080,10 +5146,10 @@ static int run_tier2b_tp2_cases() {
                 for (int j = 0; j < 4; ++j) { ud.shards[j] = patterns[pi][j]; }
                 auto run_fb = [&](ggml_backend_t backend) {
                     ggml_context * ctx_in = graph_ctx(32);
-                    ggml_tensor * x      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 256, 512);
-                    ggml_tensor * w_up   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 256, 256);
-                    ggml_tensor * w_down = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 256, 256);
-                    ggml_tensor * res    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 256, 512);
+                    ggml_tensor * x      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 640, 512);
+                    ggml_tensor * w_up   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 640, 256);
+                    ggml_tensor * w_down = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 256, 640);
+                    ggml_tensor * res    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 640, 512);
                     ggml_set_name(x, "x");
                     ggml_set_name(w_up, "w_up");
                     ggml_set_name(w_down, "w_down");
@@ -5413,53 +5479,195 @@ static int run_tier2b_tp2_cases() {
         }
     }
 
-    // 6. Env parsing and PEER_MIN_BATCH policy checks (defaults, overrides, empty/negative values)
+    // 6. Env parsing, element-threshold TP4 collective policy, precision decoupling, and pl_v4 add_inplace checks
     {
         const char * old_pmb = std::getenv("TOSH_MGPU_PEER_MIN_BATCH");
+        const char * old_pme = std::getenv("TOSH_MGPU_PEER_MIN_ELEMS");
         const char * old_f32 = std::getenv("TOSH_MGPU_ONESHOT_F32");
         const char * old_f16 = std::getenv("TOSH_MGPU_ONESHOT_F16");
         std::string saved_pmb = old_pmb ? old_pmb : "";
+        std::string saved_pme = old_pme ? old_pme : "";
         std::string saved_f32 = old_f32 ? old_f32 : "";
         std::string saved_f16 = old_f16 ? old_f16 : "";
 
         bool ok = true;
         unsetenv("TOSH_MGPU_PEER_MIN_BATCH");
+        unsetenv("TOSH_MGPU_PEER_MIN_ELEMS");
         unsetenv("TOSH_MGPU_ONESHOT_F32");
         unsetenv("TOSH_MGPU_ONESHOT_F16");
         ok &= ggml_metal_peer_min_batch_for(2, true)  == 32;
         ok &= ggml_metal_peer_min_batch_for(2, false) == 32;
-        ok &= ggml_metal_peer_min_batch_for(4, true)  == 512;
+        ok &= ggml_metal_peer_min_batch_for(4, true)  == 128;
         ok &= ggml_metal_peer_min_batch_for(4, false) == 128;
+        ok &= ggml_metal_peer_min_elems_for(2)        == -1;
+        ok &= ggml_metal_peer_min_elems_for(4)        == 327680;
         ok &= ggml_metal_peer_min_batch_cpy()         == 128;
         ok &= ggml_metal_oneshot_f16_active()         == direct_oneshot_enabled;
 
-        setenv("TOSH_MGPU_PEER_MIN_BATCH", "", 1);
-        setenv("TOSH_MGPU_ONESHOT_F16", "", 1);
-        ok &= ggml_metal_peer_min_batch_for(4, true)  == 512;
-        ok &= ggml_metal_peer_min_batch_cpy()         == 128;
-        ok &= ggml_metal_oneshot_f16_active()         == direct_oneshot_enabled;
-
+        // Precision policy (ONESHOT_F32) must not alter collective size threshold
         setenv("TOSH_MGPU_ONESHOT_F32", "1", 1);
         ok &= !ggml_metal_oneshot_f16_active();
+        ok &= ggml_metal_peer_min_elems_for(4)        == 327680;
+        ok &= ggml_metal_peer_min_batch_for(4, false) == 128;
         unsetenv("TOSH_MGPU_ONESHOT_F32");
+
+        setenv("TOSH_MGPU_PEER_MIN_BATCH", "", 1);
+        setenv("TOSH_MGPU_PEER_MIN_ELEMS", "", 1);
+        setenv("TOSH_MGPU_ONESHOT_F16", "", 1);
+        ok &= ggml_metal_peer_min_elems_for(4)        == 327680;
+        ok &= ggml_metal_peer_min_batch_for(4, true)  == 128;
+        ok &= ggml_metal_peer_min_batch_cpy()         == 128;
+        ok &= ggml_metal_oneshot_f16_active()         == direct_oneshot_enabled;
+
         setenv("TOSH_MGPU_ONESHOT_F16", "0", 1);
         ok &= !ggml_metal_oneshot_f16_active();
         setenv("TOSH_MGPU_ONESHOT_F16", "1", 1);
         ok &= ggml_metal_oneshot_f16_active() == direct_oneshot_enabled;
 
+        // Backward-compatible row-count override disables element gate when PEER_MIN_ELEMS is unset
         setenv("TOSH_MGPU_PEER_MIN_BATCH", "256", 1);
-        ok &= ggml_metal_peer_min_batch_for(4, true) == 256;
-        ok &= ggml_metal_peer_min_batch_cpy()        == 256;
+        ok &= ggml_metal_peer_min_elems_for(4)        == -1;
+        ok &= ggml_metal_peer_min_batch_for(4, true)  == 256;
+        ok &= ggml_metal_peer_min_batch_cpy()         == 256;
         setenv("TOSH_MGPU_PEER_MIN_BATCH", "-5", 1);
-        ok &= ggml_metal_peer_min_batch_for(4, true) == 0;
-        ok &= ggml_metal_peer_min_batch_cpy()        == 0;
+        ok &= ggml_metal_peer_min_elems_for(4)        == -1;
+        ok &= ggml_metal_peer_min_batch_for(4, true)  == 0;
+        ok &= ggml_metal_peer_min_batch_cpy()         == 0;
+
+        // Explicit PEER_MIN_ELEMS takes precedence over PEER_MIN_BATCH
+        setenv("TOSH_MGPU_PEER_MIN_ELEMS", "262144", 1);
+        ok &= ggml_metal_peer_min_elems_for(4) == 262144;
+        ok &= ggml_metal_peer_min_elems_for(2) == 262144;
+        setenv("TOSH_MGPU_PEER_MIN_ELEMS", "-7", 1);
+        ok &= ggml_metal_peer_min_elems_for(4) == 0;
+
+        // Collective prefer_events predicate boundary checks across model widths
+        {
+            ggml_context * c = graph_ctx(16);
+            ggml_tensor * t_q4_128  = ggml_new_tensor_2d(c, GGML_TYPE_F32, 2048, 128); // 262144 < 327680
+            ggml_tensor * t_q38_64  = ggml_new_tensor_2d(c, GGML_TYPE_F32, 5120,  64); // 327680 >= 327680
+            ggml_tensor * t_nc_lat  = ggml_new_tensor_2d(c, GGML_TYPE_F32,  768, 256); // 196608 < 327680
+            ggml_tensor * t_nc_main = ggml_new_tensor_2d(c, GGML_TYPE_F32, 3072, 128); // 393216 >= 327680
+            ggml_tensor * t_1d_lo   = ggml_new_tensor_1d(c, GGML_TYPE_F32, 327676);
+            ggml_tensor * t_1d_hi   = ggml_new_tensor_1d(c, GGML_TYPE_F32, 327680);
+            ggml_tensor * t_tp2_31  = ggml_new_tensor_2d(c, GGML_TYPE_F32, 4096,  31);
+            ggml_tensor * t_tp2_32  = ggml_new_tensor_2d(c, GGML_TYPE_F32, 4096,  32);
+
+            ok &=  ggml_metal_collective_prefer_events(4, t_q4_128,  128, 327680);
+            ok &= !ggml_metal_collective_prefer_events(4, t_q38_64,  128, 327680);
+            ok &=  ggml_metal_collective_prefer_events(4, t_nc_lat,  128, 327680);
+            ok &= !ggml_metal_collective_prefer_events(4, t_nc_main, 128, 327680);
+            ok &=  ggml_metal_collective_prefer_events(4, t_1d_lo,   128, 327680);
+            ok &= !ggml_metal_collective_prefer_events(4, t_1d_hi,   128, 327680);
+            // Row-count override (peer_min_elems == -1)
+            ok &=  ggml_metal_collective_prefer_events(4, t_q38_64,  512, -1);
+            ok &= !ggml_metal_collective_prefer_events(4, t_nc_lat,  256, -1);
+            // TP2 stays row-based (32 rows)
+            ok &=  ggml_metal_collective_prefer_events(2, t_tp2_31,   32, -1);
+            ok &= !ggml_metal_collective_prefer_events(2, t_tp2_32,   32, -1);
+            ggml_free(c);
+        }
 
         if (old_pmb) { setenv("TOSH_MGPU_PEER_MIN_BATCH", saved_pmb.c_str(), 1); } else { unsetenv("TOSH_MGPU_PEER_MIN_BATCH"); }
+        if (old_pme) { setenv("TOSH_MGPU_PEER_MIN_ELEMS", saved_pme.c_str(), 1); } else { unsetenv("TOSH_MGPU_PEER_MIN_ELEMS"); }
         if (old_f32) { setenv("TOSH_MGPU_ONESHOT_F32",    saved_f32.c_str(), 1); } else { unsetenv("TOSH_MGPU_ONESHOT_F32"); }
         if (old_f16) { setenv("TOSH_MGPU_ONESHOT_F16",    saved_f16.c_str(), 1); } else { unsetenv("TOSH_MGPU_ONESHOT_F16"); }
 
-        std::printf("PEER_MIN_BATCH & oneshot F16 env policy checks: %s\n", ok ? "OK" : "FAIL");
+        std::printf("PEER_MIN_ELEMS/BATCH & oneshot F16 env policy checks: %s\n", ok ? "OK" : "FAIL");
         failures += ok ? 0 : 1;
+    }
+
+    // 6b. Direct ggml_metal_add_inplace_async pl_v4 (aligned 1D/2D + partial TG tail) & scalar fallback tests
+    {
+        ggml_backend_t b0 = ggml_backend_dev_init(gpus[0], nullptr);
+        ggml_metal_t mctx = (ggml_metal_t) b0->context;
+
+        struct add_case {
+            int64_t ne0;
+            int64_t ne1;
+            size_t  acc_ua; // extra float offset on acc (0 = aligned, 1 = offs%16==4)
+            size_t  add_ua; // extra float offset on add
+            const char * label;
+        };
+        const add_case cases[] = {
+            {      4,   1, 0, 0, "1D pl_v4 min ne=4"        },
+            {   1020,   1, 0, 0, "1D pl_v4 tail ne=1020"    },
+            {   1024,   1, 0, 0, "1D pl_v4 exact1TG ne=1024"},
+            {   1028,   1, 0, 0, "1D pl_v4 2TG ne=1028"     },
+            { 262144,   1, 0, 0, "1D pl_v4 large ne=262144" },
+            {   5120,  64, 0, 0, "2D pl_v4 5120x64"         },
+            {      6,   2, 0, 0, "2D pl_v4 odd-ne0 6x2"     },
+            {      6,   1, 0, 0, "1D scalar fallback ne=6"  },
+            {   1027,   1, 0, 0, "1D scalar fallback ne=1027"},
+            {    256,   1, 1, 0, "1D unaligned acc fallback" },
+            {    256,   1, 0, 1, "1D unaligned add fallback" },
+            {    256,   1, 2, 3, "1D unaligned both fallback"},
+        };
+
+        bool all_ok = true;
+        for (const auto & ac : cases) {
+            const size_t n_el = (size_t) (ac.ne0 * ac.ne1);
+            ggml_context * tc = graph_ctx(16);
+            ggml_tensor * b_acc = ggml_new_tensor_1d(tc, GGML_TYPE_F32, (int64_t) (n_el + ac.acc_ua));
+            ggml_tensor * b_add = ggml_new_tensor_1d(tc, GGML_TYPE_F32, (int64_t) (n_el + ac.add_ua));
+            ggml_tensor * t_acc = ac.acc_ua > 0
+                ? ggml_view_2d(tc, b_acc, ac.ne0, ac.ne1, (size_t) ac.ne0 * sizeof(float), ac.acc_ua * sizeof(float))
+                : ggml_new_tensor_2d(tc, GGML_TYPE_F32, ac.ne0, ac.ne1);
+            ggml_tensor * t_add = ac.add_ua > 0
+                ? ggml_view_2d(tc, b_add, ac.ne0, ac.ne1, (size_t) ac.ne0 * sizeof(float), ac.add_ua * sizeof(float))
+                : ggml_new_tensor_2d(tc, GGML_TYPE_F32, ac.ne0, ac.ne1);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(tc, b0);
+
+            std::vector<float> va(n_el), vb(n_el), got(n_el);
+            for (size_t k = 0; k < n_el; ++k) {
+                va[k] = 0.7f * std::sin(0.017f * (float) (k + 1));
+                vb[k] = 0.9f * std::cos(0.023f * (float) (k + 1));
+            }
+            ggml_backend_tensor_set(t_acc, va.data(), 0, n_el * sizeof(float));
+            ggml_backend_tensor_set(t_add, vb.data(), 0, n_el * sizeof(float));
+
+            const bool ran = ggml_metal_add_inplace_async(mctx, t_acc, t_add);
+            ggml_metal_synchronize(mctx);
+            ggml_backend_tensor_get(t_acc, got.data(), 0, n_el * sizeof(float));
+
+            float max_err = 0.0f;
+            bool finite = true;
+            for (size_t k = 0; k < n_el; ++k) {
+                if (!std::isfinite(got[k])) { finite = false; break; }
+                max_err = std::max(max_err, std::fabs(got[k] - (va[k] + vb[k])));
+            }
+            const bool ok = ran && finite && max_err <= 1e-6f;
+            std::printf("add_inplace[%s]: ran=%d max_err=%.6g: %s\n", ac.label, ran, max_err, ok ? "OK" : "FAIL");
+            all_ok &= ok;
+
+            ggml_backend_buffer_free(buf);
+            ggml_free(tc);
+        }
+
+        // Empty (0-element) no-op and non-contiguous rejection checks
+        {
+            ggml_context * tc = graph_ctx(16);
+            ggml_tensor * b0_base = ggml_new_tensor_2d(tc, GGML_TYPE_F32, 8, 4);
+            ggml_tensor * b1_base = ggml_new_tensor_2d(tc, GGML_TYPE_F32, 8, 4);
+            ggml_tensor * t_emp0  = ggml_view_2d(tc, b0_base, 4, 0, 4 * sizeof(float), 0);
+            ggml_tensor * t_emp1  = ggml_view_2d(tc, b1_base, 4, 0, 4 * sizeof(float), 0);
+            ggml_tensor * t_nc0   = ggml_view_2d(tc, b0_base, 4, 4, 8 * sizeof(float), 0);
+            ggml_tensor * t_nc1   = ggml_view_2d(tc, b1_base, 4, 4, 8 * sizeof(float), 0);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(tc, b0);
+
+            const bool emp_ok = ggml_metal_add_inplace_async(mctx, t_emp0, t_emp1);
+            ggml_metal_synchronize(mctx);
+            const bool nc_rej = !ggml_metal_add_inplace_supported(mctx, t_nc0, t_nc1) &&
+                                !ggml_metal_add_inplace_async(mctx, t_nc0, t_nc1);
+            std::printf("add_inplace[empty 4x0 + non-contig reject]: emp=%d nc_rej=%d: %s\n",
+                        emp_ok, nc_rej, (emp_ok && nc_rej) ? "OK" : "FAIL");
+            all_ok &= emp_ok && nc_rej;
+
+            ggml_backend_buffer_free(buf);
+            ggml_free(tc);
+        }
+        failures += all_ok ? 0 : 1;
+        ggml_backend_free(b0);
     }
 
     ggml_backend_free(cpu);

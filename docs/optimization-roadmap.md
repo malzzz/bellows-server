@@ -1,0 +1,140 @@
+# Bellows Future Optimization Roadmap (`MacPro7,1` / 4x Vega II Duo `gfx906`)
+
+Living forward-looking roadmap for `bellows-server` (`/opt/llama`), baseline `HEAD` `ae834a841` (2026-12-23). Captures prioritized engineering work, live hardware findings, upstream backport tracks, serving/placement design inputs for the Bellows Rust control plane, and explicitly rejected dead ends so future sessions do not re-investigate settled questions.
+
+Completed and measured work lives in [docs/optimization-matrix.md](optimization-matrix.md) and [README.md](../README.md).
+
+---
+
+## 1. Priority Queue (Immediate Engineering Backlog)
+
+### P0: Immediate Correctness & High-ROI Quick Wins (Exabit Audit + Live MacPro7,1 Verification)
+
+#### P0-1. [COMPLETED] Element/Byte-Based TP4 Collective Gate + Precision Decouple + Dead `PEER_FUSED` Cleanup (`C11a`)
+- **Status:** Completed and verified across `Qwen3.8-27B`, `MiMo-V2.6-Flash-MOPD`, `NemoChonk-Nano-95B`, and `Qwen4-35B-A3B` (see [docs/optimization-matrix.md](optimization-matrix.md) and [README.md](../README.md)).
+- **Implemented design:**
+  1. Replaced the TP4 (`n_backends > 2`) row-count collective gate (`512`) with `ggml_metal_peer_min_elems_for` / `ggml_metal_collective_prefer_events` defaulting to **`327,680` elements** (`1.25 MiB` F32 = `640 KiB` F16 wire; override via `TOSH_MGPU_PEER_MIN_ELEMS`, with backward-compatible `TOSH_MGPU_PEER_MIN_BATCH` override). Calibrated to `327,680` rather than `262,144` because real-model One-Shot `os_fb_res` + `hold_cb` fusion shifted the live crossover above `262,144` (`Qwen4 pp128` at `262,144` was `-10.5%` at `262K` and `0.0%` at `327,680`, while preserving `+15.9%..+56.9%` wins on `Qwen3.8-27B`, `+18.9%..+35.5%` on `MiMo-V2.6`, and `+11.3%..+32.0%` on `NemoChonk-95B`, plus `-75.0%` host PCIe bytes and `0% -> 66.7%` Infinity Fabric peer share on `Qwen3.8-27B pp256`).
+  2. Strictly decoupled `TOSH_MGPU_ONESHOT_F32` precision policy from collective size routing (`ggml_metal_peer_min_batch_for` ignores `oneshot_f16`; lossless F32 users running `TOSH_MGPU_ONESHOT_F32=1 TOSH_MGPU_STAGE_F16=0` can optionally set `TOSH_MGPU_PEER_MIN_ELEMS=131072`).
+  3. Removed ~514 lines of unreachable `TOSH_MGPU_PEER_FUSED` / `ggml_metal_exchange_reduce_peer*` dead code and unused `ggml_metal_xdev_link` peer-shadow fields.
+
+#### P0-2. [COMPLETED] Fix Stale MTP `pending_h` Cross-Request State Leak (`C11b`)
+- **Status:** Completed and verified via new `ctest` regression binary `tests/test-speculative-mtp.cpp` (`16/16` assertions across CPU + GPU 3: reused 5-tok slot, reused 1-tok slot after cold backoff with stashed `cold_rows`/`cold_h`, concurrent multi-slot mixed batch, multi-ubatch `pos 0..3 + 4..7` prefill, `set_state` checkpoint restore after cold backoff + 1-tok suffix, pure-KV partial-prefix reuse at `pos > 0` after cold backoff + stale `cold_rows`, and multi-head `chain_heads` `step35` `n_layer_nextn=2` 5-tok & 1-tok reused slots; mutation-verified) plus live `llama-server` TP4 MTP parity on `Qwen4-35B-A3B` (`-np 1 --no-cache-prompt` and `-np 2 --kv-unified` with both `cache_prompt: false` concurrent reuse and `cache_prompt: true` checkpoint restore + 1-tok suffix, matching text and `draft_n`/`draft_n_accepted` verbatim).
+- **Implemented fix:** In `common/speculative.cpp` (`common_speculative_impl_draft_mtp`), added `reset_backoff(seq_id)`: (1) in `process()` before `cold_flush` and `if (dev_rows)`, reset `pending_h`, `verify_h_rows`, `verify_row0`, `cold_rows`/`cold_h`, and backoff state whenever `pos[0] == 0`, and drop stale non-contiguous `cold_rows` whenever `pos[0] != cold_rows.back().pos + 1`; (2) in `set_state()`, reset `verify_h_rows`, `verify_row0`, `cold_rows`/`cold_h`, and backoff state; (3) in `begin()`, reset backoff state and flush valid deferred `cold_rows` via `cold_flush()` instead of dropping them.
+
+#### P0-3. Per-Model FP32 AllReduce Precision Policy for `LLM_ARCH_NEMOCHONK`
+- **Provenance:** NemoChonk TP4 qualification (`ae834a841`).
+- **Root cause:** Global `auto-f16` (`batch >= 4`) one-shot AllReduce truncates per-die F32 partials to `half4`, inflating NemoChonk 3-chunk `README.md` TP4 PPL (`18.4941` layer -> `18.5663` TP4) and causing `0.067..0.52` logprob drift on `TP3`, `MERGE_AR=0`, and uneven `-ts 1,2,3,4` TP4+MTP because `RELU_SQR` (up to `256.0`) + `HC=3` produce large cancelling partials. Setting `TOSH_MGPU_ONESHOT_F32=1` restores `18.5079` (`2.19 s/pass`, faster than `2.87 s/pass` default) and `128/128` verbatim uneven `-ts` MTP parity (`+ STAGE_F16=0` gives `18.4947`).
+- **Fix:** Add an opt-out per-model/per-tensor FP32 AllReduce hint for `LLM_ARCH_NEMOCHONK` without changing the global default for other TP4 models (naturally pairs with P0-1's precision/threshold decoupling).
+- **Scope / Risk:** Small, low risk.
+
+---
+
+### P1: Near-Term Kernel, Fusion & Telemetry Wins
+
+#### P1-1. Fuse Plain Residual `ADD + RMS_NORM + MUL` for `n_peers == 0` (`C11c`)
+- **Provenance:** Mined from `exabit-io/mx-llama.cpp` commits `9995b8c87` and `9db7cc748` (`+1.6%` decode on 64L Qwen3.8-27B).
+- **Locations:** `ggml/src/ggml-metal/ggml-metal-device.m:1491-1600`, `ggml/src/ggml-metal/ggml-metal-ops.cpp:10868-10925`.
+- **Rationale:** Bellows already fuses `peer_sum + ADD + RMS_NORM + MUL` for `n_peers in {1..3}`, but skips `n_peers == 0` (all single-die runs, all `-sm layer` runs, and every non-AR residual in TP4). Because `gfx906` invalidates L1 on every kernel dispatch and fetches kernargs from uncached host memory (`ISA-REVIEW-20260920.md`), eliminating 1-2 dispatches per layer matters at decode.
+- **Required guards (from `9db7cc748`):** Gate to `ggml_nrows(op) <= 64` (since a 2-pass kernel re-reads the residual sum from L2 at decode, which becomes an extra HBM pass at large prefill - or register-buffer up to `2 x float4` for `ne00 <= 8192` to eliminate the second read completely) and explicitly verify `self_src`/`res_src`/`op` are F32, contiguous, same-shape, and 16-byte offset aligned.
+- **Scope / Risk:** Small (~40 lines), low risk, reversible env toggle.
+
+#### P1-2. [COMPLETED] Vectorize `ggml_metal_add_inplace_into` via Existing `pl_v4` (`kernel_add_inp1_f32_4`) (`C11d`)
+- **Status:** Completed and verified in `ggml/src/ggml-metal/ggml-metal-context.m` (`ggml_metal_add_inplace_into`). Returns early on empty `n <= 0` tensors (flushing `cmd_buf_hold` when `cmd_buf_in == nil`, avoiding illegal 0-threadgroup dispatches) and uses `pl_v4` (`kernel_add_inp1_f32_4`) when `n % 4 == 0 && (uint64_t)(n / 4) <= UINT32_MAX - 255 && bid_acc.offs % 16 == 0 && bid_add.offs % 16 == 0`, with scalar `bin_one` fallback for unaligned or non-multiple-of-4 inputs (`13/13` unit cases in `test-metal-graph-optimize` Section 6b incl. odd-`ne0` 2D, empty `4x0`, and non-contiguous rejection + `891/891` `test-backend-allreduce` default & `TOSH_MGPU_PEER_MIN_ELEMS=0` PASS).
+- **Measured speedup (`test-backend-allreduce` 1D 64 MiB F32):** 2-die bridged `MTL2,MTL3` (`STAGE_F16=0 PMB=0`) `32,822 -> 3,430 us` (**`9.57x`**, `2.04 -> 19.56 GB/s`); 4-die TP4 Hier (`STAGE_F16=1`) `39,153 -> 9,786 us` (**`4.00x`**, `2.57 -> 10.29 GB/s` bus); 4-die TP4 Hier (`STAGE_F16=0`) `74,308 -> 15,402 us` (**`4.82x`**, `1.35 -> 6.54 GB/s` bus).
+
+#### P1-3. MacPro7,1 1228 W SMC Clock-Clamp Watchdog + Benchmark Discipline
+- **Provenance:** Mined from `exabit-io/llama.cpp-gfx906-tuning` (MacPro7,1 1228 W DC PSU/SMC clamp investigation + `tools/release/v110/sub-stats.py`) and verified live on macOS.
+- **Hardware risk:** On MacPro7,1 + 2x Vega II Duo, sustaining `> 1228 W` DC (`4x 200 W` GPUs + `> 150 W` Xeon W) latches a **chassis SMC hive-wide 1000 MHz clock clamp** ~20 s later that **persists across warm reboots until a cold power cycle**.
+- **macOS telemetry finding:** `ioreg -c AMDRadeonX5000_AMDVega20GraphicsAccelerator` `PerformanceStatistics` leaves `Core Clock(MHz)`, `Memory Clock(MHz)`, `Total Power(W)`, `Temperature(C)`, and `Fan Speed(%)` hardcoded at `0` even at `99%` GPU 3 load. Direct read-only IOKit `AppleSMC` works **without `sudo`** and returns live `PSTR`/`PDTR` (exact 1228 W chassis rail), `PG0R`/`PG2R` MPX watts, `TG0D/1D/3D` die temps, and `F0Ac/1Ac/2Ac` fan RPMs.
+- **Action items:**
+  1. Build a small passwordless `AppleSMC` telemetry helper (plus test whether `IOReport` exposes per-die `sclk` MHz without `sudo`) and log power/temps around long multi-die benchmarks.
+  2. Adopt Exabit's 3-cell acceptance gate (`multi-slot @ depth`, `1x long-ctx`, `MTP/DSpark verify @ depth`) + paired randomized block A/B statistics (`log-ratio` CIs) so verify-only compiler spills cannot slip past `pp`/`tg1` checks.
+  3. Prefer `F16` KV cache whenever VRAM permits (Exabit 7x7 sweep: `F16` KV beats `Q8_0` KV by `+18.8%..+39.2%` at depth; matches Bellows `MiMo-V2.6` `-12.5%` `Q8_0` KV delta).
+
+#### P1-4. Bellows Rust Control Plane: `2x TP2` vs `1x TP4` Serving & MILP Placement Blueprint
+- **Provenance:** Mined from `exabit-io/llama.cpp-gfx906-tuning` (`optimize/optimize.py`, `README.md` section 3) and verified live on macOS (`Qwen3.8-27B Q4_K_P`).
+- **Why macOS amplifies `2x TP2`:** Each bridged Duo pair (`MTL0,MTL1` and `MTL2,MTL3`) runs **100% over 32 GB/s Infinity Fabric with zero PCIe crossing**. Live `Qwen3.8-27B Q4_K_P` comparison:
+
+| Placement on MacPro7,1 | Per-Replica `pp512` (`-ub 256` / `512`) | Aggregate `pp512` (`-ub 512`) | Per-Stream `tg64` | Aggregate `tg64` | Cross-Duo PCIe |
+|---|---:|---:|---:|---:|---|
+| `4x DP1` (`MTL3` ref) | `178.0` | `712.0 t/s` | `25.63 t/s` | `102.5 t/s` (4 streams) | None |
+| `2x TP2` (`MTL2,3` + `MTL0,1`) | `207.3` / `276.7` | `553.5 t/s` (`+19.2%` vs TP4) | `33.49 t/s` (`-8.4%`) | `67.0 t/s` (`+83%` vs TP4) | None (100% IFL) |
+| `1x TP4` (default `pmb=512`) | `232.7` / `464.3` | `464.3 t/s` | `36.65 t/s` | `36.6 t/s` (1 stream) | Every AR |
+| `1x TP4` (`pmb=256` fix) | `359.5` / `464.3` | `464.3 t/s` | `36.51 t/s` | `36.5 t/s` (1 stream) | Phase 2 / decode |
+
+- **Design blueprint for Bellows Rust:**
+  1. Adopt Exabit's fast log-linear MILP over one-hot factor choices with linear per-die VRAM budget, explicit provenance tags (`measured`/`model`/`interpolated` with 3-6% modeled discounts), and KL quality floor (`--max-kl`).
+  2. Fix Exabit LP's blind spots: model head-of-line blocking explicitly (Exabit showed isolating a 128K prompt onto one TP2 pair lifts concurrent short-request decode **9x** from `0.9 -> 8.1 t/s`), and cap interactive slot concurrency around `-np 16` rather than over-recommending `-np 32`.
+  3. Run a matched macOS mixed-request `llama-server` benchmark (`1x TP4` vs `2x TP2` on `(0,1)`+`(2,3)` for `Qwen3.8-27B` and `NemoChonk-95B`, where 2x 128K TP2+MTP replicas already fit at `62.4 t/s` each) to fit real controller coefficients.
+
+---
+
+### P2: Major Kernel, Model-Specific & Prefill Tracks
+
+#### P2-1. `C7`: Prefill Tiled GEMM `BK=64` + Padded LDS (`S6`) & `TM=16` Coverage for 1-3 Bit / `Q5_0`
+- **Target architectures:** All campaign models (`Qwen4`, `Inkling-2`, `DeepSeek-V4.1`, `GLM-5.3`, `Hy4`, `MiniMax`, `Step-3.7`, `Nemotron`, `Muse-Glimmer`, `NemoChonk`, `MiMo-V2.6`).
+- **Why still high-value:** On `gfx906`, Metal lacks `dp4a` (`56.7 TOPS` Int8), capping Metal prefill MACs at `28.3 TFLOP/s` packed `half2` (`V_PK_FMA_F16`). Pushing our tiled prefill GEMMs (`mul_mm_w64.metal`) to `BK=64`, bank-padded LDS, and wider `TM=16` quant coverage (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q5_0`) closes the gap toward the 28.3 TFLOP/s `half2` hardware ceiling.
+- **Expected gain:** `+20% to +50%` `pp512` across dense and MoE models; must verify zero VGPR spills (`th_max` + timing sweep across `M=16..512`).
+
+#### P2-2. Model-Specific High-Leverage Follow-Ups
+| Model | Open Item | Expected Benefit / Context |
+|---|---|---|
+| **`Muse-Glimmer-1.5-30B`** | Reorder `wqkv_gate` adjacent to `build_qkv()` in `src/models/muse-glimmer.cpp` for 4-way `MUL_MAT_MULTI` (saving 52 `attn_inp` reads + launches/tok, analogous to C6 `Step-3.7`); benchmark `dflash-Muse-Glimmer-1.5-30B-Q4_K_M` (`1.75 GiB`). | Quick decode + speculative boost on 1-die and TP4. |
+| **`NemoChonk-Nano-95B`** | (1) Long-context `LIGHTNING_INDEXER` + `TOP_K` prefill (`~363 ms` = `43%` of `pp512@64K`); (2) `28` remaining `ffn_down_shexp` AllReduces (28 of 72 collectives/tok on TP4); (3) MTP adaptive backoff `T=K+1 <-> T=1` graph-rebuild latency (`~50-60 ms`/switch). | Biggest remaining bottlenecks after `ae834a841` (`1,195 t/s` `pp512`, `63.9 t/s` MTP2). |
+| **`MiMo-V2.6-Flash-MOPD`** | Benchmark `mtp-MiMo-V2.6-Flash-MOPD-Q8_0` and `dflash-Q8_0` drafters under TP4 (after P0-1 fixes `-ub 256` collective overhead). | Potential speculative decode boost above `48.7 t/s` TP4 AR. |
+| **`Hy4-Flash`** | Unskip and wire up native MTP block (currently `TENSOR_SKIP`). | Speculative acceleration for 220B TP4 (`29.5 t/s` AR). |
+| **`Qwen4-35B-A3B`** | Asynchronous PLE host gather overlap + small row-granular LRU cache (from Radiance audit: parallelism/overlap + small cache for code locality; do NOT port `O_DIRECT`). | Cuts cold/warm host PLE stall on 14.08 GB `Q5_0` table. |
+| **`Inkling-2-Small`** | Add `IQ2_XS` `v2` / `TM=16` coverage (part of `C7`). | Improves remaining `IQ2_XS` projections. |
+| **Verify-width occupancy & ISA check** | Disassemble Metal binary cache or run `64K-128K` long-context MTP verify timing sweeps (`K=1..5`) across `fa_dec_w64` `q2..q16` and `mul_mv_ext_w64` to verify zero scratch spills at verify widths (live `-lv 5` already confirmed flat `th_max=512` across `q8`/`q16`). | Guards against Exabit-style silent verify-only spills. |
+
+---
+
+### P3: Remaining Upstream `llama.cpp` Backport Tracks & Cross-Platform Verification
+
+| Track | Scope & PRs | Relevance & Notes |
+|---|---|---|
+| **`U5` (Server Resilience)** | Persistent disk prompt cache (`#32303`), shared prompt prefixes across active slots (`#32358`), KV cache preemption (`#33562`), Unix socket service mode (`#31489`), synchronous model unloading (`#34351`). | Directly supports multi-agent serving and the Bellows Rust control plane; reconcile `#32358` carefully with ToshLLM `save_busy_prefix()` and SWA/DeepSeek-V4.1 constraints. |
+| **`U6` (MoE Cache Audit)** | Audit upstream MoE cache (`#33473` borrow idle prefill compute buffer for decode expert cache, `#33963` in-graph expert lookup, `#34318` auto sizing, `#33130` looped-layer bank dedup) against `tosh-moe`. | Borrowing idle prefill scratch during decode is high-value on 32 GiB dies; note upstream `llama-moe-cache.cpp` currently throws on `-sm tensor` (layer-split only). |
+| **`U8` (Decision + CUDA/HIP Parity)** | `Clef-2` (`#34533`, `qwen4exp` + `clef` decision head) and selective CUDA/HIP performance backports & Metal equivalents. | Medium priority after P0/P1 and C7. |
+| **`B0` (`llama-pruned` branch)** | External Linux CUDA (`RTX 3090`/`4090`) and ROCm/HIP build/runtime verification before merging `llama-pruned` into `main`. | Checklist already prepared; macOS verification complete. |
+| **Linux Dual-Boot / Training Track** | Evaluate a separate Linux boot volume on MacPro7,1 using `exabit-io/resize-amdgpu-bars` (unlocks 4x 32 GiB BAR0s behind PLX PEX 8747 switches + 4-die XGMI ring) + Exabit `.deb` stack (`python3-torch-gfx906` 2.15.0, `gfx906-rccl-topology`). | Best path for **Burn/CubeCL/PyTorch local training** and 56.7 TOPS `dp4a` dense prefill; budget for Linux caveats (post-boot 2.4 GB/s link warmup, firmware hop-table override, KFD `svm_range_evict` 34-275 ms stalls on `munmap`/`madvise`). |
+
+---
+
+## 2. Verified Hardware Topology & `gfx906` Microarchitectural Reference
+
+### 2.1 MacPro7,1 macOS Metal / IOKit Topology (Measured Live)
+From `ioreg -r -l -w 0 -n GFX0` and `llama-cli --list-devices`:
+- **Two independent 2-die XGMI hives (`XGMI_HiveSize = 2`), NOT a 4-die ring under macOS:**
+  - Duo A (`MTL0`, `MTL1`): `XGMI_HiveID = 4647982285908506405`, `ATY,vram_base = 0x88_0000_0000 / 0x80_0000_0000`, `BAR0 = 256 MiB`, `ATY,InterGpu_MaxLinkRateGbps = 21`.
+  - Duo B (`MTL2`, `MTL3`): `XGMI_HiveID = 9354473006829883129`, `ATY,vram_base = 0x88_0000_0000 / 0x80_0000_0000`, `BAR0 = 256 MiB`, `ATY,InterGpu_MaxLinkRateGbps = 21`.
+- Because both Duos have identical MC VRAM base addresses and distinct Metal `peerGroupID`s, `newRemoteBufferViewForDevice:` cannot form cross-Duo links on macOS. Bellows' `2 x 2` hierarchical collective `(0,1) <-> (2,3)` matches macOS exactly.
+- Measured Metal AllReduce busbw: **`32.1-32.5 GB/s`** intra-Duo IFL (both hives symmetric), **`5.48 GB/s`** alg/bus (`~11 GB/s` bidirectional PCIe Gen3 x16) across all 4 cross-Duo pairs.
+
+### 2.2 Shared `gfx906` Silicon Laws (Apply Identically to Metal & ROCm)
+- **Peak MAC ceilings per die:** `14.2 TFLOP/s` FP32, `28.3 TFLOP/s` packed FP16 (`V_PK_FMA_F16` - Metal's ceiling), `56.7 TOPS` Int8 (`V_DOT4_I32_I8` / `dp4a` - ROCm only, no Metal intrinsic), no MFMA.
+- **L1 cache is invalidated at the start of every kernel dispatch**, and `gfx906` has **no kernarg preload** (kernargs read from uncached host memory) -> kernel fusion has disproportionate payoff at decode.
+- **VGPR sweet spot is `<= 64` VGPRs (4 waves/SIMD):** Do not starve registers below ~64 just to chase higher occupancy (Exabit lost 20-36% in MMVQ when halving VGPRs; 4-8 accumulator chains inside <= 64 VGPRs is optimal).
+- **HBM2 bandwidth (`880-892 GB/s`) is insensitive to sclk/power caps** down to the `999 MHz` DPM floor (~83-115 W/die), while prefill scales linearly with sclk.
+
+### 2.3 Where Bellows Already Leads Exabit (`mx-llama.cpp` `c782c317d`)
+Preserve these strengths when porting ideas:
+- **Decode & verify Flash Attention (`fa_dec_w64`):** Packs `BQ={2,4,8,16}` `(q_tok, gqa_head)` rows in LDS (already solves Exabit's #1 open S4 `GQA=6` 3x-KV-read bottleneck), adaptive split-KV up to 128, asymmetric `192/128`, `320/256`, `576/512`, native `bias_idxs`, and direct-`Q8_0` sparse decode FA.
+- **Frontier MoE & low-bit TP4:** Wave64 `v2` + `FM=4` + `TM=16` across 1-4 bit & `MXFP4`/`NVFP4` quants + TP4 across 10 frontier MoE/hybrid architectures (Exabit's MoE cache is layer-split only).
+- **GDN fusion with `rs_replay` active:** Bellows keeps producer/consumer folds ON during `rs_replay` MTP (Exabit `045f723e0` disables folds when `rs_replay` is active and defaults to 4x-RAM snapshots).
+- **Mamba2 SSD + architecture glue:** Fused `SSM_SCAN`, `HC3`/`iHC`/`DSV4_HC_MIX`/`RELU_CLAMP_SQR`/`ATTN_RES_MIX_NORM`/`KV_NORM_STORE`/`DENSE_GATE_UP_ACT`, and `DeepSeek-V4.1` TP4 + U3 prefill pruning.
+- **Verified unaffected by Exabit bug fixes:** `ggml-backend-meta.cpp:3468-3476` already guards `same_lanes` (`773721de3`), `argsort.metal:487-505` uses native 64-lane `TOPK_MOE` (`9d62cc602`), and `mul_mv_ext` is already capped at `ne11 <= 8` (`f43d7c274`).
+
+---
+
+## 3. Explicitly Rejected / Deferred Ideas (Do Not Re-Chase)
+
+| Idea | Source | Verified Reason to Reject / Defer |
+|---|---|---|
+| Raise GDN `l2q`/`l2k` fusion cap from `T <= 8` to `T <= 63` | Exabit `7f996f2fd` comparison | `ggml-metal-ops.cpp:4680` has `min_t = 256` (`H >= 24`) / `512`; multi-slot decode (`-np 12..16`) is `T=1, B=12..16` and ALREADY fires `l2q`/`l2k`. At `T=9..63`, `gated_delta_net.metal` recomputes L2 norm redundantly across `32x-128x` threadgroups/head inside the `t` loop, hurting performance. Keep `T <= 8` (only test `<= 16` if benchmarking DFlash-16 verify). |
+| Shader-driven peer collectives at small-batch decode | Radiance / Exabit XGMI study | Rejected by both Bellows (`~600 us/16 KiB`) and Exabit XGMI report section 7; live 2D sweep confirms One-Shot F16 wins by `+33%` at `pp16` and `+15%` at `pp32`. |
+| Port HIP `dp4a` / `Q8_1` activation quant / inline GCN DPP asm / `MMVQ_MAX_BATCH_SIZE=16` | Exabit `mx-llama.cpp` | Metal lacks `dp4a` and inline GCN asm; Exabit themselves reverted `MMVQ_MAX_BATCH_SIZE 16 -> 8` (`f43d7c274`). |
+| Replace `rs_replay` with snapshot ring or adopt `FP8` KV for speed | Exabit `mx-llama.cpp` | Snapshot ring costs 4x recurrent RAM; `FP8` KV halves decode throughput on `gfx906`. |
+| KDA chunk-64 WY (`G=128`) & Radiance 2-kernel GDN (`A7`) | C5 campaign | Implemented, tested (`103/103` PASS), and reverted: `1.19x-2.73x` slower (KDA WY without WMMA) and `1.06x-2.06x` slower (`A7` vs upgraded 3-kernel chunk-64). |
+| Unfused MoE `gate_up + act` without interleaved weight repacking | C6 campaign | Implemented, tested (`58/58` PASS), and dropped: `-0.3%..-2.7%` due to 4096B L1/HBM2 row-buffer aliasing on `gfx906`. |
+| Cold PLE `O_DIRECT` I/O port or FP8/MXFP4 conversion of existing GGUFs | Radiance audit | Cold macOS tests proved queue-depth parallelism + small cache beat `O_DIRECT`; target GGUFs already run native `Q4_K`/`Q6_K`/`IQ4_NL`/`NVFP4`/`MXFP4`. |

@@ -2614,17 +2614,35 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return ok;
     }
 
+    void reset_backoff(llama_seq_id seq_id) {
+        if ((int) acc_ewma.size() == (int) n_seq) {
+            acc_ewma[seq_id]     = 1.0f;
+            n_last_draft[seq_id] = 0;
+            steps_cold[seq_id]   = 0;
+            probe_gap[seq_id]    = probe_base;
+        }
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        reset_backoff(seq_id);
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
+            cold_rows[seq_id].clear();
+            cold_h[seq_id].clear();
             return;
         }
 
-        cold_rows[seq_id].clear();
-        cold_h[seq_id].clear();
+        if (!cold_rows[seq_id].empty()) {
+            if (!is_mem_shared && !chain_heads) {
+                cold_flush(seq_id);
+            } else {
+                cold_rows[seq_id].clear();
+                cold_h[seq_id].clear();
+            }
+        }
 
         if (use_lookup) {
             auto & sd = sfx[seq_id];
@@ -2680,6 +2698,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+
+        // A reused slot starting a fresh request at pos 0 has no prior hidden state; reset
+        // pending_h, stale cold stash, and backoff state before flushing or building the batch.
+        // Drop any non-contiguous cold stash when KV moved/rewound (e.g. partial prefix reuse).
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (i_batch_beg[seq_id] < 0) {
+                continue;
+            }
+            const llama_pos pos0 = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+            if (pos0 == 0) {
+                std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+                verify_h_rows[seq_id] = 0;
+                verify_row0[seq_id]   = -1;
+                cold_rows[seq_id].clear();
+                cold_h[seq_id].clear();
+                reset_backoff(seq_id);
+            } else if (!cold_rows[seq_id].empty() && pos0 != cold_rows[seq_id].back().pos + 1) {
+                cold_rows[seq_id].clear();
+                cold_h[seq_id].clear();
+            }
+        }
 
         const bool can_defer = !is_mem_shared && !chain_heads;
 
@@ -3150,6 +3189,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (data.size() != row_bytes) {
             return;
         }
+        verify_h_rows[seq_id] = 0;
+        verify_row0[seq_id]   = -1;
+        cold_rows[seq_id].clear();
+        cold_h[seq_id].clear();
+        reset_backoff(seq_id);
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
     }
 };

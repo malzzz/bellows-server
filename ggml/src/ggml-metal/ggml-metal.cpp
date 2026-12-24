@@ -666,13 +666,13 @@ static void ggml_backend_metal_read_batch_end(ggml_backend_t backend) {
 #endif
 
 static bool ggml_backend_metal_exchange_reduce(ggml_backend_t backend_self, ggml_backend_t backend_peer,
-                                               ggml_tensor * t_self, ggml_tensor * t_peer,
+                                               ggml_tensor * t_self,
                                                ggml_tensor * tmp_self, uint64_t seq, bool allow_fb_res,
-                                               int64_t peer_min_batch) {
+                                               bool prefer_events) {
     ggml_metal_t ctx_self = (ggml_metal_t) backend_self->context;
     ggml_metal_t ctx_peer = (ggml_metal_t) backend_peer->context;
 
-    return ggml_metal_exchange_reduce(ctx_self, ctx_peer, t_self, t_peer, tmp_self, seq, allow_fb_res, peer_min_batch);
+    return ggml_metal_exchange_reduce(ctx_self, ctx_peer, t_self, tmp_self, seq, allow_fb_res, prefer_events);
 }
 
 static bool ggml_backend_metal_cpy_xdev_async(ggml_backend_t backend_src, ggml_backend_t backend_dst,
@@ -1169,6 +1169,7 @@ struct ggml_backend_metal_comm_context {
     bool                                peer_enabled = true;
     int                                 stage_f16_env = -1;
     int64_t                             peer_min_batch = 32;
+    int64_t                             peer_min_elems = -1;
     uint64_t                            seq_round = 0;
     size_t                              leaders[2] = {};
     size_t                              followers[2] = {};
@@ -1277,6 +1278,7 @@ static void * ggml_backend_metal_comm_init(ggml_backend_t * backends, size_t n_b
     const char * stage_env = getenv("TOSH_MGPU_STAGE_F16");
     comm_ctx->stage_f16_env = (stage_env && stage_env[0] != '\0') ? (stage_env[0] == '1' ? 1 : 0) : -1;
     comm_ctx->peer_min_batch = ggml_metal_peer_min_batch_for(n_backends, ggml_metal_oneshot_f16_active());
+    comm_ctx->peer_min_elems = ggml_metal_peer_min_elems_for(n_backends);
     if (peer_enabled && (hierarchical == nullptr || hierarchical[0] != '0')) {
         comm_ctx->hierarchical = ggml_backend_metal_comm_hierarchical_init(comm_ctx);
         if (comm_ctx->hierarchical) {
@@ -1365,7 +1367,8 @@ static void ggml_backend_metal_comm_prepare_allreduce(void * comm_ctx_v, ggml_te
         }
         ctxs[i] = (ggml_metal_t) comm_ctx->backends[i]->context;
     }
-    ggml_metal_prepare_oneshot_pub(comm_ctx->os_ring, ctxs, tensors, n_backends, comm_ctx->peer_min_batch);
+    ggml_metal_prepare_oneshot_pub(comm_ctx->os_ring, ctxs, tensors, n_backends,
+                                   comm_ctx->peer_min_batch, comm_ctx->peer_min_elems);
 }
 
 static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_tensor ** tensors) {
@@ -1461,9 +1464,9 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
     }
 
     // The peer copy has the higher bandwidth and the event hand-off the lower fixed cost, so
-    // the batch decides: peer wins the prefill, events the decode.
-    const int64_t batch = tensors[0]->ne[0] > 0 ? ne / tensors[0]->ne[0] : 1;
-    const bool prefer_events = batch < comm_ctx->peer_min_batch;
+    // payload size decides: peer/hierarchical wins prefill, events/oneshot win decode.
+    const bool prefer_events = ggml_metal_collective_prefer_events(
+        n_backends, tensors[0], comm_ctx->peer_min_batch, comm_ctx->peer_min_elems);
 
     // TOSH_MGPU_STAGE_F16=1: carry partials across the bridge/PCIe as f16 and fold them in
     // with an upcast add. Default on for bridged 2-die and hierarchical 4-die prefill;
@@ -1673,8 +1676,8 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
                 const size_t peer = comm_ctx->leaders[j ^ 1];
                 ggml_tensor * tmp_ex = stage_f16 ? &tmp_f16[self] : &tmp[self];
                 if (!ggml_backend_metal_exchange_reduce(comm_ctx->backends[self], comm_ctx->backends[peer],
-                                                        tensors[self], nullptr, tmp_ex, seq_round, false,
-                                                        comm_ctx->peer_min_batch)) {
+                                                        tensors[self], tmp_ex, seq_round, false,
+                                                        false)) {
                     GGML_ABORT("%s: hierarchical leader exchange failed after local reduction\n", __func__);
                 }
             }
@@ -1746,13 +1749,6 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
             for (size_t j = 0; j < 2*offset_max; j++) {
                 view_tmp(j, step);
             }
-            // Only the tensor-to-tensor variant needs the partner's tensor, and it is the one
-            // that would thrash its view cache when a step's partner changes between rounds,
-            // so it is handed the partner for a pair and nothing otherwise. The default path
-            // publishes into an inbox instead and engages at any device count: on four dies it
-            // takes the two intra-card links and leaves the cross-card ones to the staged path,
-            // which is what a two-card TensorMesh row already relies on.
-            const bool pair = 2*offset_max == 2;
             // links and their staging blocks are created lazily; two threads racing through
             // exchange_reduce on the same pair would both try to create the shared link, so
             // materialize and reserve every directed pair of this round serially first
@@ -1776,7 +1772,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
 
             // TOSH_MGPU_COMM_PARALLEL=1 fans the round's exchanges out on GCD threads.
             // Default off: measured worse at both device counts (TP2 41 vs 57, TP4 36.5 vs
-            // 38.0, with ±9 t/s variance) - the per-card encodes are too short to pay for
+            // 38.0, with +/-9 t/s variance) - the per-card encodes are too short to pay for
             // the thread handoff, and concurrent event encoding on peer-group devices shows
             // driver contention. Kept because the failure mode is a clue for later work.
             static int comm_parallel = -1;
@@ -1785,7 +1781,6 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
                 comm_parallel = s_cp ? atoi(s_cp) : 0;
             }
             const bool last_round = offset == 1 && n_backends == 2*offset_max;
-            const int64_t pmb = comm_ctx->peer_min_batch;
 #ifdef __APPLE__
             if (comm_parallel) {
                 // C++ blocks capture by value, so hand the block only pointers and scalars,
@@ -1799,8 +1794,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
                     }
                     const size_t j = flip ? (2*offset_max - 1 - jj) : jj;
                     if (!ggml_backend_metal_exchange_reduce(comm_ctx->backends[j], comm_ctx->backends[j ^ offset],
-                                                            tensors[j], pair ? tensors[j ^ offset] : nullptr,
-                                                            &tmp_data[j], seq_round, last_round, pmb)) {
+                                                            tensors[j], &tmp_data[j], seq_round, last_round, true)) {
                         p_failed->store(true, std::memory_order_relaxed);
                     }
                 });
@@ -1810,8 +1804,7 @@ static bool ggml_backend_metal_comm_allreduce_tensor(void * comm_ctx_v, ggml_ten
             for (size_t jj = 0; jj < 2*offset_max && ok; jj++) {
                 const size_t j = flip ? (2*offset_max - 1 - jj) : jj;
                 ok = ggml_backend_metal_exchange_reduce(comm_ctx->backends[j], comm_ctx->backends[j ^ offset],
-                                                        tensors[j], pair ? tensors[j ^ offset] : nullptr,
-                                                        &tmp[j], seq_round, last_round, pmb);
+                                                        tensors[j], &tmp[j], seq_round, last_round, true);
             }
             if (ok) {
                 reduced = true;

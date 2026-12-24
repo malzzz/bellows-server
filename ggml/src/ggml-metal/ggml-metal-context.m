@@ -272,17 +272,6 @@ struct ggml_metal {
         id<MTLBuffer>        wrap_src, wrap_dst;
         // Retaining the source keeps its cached remote view valid.
         id<MTLBuffer>        peer_src, peer_view;
-        // The collective caches its own view: it orders on seq_x, and an invalidation that
-        // waited on the copy path's seq would let go of a view a queued exchange still reads.
-        id<MTLBuffer>        peer_x_src, peer_x_view;
-        // The partial this card publishes for its partner to read. Keeping it apart from the
-        // tensor is what lets the add overwrite the tensor without waiting for the peer.
-        // Two of them, alternating by round: with one, publishing round n has to wait for the
-        // peer to finish reading round n-1, and that wait serialises the two cards every round.
-        id<MTLBuffer>        shadow[2];
-        id<MTLBuffer>        peer_x_view2[2];
-        size_t               shadow_cap;
-        int                  peer_x_ok; // -1 unknown, 0 ineligible, 1 eligible
         id<MTLSharedEvent>   ev_ready, ev_done;
         id<MTLSharedEvent>   ev_x_ready, ev_x_done;
         uint64_t             seq;
@@ -295,7 +284,6 @@ struct ggml_metal {
         // gets by touching each link only every other round.
         uint64_t             x_slot[2];
         bool                 peer_logged;
-        bool                 peer_x_logged;
     } xlinks[4];
     int n_xlinks;
 
@@ -889,9 +877,7 @@ static bool ggml_metal_bp_satisfied(void) {
     return v == 1;
 }
 
-static int64_t ggml_metal_peer_min_batch(void);
-
-static bool ggml_metal_tp2_fused_boundary_ex(int64_t batch, int64_t pmb) {
+static bool ggml_metal_tp2_fused_boundary(bool prefer_events) {
     static int v = -2;
     if (v == -2) {
         const char * s = TOSH_ENV("TOSH_MGPU_TP2_FUSED_BOUNDARY");
@@ -900,7 +886,7 @@ static bool ggml_metal_tp2_fused_boundary_ex(int64_t batch, int64_t pmb) {
     if (v >= 0) {
         return v == 1;
     }
-    return batch < pmb;
+    return prefer_events;
 }
 
 static bool ggml_metal_wait_satisfied(void) {
@@ -1361,12 +1347,6 @@ void ggml_metal_free(ggml_metal_t ctx) {
         [ctx->xlinks[i].wrap_dst release];
         [ctx->xlinks[i].peer_view release];
         [ctx->xlinks[i].peer_src release];
-        [ctx->xlinks[i].peer_x_view release];
-        [ctx->xlinks[i].peer_x_src release];
-        for (int k = 0; k < 2; k++) {
-            [ctx->xlinks[i].shadow[k] release];
-            [ctx->xlinks[i].peer_x_view2[k] release];
-        }
         [ctx->xlinks[i].ev_ready release];
         [ctx->xlinks[i].ev_done release];
         [ctx->xlinks[i].ev_x_ready release];
@@ -2213,8 +2193,7 @@ static struct ggml_metal_xdev_link * ggml_metal_xdev_link_get(
             return NULL;
         }
         link = &ctx_dst->xlinks[ctx_dst->n_xlinks++];
-        link->src_dev  = ctx_src->dev;
-        link->peer_x_ok = -1;
+        link->src_dev = ctx_src->dev;
         id<MTLDevice> dev_src = ggml_metal_device_get_obj(ctx_src->dev);
         id<MTLDevice> dev_dst = ggml_metal_device_get_obj(ctx_dst->dev);
         link->ev_ready = [dev_src newSharedEvent];
@@ -2750,44 +2729,17 @@ static bool ggml_metal_add_inplace_into(ggml_metal_t ctx, id<MTLCommandBuffer> c
     struct ggml_metal_buffer_id bid_acc = ggml_metal_get_buffer_id(acc);
     struct ggml_metal_buffer_id bid_add = ggml_metal_get_buffer_id(add);
 
-    struct ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline_bin_one(ctx->lib, GGML_OP_ADD);
-
-    ggml_metal_kargs_bin args = {
-        /*.ne00 =*/ (int32_t) acc->ne[0],
-        /*.ne01 =*/ (int32_t) acc->ne[1],
-        /*.ne02 =*/ (int32_t) acc->ne[2],
-        /*.ne03 =*/ (int32_t) acc->ne[3],
-        /*.nb00 =*/ acc->nb[0],
-        /*.nb01 =*/ acc->nb[1],
-        /*.nb02 =*/ acc->nb[2],
-        /*.nb03 =*/ acc->nb[3],
-        /*.ne10 =*/ (int32_t) add->ne[0],
-        /*.ne11 =*/ (int32_t) add->ne[1],
-        /*.ne12 =*/ (int32_t) add->ne[2],
-        /*.ne13 =*/ (int32_t) add->ne[3],
-        /*.nb10 =*/ add->nb[0],
-        /*.nb11 =*/ add->nb[1],
-        /*.nb12 =*/ add->nb[2],
-        /*.nb13 =*/ add->nb[3],
-        /*.ne0  =*/ (int32_t) acc->ne[0],
-        /*.ne1  =*/ (int32_t) acc->ne[1],
-        /*.ne2  =*/ (int32_t) acc->ne[2],
-        /*.ne3  =*/ (int32_t) acc->ne[3],
-        /*.nb0  =*/ acc->nb[0],
-        /*.nb1  =*/ acc->nb[1],
-        /*.nb2  =*/ acc->nb[2],
-        /*.nb3  =*/ acc->nb[3],
-        /*.offs =*/ 0,
-        /*.o1   =*/ { bid_add.offs },
-    };
-
-    // the kernel adds the fused offsets to the src1 base itself
-    bid_add.offs = 0;
-
-    if (pipeline.c4) {
-        args.ne00 /= 4;
-        args.ne10 /= 4;
-        args.ne0  /= 4;
+    const int64_t n = ggml_nelements(acc);
+    if (n <= 0) {
+        if (cmd_buf_in == nil) {
+            ggml_metal_cmd_buf_hold_flush(ctx);
+        }
+        return true;
+    }
+    struct ggml_metal_pipeline_with_params pl_v4 = { 0 };
+    if (n % 4 == 0 && (uint64_t) (n / 4) <= UINT32_MAX - 255 &&
+        bid_acc.offs % 16 == 0 && bid_add.offs % 16 == 0) {
+        pl_v4 = ggml_metal_device_pipeline_add_inplace(ctx->dev, 1, false);
     }
 
     @autoreleasepool {
@@ -2795,23 +2747,72 @@ static bool ggml_metal_add_inplace_into(ggml_metal_t ctx, id<MTLCommandBuffer> c
 
         ggml_metal_encoder_t enc = ggml_metal_encoder_init((ggml_metal_cmd_buf_t) cmd_buf, false);
 
-        ggml_metal_encoder_set_pipeline(enc, pipeline);
-        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-        ggml_metal_encoder_set_buffer  (enc, bid_acc, 1);
-        ggml_metal_encoder_set_buffer  (enc, bid_add, 2);
-        ggml_metal_encoder_set_buffer  (enc, bid_acc, 3);
-
-        if (pipeline.cnt) {
-            ggml_metal_encoder_dispatch_threadgroups(enc, args.ne0, (int) ggml_nrows(acc), 1, 1, 1, 1);
+        if (pl_v4.pipeline != NULL) {
+            uint32_t n4 = (uint32_t) (n / 4);
+            ggml_metal_encoder_set_pipeline(enc, pl_v4);
+            ggml_metal_encoder_set_buffer  (enc, bid_acc, 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_add, 1);
+            ggml_metal_encoder_set_bytes   (enc, &n4, sizeof(n4), 2);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (int) ((n4 + 255u) / 256u), 1, 1, 256, 1, 1);
         } else {
-            const int nth_max = MIN(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+            struct ggml_metal_pipeline_with_params pipeline = ggml_metal_library_get_pipeline_bin_one(ctx->lib, GGML_OP_ADD);
 
-            int nth = 1;
-            while (2*nth < args.ne0 && nth < nth_max) {
-                nth *= 2;
+            ggml_metal_kargs_bin args = {
+                /*.ne00 =*/ (int32_t) acc->ne[0],
+                /*.ne01 =*/ (int32_t) acc->ne[1],
+                /*.ne02 =*/ (int32_t) acc->ne[2],
+                /*.ne03 =*/ (int32_t) acc->ne[3],
+                /*.nb00 =*/ acc->nb[0],
+                /*.nb01 =*/ acc->nb[1],
+                /*.nb02 =*/ acc->nb[2],
+                /*.nb03 =*/ acc->nb[3],
+                /*.ne10 =*/ (int32_t) add->ne[0],
+                /*.ne11 =*/ (int32_t) add->ne[1],
+                /*.ne12 =*/ (int32_t) add->ne[2],
+                /*.ne13 =*/ (int32_t) add->ne[3],
+                /*.nb10 =*/ add->nb[0],
+                /*.nb11 =*/ add->nb[1],
+                /*.nb12 =*/ add->nb[2],
+                /*.nb13 =*/ add->nb[3],
+                /*.ne0  =*/ (int32_t) acc->ne[0],
+                /*.ne1  =*/ (int32_t) acc->ne[1],
+                /*.ne2  =*/ (int32_t) acc->ne[2],
+                /*.ne3  =*/ (int32_t) acc->ne[3],
+                /*.nb0  =*/ acc->nb[0],
+                /*.nb1  =*/ acc->nb[1],
+                /*.nb2  =*/ acc->nb[2],
+                /*.nb3  =*/ acc->nb[3],
+                /*.offs =*/ 0,
+                /*.o1   =*/ { bid_add.offs },
+            };
+
+            // the kernel adds the fused offsets to the src1 base itself
+            bid_add.offs = 0;
+
+            if (pipeline.c4) {
+                args.ne00 /= 4;
+                args.ne10 /= 4;
+                args.ne0  /= 4;
             }
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, args.ne01, args.ne02, args.ne03, nth, 1, 1);
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_acc, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_add, 2);
+            ggml_metal_encoder_set_buffer  (enc, bid_acc, 3);
+
+            if (pipeline.cnt) {
+                ggml_metal_encoder_dispatch_threadgroups(enc, args.ne0, (int) ggml_nrows(acc), 1, 1, 1, 1);
+            } else {
+                const int nth_max = MIN(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+
+                int nth = 1;
+                while (2*nth < args.ne0 && nth < nth_max) {
+                    nth *= 2;
+                }
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, args.ne01, args.ne02, args.ne03, nth, 1, 1);
+            }
         }
 
         ggml_metal_encoder_end_encoding(enc);
@@ -3610,15 +3611,40 @@ bool ggml_metal_oneshot_f16_active(void) {
 }
 
 int64_t ggml_metal_peer_min_batch_for(size_t n_backends, bool oneshot_f16) {
+    GGML_UNUSED(oneshot_f16);
     const char * s = getenv("TOSH_MGPU_PEER_MIN_BATCH");
     if (s != NULL && s[0] != '\0') {
         const int64_t v = atoll(s);
         return v < 0 ? 0 : v;
     }
-    if (n_backends > 2) {
-        return oneshot_f16 ? 512 : 128;
+    return n_backends > 2 ? 128 : 32;
+}
+
+int64_t ggml_metal_peer_min_elems_for(size_t n_backends) {
+    const char * se = getenv("TOSH_MGPU_PEER_MIN_ELEMS");
+    if (se != NULL && se[0] != '\0') {
+        const int64_t v = atoll(se);
+        return v < 0 ? 0 : v;
     }
-    return 32;
+    const char * sb = getenv("TOSH_MGPU_PEER_MIN_BATCH");
+    if (sb != NULL && sb[0] != '\0') {
+        return -1; // explicit row-count override active
+    }
+    if (n_backends > 2) {
+        // 327680 F32 elements = 1.25 MiB tensor (640 KiB F16 wire partial): calibrated across
+        // Qwen3.8-27B (5120), MiMo-V2.6 (4096), NemoChonk (3072/768), and Qwen4 (2048) on TP4.
+        return 327680;
+    }
+    return -1;
+}
+
+bool ggml_metal_collective_prefer_events(size_t n_backends, const struct ggml_tensor * t,
+                                         int64_t peer_min_batch, int64_t peer_min_elems) {
+    GGML_UNUSED(n_backends);
+    if (peer_min_elems >= 0) {
+        return t != NULL ? ggml_nelements(t) < peer_min_elems : true;
+    }
+    return tosh_batch_of(t) < peer_min_batch;
 }
 
 int64_t ggml_metal_peer_min_batch_cpy(void) {
@@ -3639,9 +3665,9 @@ static int64_t ggml_metal_peer_min_batch(void) {
 // it only pays together with the merge that makes the next subgraph continue the held buffer,
 // and then only when the batch is small. A token of one row crosses 72 times and each crossing
 // carries its own pair of command buffers, so halving them is worth ~3% of decode; a prompt
-// amortises the submissions over the whole batch and loses ~2% instead, hence the batch gate.
-// TOSH_MGPU_HOLD=1 forces it on, =0 off, unset follows the batch.
-static bool ggml_metal_collective_hold_batch_ex(int64_t batch, int64_t pmb) {
+// amortises the submissions over the whole batch and loses ~2% instead, hence the gate.
+// TOSH_MGPU_HOLD=1 forces it on, =0 off, unset follows prefer_events.
+static bool ggml_metal_collective_hold(bool prefer_events) {
     static int v = -2;
     if (v == -2) {
         const char * s = TOSH_ENV("TOSH_MGPU_HOLD");
@@ -3650,515 +3676,11 @@ static bool ggml_metal_collective_hold_batch_ex(int64_t batch, int64_t pmb) {
     if (v >= 0) {
         return v == 1;
     }
-    return batch < pmb;
+    return prefer_events;
 }
 
 static bool ggml_metal_collective_hold_batch(int64_t batch) {
-    return ggml_metal_collective_hold_batch_ex(batch, ggml_metal_peer_min_batch());
-}
-
-// Two cards of one Metal peer group can read each other's VRAM, so the collective has no
-// reason to bounce its partials through a host block. Decided once per link.
-static bool ggml_metal_tp2_peer_eligible(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
-                                         struct ggml_metal_xdev_link * link) {
-#if TARGET_OS_OSX
-    if (link->peer_x_ok >= 0) {
-        return link->peer_x_ok == 1;
-    }
-
-    static int use_peer = -1;
-    static int explicit_peer = 0;
-    if (use_peer < 0) {
-        const char * v = TOSH_ENV("TOSH_MGPU_PEER");
-        explicit_peer = (v && v[0] == '1') ? 1 : 0;
-        use_peer = (v && v[0] == '0') ? 0 : 1;
-    }
-
-    link->peer_x_ok = 0;
-
-    if (use_peer && @available(macOS 10.15, *)) {
-        id<MTLDevice> dev_self = ggml_metal_device_get_obj(ctx_self->dev);
-        id<MTLDevice> dev_peer = ggml_metal_device_get_obj(ctx_peer->dev);
-        const bool same_dev = dev_self == dev_peer && ggml_metal_peer_self();
-        const uint64_t group = dev_peer.peerGroupID;
-
-        if (same_dev || (group != 0 && group == dev_self.peerGroupID)) {
-            link->peer_x_ok = 1;
-        }
-
-        if (!link->peer_x_logged && (link->peer_x_ok || explicit_peer)) {
-            link->peer_x_logged = true;
-            fprintf(stderr, link->peer_x_ok
-                        ? "ggml_metal: TP2 peer-direct allreduce enabled for %s <-> %s (peer group %llu)\n"
-                        : "ggml_metal: TP2 peer-direct unavailable, using staged allreduce (%s <-> %s, peer group %llu)\n",
-                    dev_self.name.UTF8String, dev_peer.name.UTF8String, (unsigned long long) group);
-        }
-    }
-
-    return link->peer_x_ok == 1;
-#else
-    GGML_UNUSED(ctx_self);
-    GGML_UNUSED(ctx_peer);
-    link->peer_x_ok = 0;
-    return false;
-#endif
-}
-
-// A view of the peer's buffer, valid on this card. Rebuilt only when the peer hands over a
-// different MTLBuffer, and never while an exchange that reads the old one is still queued.
-static id<MTLBuffer> ggml_metal_tp2_peer_view(ggml_metal_t ctx_self, struct ggml_metal_xdev_link * link,
-                                              id<MTLBuffer> metal_peer, id<MTLDevice> dev_self,
-                                              bool same_dev) {
-#if TARGET_OS_OSX
-    if (link->peer_x_src == metal_peer && link->peer_x_view != nil) {
-        if (tosh_mgpu_trace()) {
-            atomic_fetch_add(&g_tr_rv_hit, 1);
-        }
-        return link->peer_x_view;
-    }
-
-    if (link->peer_x_view != nil && link->seq_x > 0) {
-        ggml_metal_flush_all_held(ctx_self);
-        if (![link->ev_x_done waitUntilSignaledValue:link->seq_x timeoutMS:10000]) {
-            return nil;
-        }
-    }
-
-    [link->peer_x_view release];
-    [link->peer_x_src  release];
-    link->peer_x_view = same_dev ? [metal_peer retain]
-                                 : [metal_peer newRemoteBufferViewForDevice:dev_self];
-    link->peer_x_src  = link->peer_x_view != nil ? [metal_peer retain] : nil;
-
-    if (link->peer_x_view != nil && tosh_mgpu_trace()) {
-        atomic_fetch_add(&g_tr_rv_new, 1);
-    }
-
-    return link->peer_x_view;
-#else
-    GGML_UNUSED(ctx_self); GGML_UNUSED(link); GGML_UNUSED(metal_peer); GGML_UNUSED(dev_self); GGML_UNUSED(same_dev);
-    return nil;
-#endif
-}
-
-// Each card keeps one buffer holding the partial it publishes. It is stable across rounds, so
-// the remote view of it is built once, and the partner reading it never touches the tensor the
-// add is about to rewrite: the exchange needs no wait for the peer to finish reading.
-static bool ggml_metal_xdev_shadow_reserve(ggml_metal_t ctx_owner, struct ggml_metal_xdev_link * link,
-                                           size_t size) {
-    if (link->shadow_cap >= size && link->shadow[0] != nil && link->shadow[1] != nil) {
-        return true;
-    }
-
-    // resizing frees pages a queued exchange may still be reading through a remote view
-    if (link->seq_x > 0) {
-        ggml_metal_flush_all_held(ctx_owner);
-        if (![link->ev_x_done waitUntilSignaledValue:link->seq_x timeoutMS:10000]) {
-            return false;
-        }
-    }
-
-    id<MTLDevice> dev = ggml_metal_device_get_obj(ctx_owner->dev);
-    link->shadow_cap = MAX(size, (size_t) 1*1024*1024);
-
-    for (int k = 0; k < 2; k++) {
-        [link->shadow[k] release];
-        [link->peer_x_view2[k] release];
-        link->peer_x_view2[k] = nil;
-        link->shadow[k] = [dev newBufferWithLength:link->shadow_cap options:MTLResourceStorageModePrivate];
-        if (link->shadow[k] == nil) {
-            link->shadow_cap = 0;
-            return false;
-        }
-    }
-
-    return true;
-}
-
-// One view per inbox, built once: the inboxes are stable for the life of the link.
-static id<MTLBuffer> ggml_metal_tp2_inbox_view(struct ggml_metal_xdev_link * link, int slot,
-                                               id<MTLDevice> dev_self, bool same_dev) {
-#if TARGET_OS_OSX
-    if (link->peer_x_view2[slot] != nil) {
-        if (tosh_mgpu_trace()) {
-            atomic_fetch_add(&g_tr_rv_hit, 1);
-        }
-        return link->peer_x_view2[slot];
-    }
-
-    link->peer_x_view2[slot] = same_dev ? [link->shadow[slot] retain]
-                                        : [link->shadow[slot] newRemoteBufferViewForDevice:dev_self];
-    if (link->peer_x_view2[slot] != nil && tosh_mgpu_trace()) {
-        atomic_fetch_add(&g_tr_rv_new, 1);
-    }
-
-    return link->peer_x_view2[slot];
-#else
-    GGML_UNUSED(link); GGML_UNUSED(slot); GGML_UNUSED(dev_self); GGML_UNUSED(same_dev);
-    return nil;
-#endif
-}
-
-// The fused peer path. One local copy to publish, then an add that reads the partner's copy
-// straight out of its VRAM:
-//
-//   wait   done(out)@prev     the peer has read what I published last round
-//   blit   t_self -> shadow   local VRAM, so the tensor is free from here on
-//   signal ready(out)         my partial is published
-//   wait   ready(in)          the peer's is
-//   add    t_self += remote(peer shadow)
-//   signal done(in)           I have read it
-//
-// No host block, no temporary, and no round trip waiting on the peer's reader.
-static bool ggml_metal_exchange_reduce_peer_fused(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
-                                                  struct ggml_metal_xdev_link * link_out,
-                                                  struct ggml_metal_xdev_link * link_in,
-                                                  struct ggml_tensor * t_self,
-                                                  struct ggml_tensor * tmp_self,
-                                                  bool via_blit, uint64_t seq, int64_t pmb) {
-#if TARGET_OS_OSX
-    if (!ggml_metal_tp2_peer_eligible(ctx_self, ctx_peer, link_out)) {
-        return false;
-    }
-
-    struct ggml_metal_buffer_id bid_self = ggml_metal_get_buffer_id(t_self);
-    if (bid_self.metal == nil) {
-        return false;
-    }
-
-    const size_t size = ggml_nbytes(t_self);
-    id<MTLBuffer> metal_self = (id<MTLBuffer>) bid_self.metal;
-    if (bid_self.offs > metal_self.length || size > metal_self.length - bid_self.offs) {
-        return false;
-    }
-
-    // both shadows, because the card encoded first would otherwise find the partner's missing
-    if (!ggml_metal_xdev_shadow_reserve(ctx_self, link_out, size) ||
-        !ggml_metal_xdev_shadow_reserve(ctx_peer, link_in,  size)) {
-        return false;
-    }
-
-    id<MTLDevice> dev_self = ggml_metal_device_get_obj(ctx_self->dev);
-    id<MTLDevice> dev_peer = ggml_metal_device_get_obj(ctx_peer->dev);
-    const bool same_dev = dev_self == dev_peer && ggml_metal_peer_self();
-
-    const int slot = (int) (seq & 1);
-
-    id<MTLBuffer> view = ggml_metal_tp2_inbox_view(link_in, slot, dev_self, same_dev);
-    if (view == nil) {
-        return false;
-    }
-
-    link_out->seq_x = seq;
-
-    @autoreleasepool {
-        id<MTLCommandBuffer> cmd_buf = ggml_metal_cmd_buf_continue(ctx_self);
-
-        // the peer read this slot two rounds ago, so by now it is long done and the wait does
-        // not stall; with a single inbox the same guard names seq-1 and serialises the pair
-        if (seq > 2 && !ggml_metal_collective_nowait()) {
-            if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_waits, 1);
-            [cmd_buf encodeWaitForEvent:link_out->ev_x_done value:seq - 2];
-        }
-
-        id<MTLBlitCommandEncoder> enc = [cmd_buf blitCommandEncoder];
-        [enc copyFromBuffer:metal_self sourceOffset:bid_self.offs
-                   toBuffer:link_out->shadow[slot] destinationOffset:0 size:size];
-        [enc endEncoding];
-
-        if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
-        [cmd_buf encodeSignalEvent:link_out->ev_x_ready value:seq];
-        if (!ggml_metal_collective_nowait()) {
-        if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_waits, 1);
-        [cmd_buf encodeWaitForEvent:link_in->ev_x_ready value:seq];
-        }
-
-        bool ok;
-        if (via_blit) {
-            // the same transport read by the blit engine instead of the add's threads, which
-            // is the one thing that differs between this and the fused variant
-            struct ggml_metal_buffer_id bid_tmp = ggml_metal_get_buffer_id(tmp_self);
-            id<MTLBlitCommandEncoder> enc_in = [cmd_buf blitCommandEncoder];
-            [enc_in copyFromBuffer:view sourceOffset:0
-                          toBuffer:bid_tmp.metal destinationOffset:bid_tmp.offs size:size];
-            [enc_in endEncoding];
-            ok = ggml_metal_add_inplace_into(ctx_self, cmd_buf, t_self, tmp_self);
-        } else {
-            ok = ggml_metal_add_inplace_buffer(ctx_self, cmd_buf, t_self, view, 0);
-        }
-
-        if (!ok) {
-            // the buffer already carries the publish and the signal, so it has to go out
-            if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
-        [cmd_buf encodeSignalEvent:link_in->ev_x_done value:seq];
-            tosh_trace_cmd_buf(cmd_buf);
-            ggml_metal_cmd_buf_end(ctx_self, cmd_buf, false);
-            return false;
-        }
-
-        if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
-        [cmd_buf encodeSignalEvent:link_in->ev_x_done value:seq];
-
-        tosh_trace_cmd_buf(cmd_buf);
-        tosh_trace_exchange_pair(cmd_buf, seq, ctx_self, ctx_peer);
-        ggml_metal_cmd_buf_end(ctx_self, cmd_buf, ggml_metal_collective_hold_batch_ex(tosh_batch_of(t_self), pmb));
-    }
-
-    if (tosh_mgpu_trace()) {
-        atomic_fetch_add(&g_tr_reduce, 1);
-        atomic_fetch_add(&g_tr_bytes_peer, size);
-    }
-
-    return true;
-#else
-    GGML_UNUSED(ctx_self); GGML_UNUSED(ctx_peer); GGML_UNUSED(link_out);
-    GGML_UNUSED(link_in); GGML_UNUSED(t_self); GGML_UNUSED(tmp_self);
-    GGML_UNUSED(via_blit); GGML_UNUSED(seq); GGML_UNUSED(pmb);
-    return false;
-#endif
-}
-
-// Copy a tensor into a plain buffer laid out the same way. Used to publish this card's
-// partial into the partner's inbox, which is a remote view: the blit engine refuses one as a
-// destination, a compute kernel does not.
-static bool ggml_metal_cpy_to_buffer(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf,
-                                     const struct ggml_tensor * src, id<MTLBuffer> dst, size_t dst_offs) {
-    struct ggml_metal_pipeline_with_params pipeline =
-        ggml_metal_library_get_pipeline_cpy(ctx->lib, src->type, src->type, false);
-    if (pipeline.pipeline == NULL) {
-        return false;
-    }
-
-    struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(src);
-    struct ggml_metal_buffer_id bid_dst = { .metal = dst, .offs = dst_offs };
-
-    ggml_metal_kargs_cpy args = {
-        /*.nk0  =*/ src->ne[0],
-        /*.ne00 =*/ src->ne[0],
-        /*.ne01 =*/ src->ne[1],
-        /*.ne02 =*/ src->ne[2],
-        /*.ne03 =*/ src->ne[3],
-        /*.nb00 =*/ src->nb[0],
-        /*.nb01 =*/ src->nb[1],
-        /*.nb02 =*/ src->nb[2],
-        /*.nb03 =*/ src->nb[3],
-        /*.ne0  =*/ src->ne[0],
-        /*.ne1  =*/ src->ne[1],
-        /*.ne2  =*/ src->ne[2],
-        /*.ne3  =*/ src->ne[3],
-        /*.nb0  =*/ src->nb[0],
-        /*.nb1  =*/ src->nb[1],
-        /*.nb2  =*/ src->nb[2],
-        /*.nb3  =*/ src->nb[3],
-    };
-
-    ggml_metal_encoder_t enc = ggml_metal_encoder_init((ggml_metal_cmd_buf_t) cmd_buf, false);
-
-    ggml_metal_encoder_set_pipeline(enc, pipeline);
-    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, bid_src, 1);
-    ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
-
-    const int nth = MIN((int64_t) ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), src->ne[0]);
-
-    ggml_metal_encoder_dispatch_threadgroups(enc, args.ne01, args.ne02, args.ne03, nth, 1, 1);
-
-    ggml_metal_encoder_end_encoding(enc);
-    ggml_metal_encoder_free(enc);
-
-    return true;
-}
-
-// The push. A fabric read stalls on latency; a fabric write is posted and the card carries on.
-// The blit engine will not write through a remote view ("RemoteView supports read-only
-// operation and cannot be used as Destination"), but a compute kernel will, so the publish is
-// a cpy kernel and every read the add makes is local.
-//
-//   wait   done(out)@prev     the peer has consumed what I pushed last round
-//   cpy    t_self -> remote(peer's inbox)
-//   signal ready(out)         it has landed
-//   wait   ready(in)          the peer's push has landed in mine
-//   add    t_self += my inbox (local)
-//   signal done(in)           consumed
-static bool ggml_metal_exchange_reduce_peer_push(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
-                                                 struct ggml_metal_xdev_link * link_out,
-                                                 struct ggml_metal_xdev_link * link_in,
-                                                 struct ggml_tensor * t_self,
-                                                 uint64_t seq, int64_t pmb) {
-#if TARGET_OS_OSX
-    if (!ggml_metal_tp2_peer_eligible(ctx_self, ctx_peer, link_out)) {
-        return false;
-    }
-
-    struct ggml_metal_buffer_id bid_self = ggml_metal_get_buffer_id(t_self);
-    if (bid_self.metal == nil) {
-        return false;
-    }
-
-    const size_t size = ggml_nbytes(t_self);
-
-    // both kernels resolved up front: a half-encoded buffer would have to be submitted, and the
-    // caller would then reduce the same tensor a second time through the staged path
-    if (ggml_metal_library_get_pipeline_cpy(ctx_self->lib, t_self->type, t_self->type, false).pipeline == NULL ||
-        ggml_metal_library_get_pipeline_bin_one(ctx_self->lib, GGML_OP_ADD).pipeline == NULL) {
-        return false;
-    }
-
-    // an inbox on each card, owned by the card that reads it
-    if (!ggml_metal_xdev_shadow_reserve(ctx_peer, link_out, size) ||
-        !ggml_metal_xdev_shadow_reserve(ctx_self, link_in,  size)) {
-        return false;
-    }
-
-    id<MTLDevice> dev_self = ggml_metal_device_get_obj(ctx_self->dev);
-    id<MTLDevice> dev_peer = ggml_metal_device_get_obj(ctx_peer->dev);
-    const bool same_dev = dev_self == dev_peer && ggml_metal_peer_self();
-
-    const int slot = (int) (seq & 1);
-
-    id<MTLBuffer> view = ggml_metal_tp2_inbox_view(link_out, slot, dev_self, same_dev);
-    if (view == nil) {
-        return false;
-    }
-
-    link_out->seq_x = seq;
-
-    @autoreleasepool {
-        id<MTLCommandBuffer> cmd_buf = ggml_metal_cmd_buf_continue(ctx_self);
-
-        if (seq > 2 && !ggml_metal_collective_nowait()) {
-            if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_waits, 1);
-            [cmd_buf encodeWaitForEvent:link_out->ev_x_done value:seq - 2];
-        }
-
-        ggml_metal_cpy_to_buffer(ctx_self, cmd_buf, t_self, view, 0);
-
-        if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
-        [cmd_buf encodeSignalEvent:link_out->ev_x_ready value:seq];
-        if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_waits, 1);
-        [cmd_buf encodeWaitForEvent:link_in->ev_x_ready value:seq];
-
-        ggml_metal_add_inplace_buffer(ctx_self, cmd_buf, t_self, link_in->shadow[slot], 0);
-
-        if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
-        [cmd_buf encodeSignalEvent:link_in->ev_x_done value:seq];
-        tosh_trace_cmd_buf(cmd_buf);
-        tosh_trace_exchange_pair(cmd_buf, seq, ctx_self, ctx_peer);
-        ggml_metal_cmd_buf_end(ctx_self, cmd_buf, ggml_metal_collective_hold_batch_ex(tosh_batch_of(t_self), pmb));
-    }
-
-    if (tosh_mgpu_trace()) {
-        atomic_fetch_add(&g_tr_reduce, 1);
-        atomic_fetch_add(&g_tr_bytes_peer, size);
-    }
-
-    return true;
-#else
-    GGML_UNUSED(ctx_self); GGML_UNUSED(ctx_peer); GGML_UNUSED(link_out);
-    GGML_UNUSED(link_in); GGML_UNUSED(t_self); GGML_UNUSED(seq); GGML_UNUSED(pmb);
-    return false;
-#endif
-}
-
-// The peer-direct half of the exchange. Nothing is encoded until every check has passed, so a
-// refusal here costs the caller only the staged path it would have taken anyway.
-//
-//   signal ready(out)          my partial is final, the peer may read it
-//   wait   ready(in)           the peer's partial is final
-//   blit   remote(t_peer) -> tmp        one crossing, GPU to GPU
-//   signal done(in)            I have read the peer
-//   wait   done(out)           the peer has read me, so the add may overwrite my partial
-//   add    t_self += tmp
-//
-// That last wait is the whole write-after-read hazard: without it the add rewrites the very
-// bytes the other card is still pulling across the fabric.
-static bool ggml_metal_exchange_reduce_peer(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
-                                            struct ggml_metal_xdev_link * link_out,
-                                            struct ggml_metal_xdev_link * link_in,
-                                            struct ggml_tensor * t_self,
-                                            struct ggml_tensor * t_peer,
-                                            struct ggml_tensor * tmp_self,
-                                            uint64_t seq, int64_t pmb) {
-#if TARGET_OS_OSX
-    if (t_peer == NULL) {
-        return false;
-    }
-    if (!ggml_metal_tp2_peer_eligible(ctx_self, ctx_peer, link_out)) {
-        return false;
-    }
-
-    struct ggml_metal_buffer_id bid_self = ggml_metal_get_buffer_id(t_self);
-    struct ggml_metal_buffer_id bid_peer = ggml_metal_get_buffer_id(t_peer);
-    struct ggml_metal_buffer_id bid_tmp  = ggml_metal_get_buffer_id(tmp_self);
-    if (bid_self.metal == nil || bid_peer.metal == nil || bid_tmp.metal == nil) {
-        return false;
-    }
-
-    const size_t size = ggml_nbytes(t_self);
-    if (ggml_nbytes(t_peer) != size) {
-        return false;
-    }
-
-    id<MTLBuffer> metal_peer = (id<MTLBuffer>) bid_peer.metal;
-    id<MTLBuffer> metal_tmp  = (id<MTLBuffer>) bid_tmp.metal;
-    if (bid_peer.offs > metal_peer.length || size > metal_peer.length - bid_peer.offs ||
-        bid_tmp.offs  > metal_tmp.length  || size > metal_tmp.length  - bid_tmp.offs) {
-        return false;
-    }
-
-    if (!ggml_metal_add_inplace_supported(ctx_self, t_self, tmp_self)) {
-        return false;
-    }
-
-    id<MTLDevice> dev_self = ggml_metal_device_get_obj(ctx_self->dev);
-    id<MTLDevice> dev_peer = ggml_metal_device_get_obj(ctx_peer->dev);
-    const bool same_dev = dev_self == dev_peer && ggml_metal_peer_self();
-
-    // the view lives on the link the peer's data travels in on, which is the one the wait
-    // below names, so the two cannot get out of step
-    id<MTLBuffer> view = ggml_metal_tp2_peer_view(ctx_self, link_in, metal_peer, dev_self, same_dev);
-    if (view == nil) {
-        return false;
-    }
-
-    link_out->seq_x = seq;
-
-    @autoreleasepool {
-        id<MTLCommandBuffer> cmd_buf = ggml_metal_cmd_buf_continue(ctx_self);
-
-        if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
-        [cmd_buf encodeSignalEvent:link_out->ev_x_ready value:seq];
-        if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_waits, 1);
-        [cmd_buf encodeWaitForEvent:link_in->ev_x_ready value:seq];
-
-        id<MTLBlitCommandEncoder> enc = [cmd_buf blitCommandEncoder];
-        [enc copyFromBuffer:view sourceOffset:bid_peer.offs
-                   toBuffer:metal_tmp destinationOffset:bid_tmp.offs size:size];
-        [enc endEncoding];
-
-        if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_signals, 1);
-        [cmd_buf encodeSignalEvent:link_in->ev_x_done value:seq];
-        if (tosh_mgpu_trace()) atomic_fetch_add(&g_tr_waits, 1);
-        [cmd_buf encodeWaitForEvent:link_out->ev_x_done value:seq];
-
-        ggml_metal_add_inplace_into(ctx_self, cmd_buf, t_self, tmp_self);
-
-        tosh_trace_cmd_buf(cmd_buf);
-        tosh_trace_exchange_pair(cmd_buf, seq, ctx_self, ctx_peer);
-        ggml_metal_cmd_buf_end(ctx_self, cmd_buf, ggml_metal_collective_hold_batch_ex(tosh_batch_of(t_self), pmb));
-    }
-
-    if (tosh_mgpu_trace()) {
-        atomic_fetch_add(&g_tr_reduce, 1);
-        atomic_fetch_add(&g_tr_bytes_peer, size);
-    }
-
-    return true;
-#else
-    GGML_UNUSED(ctx_self); GGML_UNUSED(ctx_peer); GGML_UNUSED(link_out); GGML_UNUSED(link_in);
-    GGML_UNUSED(t_self); GGML_UNUSED(t_peer); GGML_UNUSED(tmp_self); GGML_UNUSED(seq); GGML_UNUSED(pmb);
-    return false;
-#endif
+    return ggml_metal_collective_hold(batch < ggml_metal_peer_min_batch());
 }
 
 // TOSH_MGPU_ONESHOT=1 engages the one-shot round for decode batches. Default off: at n=4 the
@@ -4224,6 +3746,7 @@ struct ggml_metal_os_ring {
     uint64_t            round;       // monotonic round (1, 2, ...); slot = round & 1
     int                 f16_mode;    // 0 = force f32, 1 = force f16, -1 = auto (f16 when batch >= 4)
     int64_t             peer_min_batch;
+    int64_t             peer_min_elems;
 };
 
 void ggml_metal_os_ring_free(struct ggml_metal_os_ring * ring) {
@@ -4318,7 +3841,8 @@ void ggml_metal_flush_held_encoders(ggml_metal_t * ctxs, size_t n) {
 }
 
 void ggml_metal_prepare_oneshot_pub(struct ggml_metal_os_ring * ring, ggml_metal_t * ctxs,
-                                    struct ggml_tensor ** tensors, size_t n, int64_t peer_min_batch) {
+                                    struct ggml_tensor ** tensors, size_t n,
+                                    int64_t peer_min_batch, int64_t peer_min_elems) {
 #if TARGET_OS_OSX
     if (ctxs == NULL || n == 0) {
         return;
@@ -4340,10 +3864,12 @@ void ggml_metal_prepare_oneshot_pub(struct ggml_metal_os_ring * ring, ggml_metal
     if (ne <= 0 || ne % 4 != 0 || size == 0) {
         return;
     }
-    const int64_t batch = tosh_batch_of(t0);
-    if (batch >= peer_min_batch || !ggml_metal_collective_hold_batch_ex(batch, ring->peer_min_batch)) {
+    const bool prefer_events = ggml_metal_collective_prefer_events(n, t0, peer_min_batch, peer_min_elems);
+    const bool ring_small    = ggml_metal_collective_prefer_events(n, t0, ring->peer_min_batch, ring->peer_min_elems);
+    if (!prefer_events || !ggml_metal_collective_hold(ring_small)) {
         return;
     }
+    const int64_t batch = tosh_batch_of(t0);
     const bool use_f16 = (ring->f16_mode == 1 || (ring->f16_mode < 0 && batch >= 4));
     const size_t slot_bytes = use_f16 ? (size / 2) : size;
     const size_t need = 2 * ((slot_bytes + 15) & ~(size_t) 15);
@@ -4372,7 +3898,8 @@ void ggml_metal_prepare_oneshot_pub(struct ggml_metal_os_ring * ring, ggml_metal
         ctxs[i]->hold_enc_for_pub = true;
     }
 #else
-    GGML_UNUSED(ring); GGML_UNUSED(ctxs); GGML_UNUSED(tensors); GGML_UNUSED(n); GGML_UNUSED(peer_min_batch);
+    GGML_UNUSED(ring); GGML_UNUSED(ctxs); GGML_UNUSED(tensors); GGML_UNUSED(n);
+    GGML_UNUSED(peer_min_batch); GGML_UNUSED(peer_min_elems);
 #endif
 }
 
@@ -4400,6 +3927,7 @@ bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_meta
         ring->n = n;
         ring->f16_mode = ggml_metal_oneshot_f16_env_mode();
         ring->peer_min_batch = ggml_metal_peer_min_batch_for(n, ring->f16_mode != 0);
+        ring->peer_min_elems = ggml_metal_peer_min_elems_for(n);
         for (size_t i = 0; i < n; ++i) {
             ring->devs[i] = ctxs[i]->dev;
             id<MTLDevice> dev_i = ggml_metal_device_get_obj(ctxs[i]->dev);
@@ -4555,7 +4083,8 @@ bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_meta
     const bool fb_res_on      = ggml_metal_fb_residual();
     const bool use_defer_wait = ggml_metal_os_defer_wait();
     const bool nowait         = ggml_metal_collective_nowait() || ggml_metal_wait_satisfied();
-    const bool hold_cb        = ggml_metal_collective_hold_batch_ex(batch, ring->peer_min_batch);
+    const bool small_batch    = ggml_metal_collective_prefer_events(n, tensors[0], ring->peer_min_batch, ring->peer_min_elems);
+    const bool hold_cb        = ggml_metal_collective_hold(small_batch);
     const bool ctime_on       = ggml_metal_ctime();
     const bool cbar           = ggml_metal_ctime_barrier();
     const int  fbatch         = ggml_metal_fuse_batch();
@@ -4654,8 +4183,8 @@ bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_meta
             [cmd_buf encodeSignalEvent:ring->ev_ready[i] value:r];
 
             struct ggml_metal_fb_residual_state * st = p_sts[i];
-            const bool os_fb_res = cts == nil && all_vec4 && st != NULL && st->state == 0 &&
-                                   ggml_nrows(t_self) < ring->peer_min_batch && hold_cb;
+            const bool os_fb_res = cts == nil && distinct_devs && all_vec4 && st != NULL && st->state == 0 &&
+                                   small_batch && hold_cb;
             const bool defer_w = os_fb_res && use_defer_wait;
 
             if (!defer_w) {
@@ -4811,9 +4340,9 @@ bool ggml_metal_xdev_prepare(ggml_metal_t ctx_self, ggml_metal_t ctx_peer, size_
 }
 
 bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
-                                struct ggml_tensor * t_self, struct ggml_tensor * t_peer,
+                                struct ggml_tensor * t_self,
                                 struct ggml_tensor * tmp_self, uint64_t seq, bool allow_fb_res,
-                                int64_t peer_min_batch) {
+                                bool prefer_events) {
     ggml_metal_fb_residual_flush(ctx_self, nil);
     struct ggml_metal_xdev_link * link_out = ggml_metal_xdev_link_get(ctx_self, ctx_peer);
     struct ggml_metal_xdev_link * link_in  = ggml_metal_xdev_link_get(ctx_peer, ctx_self);
@@ -4827,43 +4356,7 @@ bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
         tosh_decode_snapshot(t_self->ne[0] > 0 ? ggml_nelements(t_self)/t_self->ne[0] : 1, 0);
     }
 
-    // 0 the tensor-to-tensor peer path, 1 the add pulls the partner across the fabric,
-    // 2 a blit pulls it into a local temporary, 3 push into the partner and add locally.
-    // 1 is the default: on the Vega II Duo 3 ties it on prefill and is a shade behind on
-    // decode, and it costs a second kernel.
-    static int fused = -1;
-    if (fused < 0) {
-        const char * v = TOSH_ENV("TOSH_MGPU_PEER_FUSED");
-        fused = v == NULL ? 1 : atoi(v);
-    }
-
     const bool x_f16 = tmp_self->type == GGML_TYPE_F16;
-    const int64_t pmb = peer_min_batch >= 0 ? peer_min_batch : ggml_metal_peer_min_batch();
-
-    // One row per crossing is the shape the fabric is worst at: the crossing is latency, not
-    // bytes, and the shared host block wins. Same threshold the copy path uses. Below it the
-    // peer attempt is skipped, not failed: failing here would drop the whole allreduce to the
-    // meta layer's generic butterfly, which is far slower than the staged path below.
-    const int64_t batch = t_self->ne[0] > 0 ? ggml_nelements(t_self)/t_self->ne[0] : 1;
-    const bool try_peer = !x_f16 && batch >= pmb;
-
-    if (try_peer) {
-        if (fused == 3 && ggml_metal_exchange_reduce_peer_push(ctx_self, ctx_peer, link_out, link_in,
-                                                               t_self, seq, pmb)) {
-            return true;
-        }
-
-        if (fused > 0 && fused < 3 &&
-            ggml_metal_exchange_reduce_peer_fused(ctx_self, ctx_peer, link_out, link_in,
-                                                  t_self, tmp_self, fused == 2, seq, pmb)) {
-            return true;
-        }
-
-        if (fused == 0 && ggml_metal_exchange_reduce_peer(ctx_self, ctx_peer, link_out, link_in,
-                                                          t_self, t_peer, tmp_self, seq, pmb)) {
-            return true;
-        }
-    }
 
     struct ggml_metal_buffer_id bid_self = ggml_metal_get_buffer_id(t_self);
     struct ggml_metal_buffer_id bid_tmp  = ggml_metal_get_buffer_id(tmp_self);
@@ -4893,7 +4386,7 @@ bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
 
     // The add reads the shared block in place of a temporary: same element type, same shape,
     // contiguous, and the block is a page-aligned host allocation at least this long.
-    const bool fused_bnd = !x_f16 && ggml_metal_tp2_fused_boundary_ex(batch, pmb) && !ggml_metal_ctime() &&
+    const bool fused_bnd = !x_f16 && ggml_metal_tp2_fused_boundary(prefer_events) && !ggml_metal_ctime() &&
                            link_in->wrap_dst != nil &&
                            [link_in->wrap_dst length] >= size &&
                            t_self->type == GGML_TYPE_F32 &&
@@ -4911,7 +4404,7 @@ bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
     // the staged exchange writes offset 0, which is the one-shot's even slot, and a prefill
     // payload can span the odd one too. both slot trackers have to know a publish landed here
     const bool fb_res = allow_fb_res && fused_bnd && ggml_metal_fb_residual() &&
-                        ggml_nrows(t_self) < pmb &&
+                        prefer_events &&
                         2*size <= [link_out->wrap_src length] && 2*size <= [link_in->wrap_dst length];
     const int    res_slot = (int) (seq & 1);
     const size_t res_off  = fb_res && res_slot ? (([link_out->wrap_src length]/2) & ~(size_t) 15) : 0;
@@ -5070,7 +4563,7 @@ bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
 
         tosh_trace_cmd_buf(cmd_buf);
         tosh_trace_exchange_pair(cmd_buf, seq, ctx_self, ctx_peer);
-        ggml_metal_cmd_buf_end(ctx_self, cmd_buf, ggml_metal_collective_hold_batch_ex(tosh_batch_of(t_self), pmb));
+        ggml_metal_cmd_buf_end(ctx_self, cmd_buf, ggml_metal_collective_hold(prefer_events));
     }
 
     if (tosh_mgpu_trace()) {

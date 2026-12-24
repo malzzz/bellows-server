@@ -48,23 +48,27 @@ bool ggml_metal_f16_stage_supported(ggml_metal_t ctx, const struct ggml_tensor *
 bool ggml_metal_cvt_f32_f16        (ggml_metal_t ctx, const struct ggml_tensor * src, struct ggml_tensor * dst);
 bool ggml_metal_add_inplace_f16_src(ggml_metal_t ctx, struct ggml_tensor * acc, const struct ggml_tensor * add);
 
-// One command buffer per card per butterfly step: both copies and the add together.
-// t_peer lets a peer-connected pair read the partner's partial straight out of its VRAM;
-// pass NULL and the exchange always stages through the shared host block.
+// One command buffer per card per butterfly step: both copies and the add together,
+// staged through the shared host block.
 // If tmp_self has type F16, the staged exchange transports partials across the host block in F16.
 bool ggml_metal_exchange_reduce(ggml_metal_t ctx_self, ggml_metal_t ctx_peer,
-                                struct ggml_tensor * t_self, struct ggml_tensor * t_peer,
+                                struct ggml_tensor * t_self,
                                 struct ggml_tensor * tmp_self, uint64_t seq, bool allow_fb_res,
-                                int64_t peer_min_batch);
+                                bool prefer_events);
 
 // Async one-way cross-device copy through shared host staging + MTLSharedEvents (no CPU sync).
 bool ggml_metal_cpy_xdev_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst,
                                const struct ggml_tensor * src, struct ggml_tensor * dst);
 
-// Batch threshold below which event-staged collectives or copies replace peer-direct transfers.
+// Thresholds below which event-staged collectives or copies replace peer-direct transfers.
+// For n_backends > 2 (TP3/TP4), collectives default to an element threshold (TOSH_MGPU_PEER_MIN_ELEMS,
+// default 327680 F32 elements = 1.25 MiB) unless overridden by TOSH_MGPU_PEER_MIN_BATCH (returns -1).
 int64_t ggml_metal_peer_min_batch_for(size_t n_backends, bool oneshot_f16);
+int64_t ggml_metal_peer_min_elems_for(size_t n_backends);
 int64_t ggml_metal_peer_min_batch_cpy(void);
 bool    ggml_metal_oneshot_f16_active(void);
+bool    ggml_metal_collective_prefer_events(size_t n_backends, const struct ggml_tensor * t,
+                                            int64_t peer_min_batch, int64_t peer_min_elems);
 
 // Create and reserve both directed links of a pair, so exchange_reduce calls running on
 // different host threads cannot race to create the same lazy link or resize its block while
@@ -85,7 +89,8 @@ bool ggml_metal_allreduce_oneshot(struct ggml_metal_os_ring ** p_ring, ggml_meta
 // oneshot pl_pub, eliminating one encoder switch and command buffer bubble per boundary.
 // Passing tensors == NULL cancels any pending hint and flushes open held encoders.
 void ggml_metal_prepare_oneshot_pub(struct ggml_metal_os_ring * ring, ggml_metal_t * ctxs,
-                                    struct ggml_tensor ** tensors, size_t n, int64_t peer_min_batch);
+                                    struct ggml_tensor ** tensors, size_t n,
+                                    int64_t peer_min_batch, int64_t peer_min_elems);
 
 void ggml_metal_flush_held_encoders(ggml_metal_t * ctxs, size_t n);
 
