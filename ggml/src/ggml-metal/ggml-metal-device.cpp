@@ -1603,6 +1603,154 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
                      op->ne[1] >= w64_floor &&
                      TOSH_ENV("TOSH_MM_W64_DISABLE") == nullptr;
 
+    // C7 BK=64 wave64 tiled GEMM (full wave64 type coverage, aligned src0/src1, ne00 % 64 == 0)
+    auto c7_type_supported = [](ggml_type t0, ggml_type t1) -> bool {
+        if (t1 == GGML_TYPE_F32) {
+            switch (t0) {
+                case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16:
+                case GGML_TYPE_Q1_0: case GGML_TYPE_Q2_0: case GGML_TYPE_PQ2_0: case GGML_TYPE_PTQ1_0:
+                case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+                case GGML_TYPE_MXFP4: case GGML_TYPE_NVFP4:
+                case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+                case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
+                case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M:
+                case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_TQ2_0:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        if (t1 == GGML_TYPE_F16) {
+            switch (t0) {
+                case GGML_TYPE_F32: case GGML_TYPE_F16:
+                case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+                case GGML_TYPE_MXFP4: case GGML_TYPE_NVFP4:
+                case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+                case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        return false;
+    };
+    auto c7_src0_aligned = [](const ggml_tensor * s0) -> bool {
+        const ggml_type t0 = s0->type;
+        if (s0->nb[0] != ggml_type_size(t0)) {
+            return false;
+        }
+        size_t stride_al = 2;
+        size_t data_al   = 4;
+        switch (t0) {
+            case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16:
+            case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K:
+                stride_al = 16; data_al = 16; break;
+            case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_1: case GGML_TYPE_Q2_K:
+            case GGML_TYPE_IQ4_XS: case GGML_TYPE_NVFP4:
+                stride_al = 4; data_al = 4; break;
+            case GGML_TYPE_MXFP4:
+                return true;
+            case GGML_TYPE_Q1_0: case GGML_TYPE_Q2_0: case GGML_TYPE_PQ2_0:
+            case GGML_TYPE_PTQ1_0: case GGML_TYPE_TQ2_0:
+                stride_al = 2; data_al = 2; break;
+            default:
+                stride_al = 2; data_al = 4; break;
+        }
+        return (s0->nb[1] % stride_al == 0) &&
+               (s0->ne[2] == 1 || s0->nb[2] % stride_al == 0) &&
+               (s0->ne[3] == 1 || s0->nb[3] % stride_al == 0) &&
+               ((uintptr_t) s0->data % data_al == 0);
+    };
+    const size_t c7_s1_al = tsrc1 == GGML_TYPE_F32 ? 16 : 8;
+    const bool c7_src1_ok =
+        (tsrc1 == GGML_TYPE_F32 || tsrc1 == GGML_TYPE_F16) &&
+        op->src[1]->nb[0] == ggml_type_size(tsrc1) &&
+        op->src[1]->nb[1] % c7_s1_al == 0 &&
+        (op->src[1]->ne[2] == 1 || op->src[1]->nb[2] % c7_s1_al == 0) &&
+        (op->src[1]->ne[3] == 1 || op->src[1]->nb[3] % c7_s1_al == 0) &&
+        ((uintptr_t) op->src[1]->data % c7_s1_al == 0);
+    const bool c7_bk64 =
+        simd_width == 64 && use_mm_manual && !has_tensor &&
+        TOSH_ENV("TOSH_C7_DISABLE") == nullptr &&
+        TOSH_ENV("TOSH_MM_W64_DISABLE") == nullptr &&
+        c7_type_supported(tsrc0, tsrc1) && c7_src0_aligned(op->src[0]) && c7_src1_ok &&
+        op->src[0]->ne[0] >= 64 && (op->src[0]->ne[0] % 64 == 0);
+
+    if (c7_bk64) {
+        const char * mode_env = TOSH_ENV("TOSH_C7_MODE");
+        const bool c7_xor     = TOSH_ENV("TOSH_C7_XOR") != nullptr && atoi(TOSH_ENV("TOSH_C7_XOR")) != 0;
+        const bool c7_f64     = TOSH_ENV("TOSH_C7_FLUSH") == nullptr || atoi(TOSH_ENV("TOSH_C7_FLUSH")) == 64;
+        const int16_t c7_swz  = TOSH_ENV("TOSH_C7_SWIZZLE") != nullptr ? (int16_t) atoi(TOSH_ENV("TOSH_C7_SWIZZLE")) : 4;
+        const bool c7_lut     = (tsrc0 == GGML_TYPE_IQ4_NL || tsrc0 == GGML_TYPE_IQ4_XS) &&
+                                TOSH_ENV("TOSH_C7_LUT_DISABLE") == nullptr;
+
+        int nr0_c7 = 64;
+        int nr1_c7 = narrow ? 32 : 64;
+        int nsg_c7 = narrow ? 2 : 4;
+        const char * c7_sfx = narrow ? "_bk64n_w64" : "_bk64_w64";
+
+        if (!narrow && mode_env != nullptr) {
+            if (strcmp(mode_env, "128x64") == 0) {
+                nr0_c7 = 128; nr1_c7 = 64; nsg_c7 = 4; c7_sfx = "_bk64m_w64";
+            } else if (strcmp(mode_env, "4x4_32") == 0) {
+                nr0_c7 = 64;  nr1_c7 = 32; nsg_c7 = 2; c7_sfx = "_bk64n_w64";
+            }
+        } else if (!narrow && mode_env == nullptr && op->ne[0] >= 1024 && op->ne[1] >= 128 && tsrc0 != GGML_TYPE_Q2_0) {
+            // Require >= 1 full 128-WG wave across 64 Vega CUs and >= 75% wave fill (or >= 384 WGs)
+            // so TP4/narrow shapes avoid tail-wave underfill (e.g. 156 WGs = 1.22 waves) and stay on 64x64
+            const int64_t tg_128    = ((op->ne[0] + 127) / 128) * ((op->ne[1] + 63) / 64) * op->ne[2] * op->ne[3];
+            const int64_t waves_128 = (tg_128 + 127) / 128;
+            const bool    c7_128_ok = TOSH_ENV("TOSH_C7_128_MIN_TG") != nullptr
+                ? (tg_128 >= atoi(TOSH_ENV("TOSH_C7_128_MIN_TG")))
+                : (tg_128 >= 128 && (tg_128 >= 384 || tg_128 * 4 >= waves_128 * 128 * 3));
+            if (c7_128_ok) {
+                nr0_c7 = 128; nr1_c7 = 64; nsg_c7 = 4; c7_sfx = "_bk64m_w64";
+            }
+        }
+
+        // Types with alignment branches, LUT pointers, or heavier unpack spill in 128x64 if B is live across dequant
+        const bool c7_bpre_heavy =
+            tsrc0 == GGML_TYPE_Q4_0    || tsrc0 == GGML_TYPE_Q5_0   || tsrc0 == GGML_TYPE_Q8_0   ||
+            tsrc0 == GGML_TYPE_IQ4_NL  || tsrc0 == GGML_TYPE_IQ4_XS ||
+            tsrc0 == GGML_TYPE_IQ3_XXS || tsrc0 == GGML_TYPE_IQ3_S  || tsrc0 == GGML_TYPE_IQ2_XS;
+        const bool c7_bpre_default = (nr0_c7 != 128) || !c7_bpre_heavy;
+        const bool c7_bpre = TOSH_ENV("TOSH_C7_BPRE") != nullptr ? (atoi(TOSH_ENV("TOSH_C7_BPRE")) != 0) : c7_bpre_default;
+
+        snprintf(base, 256, "kernel_mul_mm_%s_%s%s", ggml_metal_tname_pair(lib, tsrc0, tsrc1), ggml_type_name(tsrc1), c7_sfx);
+        snprintf(name, 256, "%s_ne12=%d_ne13=%d_r2=%d_r3=%d_af=%d_x=%d_f=%d_s=%d_l=%d_p=%d",
+                 base, ne12, ne13, r2, r3, acc_f32 ? 1 : 0, c7_xor ? 1 : 0, c7_f64 ? 1 : 0, (int) c7_swz, c7_lut ? 1 : 0, c7_bpre ? 1 : 0);
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+        if (!res.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_bool (cv, false,   FC_MUL_MM + 0);
+            ggml_metal_cv_set_bool (cv, bc_out,  FC_MUL_MM + 1);
+            ggml_metal_cv_set_int16(cv, ne12,    FC_MUL_MM + 2);
+            ggml_metal_cv_set_int16(cv, ne13,    FC_MUL_MM + 3);
+            ggml_metal_cv_set_int16(cv, r2,      FC_MUL_MM + 4);
+            ggml_metal_cv_set_int16(cv, r3,      FC_MUL_MM + 5);
+            ggml_metal_cv_set_bool (cv, true,    FC_MUL_MM + 6);
+            ggml_metal_cv_set_bool (cv, narrow,  FC_MUL_MM + 7);
+            ggml_metal_cv_set_bool (cv, false,   FC_MUL_MM + 8);
+            ggml_metal_cv_set_bool (cv, acc_f32, FC_MUL_MM + 9);
+            ggml_metal_cv_set_bool (cv, c7_xor,  FC_MUL_MM + 17);
+            ggml_metal_cv_set_bool (cv, c7_f64,  FC_MUL_MM + 18);
+            ggml_metal_cv_set_int16(cv, c7_swz,  FC_MUL_MM + 19);
+            ggml_metal_cv_set_bool (cv, c7_lut,  FC_MUL_MM + 20);
+            ggml_metal_cv_set_bool (cv, c7_bpre, FC_MUL_MM + 21);
+            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+            ggml_metal_cv_free(cv);
+        }
+
+        const size_t stride_b = (c7_xor ? 8 : 9) * 16;
+        res.nr0  = nr0_c7;
+        res.nr1  = nr1_c7;
+        res.nsg  = nsg_c7;
+        res.sgw  = 64;
+        res.smem = (size_t) (nr0_c7 + nr1_c7) * stride_b + (c7_lut ? 1024 : 0);
+        return res;
+    }
+
     // a gradient can pass the half range: its f32 operand goes through the bfloat tile instead
     const bool grad_bf16 = acc_f32 && !w64 && ggml_get_op_params_i32(op, 1) == GGML_HINT_GRADIENT &&
                            ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_bfloat &&
@@ -3259,6 +3407,122 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_ex(ggm
                           TOSH_ENV("TOSH_C12_DISABLE") == nullptr &&
                           TOSH_ENV("TOSH_MMID_ADAPTIVE_DISABLE") == nullptr &&
                           (adapt_default || TOSH_ENV("TOSH_MMID_ADAPTIVE_ENABLE") != nullptr);
+
+    // C7 BK=64 wave64 MoE tiled GEMM (TM16 XOR th_max=768, TM32 PAD th_max=512)
+    auto c7_id_type_supported = [](ggml_type t0, ggml_type t1) -> bool {
+        if (t1 == GGML_TYPE_F32) {
+            switch (t0) {
+                case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16:
+                case GGML_TYPE_Q1_0: case GGML_TYPE_Q2_0: case GGML_TYPE_PQ2_0: case GGML_TYPE_PTQ1_0:
+                case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+                case GGML_TYPE_MXFP4: case GGML_TYPE_NVFP4:
+                case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+                case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
+                case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M:
+                case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_TQ2_0:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        if (t1 == GGML_TYPE_F16) {
+            switch (t0) {
+                case GGML_TYPE_F32: case GGML_TYPE_F16:
+                case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+                case GGML_TYPE_MXFP4: case GGML_TYPE_NVFP4:
+                case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+                case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        return false;
+    };
+    auto c7_id_src0_aligned = [](const ggml_tensor * s0) -> bool {
+        const ggml_type t0 = s0->type;
+        if (s0->nb[0] != ggml_type_size(t0)) {
+            return false;
+        }
+        size_t stride_al = 2;
+        size_t data_al   = 4;
+        switch (t0) {
+            case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16:
+            case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K:
+                stride_al = 16; data_al = 16; break;
+            case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_1: case GGML_TYPE_Q2_K:
+            case GGML_TYPE_IQ4_XS: case GGML_TYPE_NVFP4:
+                stride_al = 4; data_al = 4; break;
+            case GGML_TYPE_MXFP4:
+                return true;
+            case GGML_TYPE_Q1_0: case GGML_TYPE_Q2_0: case GGML_TYPE_PQ2_0:
+            case GGML_TYPE_PTQ1_0: case GGML_TYPE_TQ2_0:
+                stride_al = 2; data_al = 2; break;
+            default:
+                stride_al = 2; data_al = 4; break;
+        }
+        return (s0->nb[1] % stride_al == 0) &&
+               (s0->ne[2] == 1 || s0->nb[2] % stride_al == 0) &&
+               ((uintptr_t) s0->data % data_al == 0);
+    };
+    const size_t c7_id_s1_al = tsrc1 == GGML_TYPE_F32 ? 16 : 8;
+    const bool c7_id_src1_ok =
+        (tsrc1 == GGML_TYPE_F32 || tsrc1 == GGML_TYPE_F16) &&
+        op->src[1]->nb[0] == ggml_type_size(tsrc1) &&
+        op->src[1]->nb[1] % c7_id_s1_al == 0 &&
+        (op->src[1]->ne[2] == 1 || op->src[1]->nb[2] % c7_id_s1_al == 0) &&
+        ((uintptr_t) op->src[1]->data % c7_id_s1_al == 0);
+    const bool c7_id_bk64 =
+        simd_width == 64 && use_mm_manual && !amax && !wide &&
+        TOSH_ENV("TOSH_C7_DISABLE") == nullptr &&
+        TOSH_ENV("TOSH_MMID_W64_DISABLE") == nullptr &&
+        TOSH_ENV("TOSH_C9_DISABLE") == nullptr &&
+        c7_id_type_supported(tsrc0, tsrc1) && c7_id_src0_aligned(op->src[0]) && c7_id_src1_ok &&
+        op->src[0]->ne[0] >= 64 && (op->src[0]->ne[0] % 64 == 0);
+
+    if (c7_id_bk64) {
+        // TM16 uses XOR swizzle (10 KiB LDS, pow2 stride -> th_max=768 = 12 waves/CU) except Q2_K/Q4_K where PAD wins
+        const bool c7_xor_default = narrow16 && tsrc0 != GGML_TYPE_Q2_K && tsrc0 != GGML_TYPE_Q4_K;
+        const bool c7_xor   = TOSH_ENV("TOSH_C7_XOR") != nullptr ? (atoi(TOSH_ENV("TOSH_C7_XOR")) != 0) : c7_xor_default;
+        const bool c7_f64   = TOSH_ENV("TOSH_C7_FLUSH") == nullptr || atoi(TOSH_ENV("TOSH_C7_FLUSH")) == 64;
+        const bool c7_bpre  = TOSH_ENV("TOSH_C7_BPRE") == nullptr || atoi(TOSH_ENV("TOSH_C7_BPRE")) != 0;
+        const bool c7_lut   = (tsrc0 == GGML_TYPE_IQ4_NL || tsrc0 == GGML_TYPE_IQ4_XS) &&
+                              TOSH_ENV("TOSH_C7_LUT_DISABLE") == nullptr;
+        const bool c7_adapt = !acc_f32 &&
+                              TOSH_ENV("TOSH_C12_DISABLE") == nullptr &&
+                              TOSH_ENV("TOSH_MMID_ADAPTIVE_DISABLE") == nullptr;
+
+        const char * id_sfx = narrow16 ? "_bk64n_w64" : "_bk64_w64";
+        snprintf(base, 256, "kernel_mul_mm_id_%s_%s%s", ggml_metal_tname_pair(lib, tsrc0, tsrc1), ggml_type_name(tsrc1), id_sfx);
+        snprintf(name, 256, "%s_af=%d_bm=%d_ad=%d_x=%d_f=%d_l=%d_p=%d",
+                 base, acc_f32 ? 1 : 0, bmap ? 1 : 0, c7_adapt ? 1 : 0, c7_xor ? 1 : 0, c7_f64 ? 1 : 0, c7_lut ? 1 : 0, c7_bpre ? 1 : 0);
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+        if (!res.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_bool(cv, false,    FC_MUL_MM + 0);
+            ggml_metal_cv_set_bool(cv, true,     FC_MUL_MM + 6);
+            ggml_metal_cv_set_bool(cv, acc_f32,  FC_MUL_MM + 9);
+            ggml_metal_cv_set_bool(cv, false,    FC_MUL_MM + 11);
+            ggml_metal_cv_set_bool(cv, bmap,     FC_MUL_MM + 14);
+            ggml_metal_cv_set_bool(cv, c7_adapt, FC_MUL_MM + 16);
+            ggml_metal_cv_set_bool(cv, c7_xor,   FC_MUL_MM + 17);
+            ggml_metal_cv_set_bool(cv, c7_f64,   FC_MUL_MM + 18);
+            ggml_metal_cv_set_bool(cv, c7_lut,   FC_MUL_MM + 20);
+            ggml_metal_cv_set_bool(cv, c7_bpre,  FC_MUL_MM + 21);
+            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+            ggml_metal_cv_free(cv);
+        }
+
+        const int nr1_c7 = narrow16 ? 16 : 32;
+        const size_t stride_b = (c7_xor ? 8 : 9) * 16;
+        const size_t tile_smem = (size_t) (64 + nr1_c7) * stride_b + (c7_lut ? 1024 : 0);
+        const size_t str_smem  = (size_t) nr1_c7 * 64 * sizeof(float);
+        res.smem = std::max(tile_smem, str_smem);
+        res.nr0  = 64;
+        res.nr1  = nr1_c7;
+        return res;
+    }
 
     snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s%s%s%s%s", infix, ggml_metal_tname_pair(lib, tsrc0, tsrc1), ggml_type_name(tsrc1),
              suffix, tile_sfx, w64 ? "_w64" : "", half_id ? "_h" : "");

@@ -14476,6 +14476,185 @@ static int run_p1_1_add_rms_mul_cases() {
     return failures;
 }
 
+static int run_c7_bk64_w64_cases() {
+    ggml_backend_dev_t metal_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_backend_dev_t cpu_dev   = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!metal_dev || !cpu_dev) {
+        std::printf("C7 BK=64 wave64 cases: missing GPU or CPU device, skipping\n");
+        return 0;
+    }
+    ggml_backend_t gpu = ggml_backend_dev_init(metal_dev, nullptr);
+    ggml_backend_t cpu = ggml_backend_dev_init(cpu_dev,   nullptr);
+    if (!gpu || !cpu) {
+        if (gpu) { ggml_backend_free(gpu); }
+        if (cpu) { ggml_backend_free(cpu); }
+        return 1;
+    }
+
+    auto make_vec = [](size_t n, uint32_t seed, float scale) {
+        std::vector<float> v(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            const float u = (float) ((int32_t) (s >> 8) - (1 << 23)) / (float) (1 << 23);
+            v[i] = u * scale;
+        }
+        return v;
+    };
+    auto rel_nmse = [](const std::vector<float> & a, const std::vector<float> & b) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                return 1e9;
+            }
+            const double d = (double) a[i] - (double) b[i];
+            num += d * d;
+            den += (double) b[i] * (double) b[i];
+        }
+        return den > 0.0 ? num / den : num;
+    };
+
+    const char * env_names[] = {
+        "TOSH_C7_DISABLE", "TOSH_C7_MODE", "TOSH_C7_XOR", "TOSH_C7_FLUSH",
+        "TOSH_C7_SWIZZLE", "TOSH_C7_LUT_DISABLE", "TOSH_C7_BPRE", "TOSH_C7_128_MIN_TG",
+    };
+    std::vector<std::pair<std::string, std::string>> saved_env;
+    for (const char * k : env_names) {
+        const char * v = std::getenv(k);
+        saved_env.emplace_back(k, v ? std::string(v) : std::string("\x01"));
+    }
+    auto clear_c7_env = [&]() {
+        for (const char * k : env_names) { unsetenv(k); }
+    };
+    auto restore_env = [&]() {
+        for (const auto & kv : saved_env) {
+            if (kv.second == "\x01") { unsetenv(kv.first.c_str()); }
+            else { setenv(kv.first.c_str(), kv.second.c_str(), 1); }
+        }
+    };
+
+    int passed = 0;
+    int failures = 0;
+
+    auto run_mm_case = [&](const char * label, ggml_type t0, ggml_type t1,
+                           int64_t m, int64_t n, int64_t k,
+                           int64_t ne02, int64_t ne03, int64_t r2, int64_t r3,
+                           bool non_contig_s0, bool unalign_s1,
+                           double max_nmse,
+                           std::function<void()> setup_env) {
+        const int64_t ne12 = ne02 * r2;
+        const int64_t ne13 = ne03 * r3;
+        const int64_t m_pad = non_contig_s0 ? (m + 3) : m;
+        const int64_t n_pad = unalign_s1 ? (n + 1) : n;
+
+        const auto h_w_f32 = make_vec((size_t) (k * m_pad * ne02 * ne03), 101u + (uint32_t) t0 * 7u, 0.25f);
+        const auto h_x_f32 = make_vec((size_t) (k * n_pad * ne12 * ne13), 307u + (uint32_t) m,      0.25f);
+
+        std::vector<float> imat((size_t) k, 1.0f);
+        std::vector<uint8_t> h_w_q(ggml_row_size(t0, k) * (size_t) (m_pad * ne02 * ne03));
+        if (t0 == GGML_TYPE_F32) {
+            std::memcpy(h_w_q.data(), h_w_f32.data(), h_w_q.size());
+        } else {
+            ggml_quantize_chunk(t0, h_w_f32.data(), h_w_q.data(), 0, m_pad * ne02 * ne03, k, imat.data());
+        }
+
+        std::vector<uint8_t> h_x_buf(ggml_row_size(t1, k) * (size_t) (n_pad * ne12 * ne13));
+        if (t1 == GGML_TYPE_F32) {
+            std::memcpy(h_x_buf.data(), h_x_f32.data(), h_x_buf.size());
+        } else {
+            ggml_quantize_chunk(t1, h_x_f32.data(), h_x_buf.data(), 0, n_pad * ne12 * ne13, k, nullptr);
+        }
+
+        const bool needs_sc = ggml_needs_scale(t0);
+        auto eval = [&](ggml_backend_t be) {
+            ggml_context * ctx = graph_ctx(32);
+            ggml_tensor * w0 = ggml_new_tensor_4d(ctx, t0, k, m_pad, ne02, ne03);
+            ggml_tensor * x0 = ggml_new_tensor_4d(ctx, t1, k, n_pad, ne12, ne13);
+            ggml_tensor * sc = needs_sc ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
+            ggml_tensor * w  = non_contig_s0
+                ? ggml_view_4d(ctx, w0, k, m, ne02, ne03, w0->nb[1], w0->nb[2], w0->nb[3], w0->nb[1])
+                : w0;
+            ggml_tensor * x  = unalign_s1
+                ? ggml_view_4d(ctx, x0, k, n, ne12, ne13, x0->nb[1], x0->nb[2], x0->nb[3], sizeof(float))
+                : x0;
+            ggml_tensor * y  = needs_sc ? ggml_mul_mat_ext(ctx, w, x, sc, nullptr) : ggml_mul_mat(ctx, w, x);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            ggml_backend_tensor_set(w0, h_w_q.data(),   0, ggml_nbytes(w0));
+            ggml_backend_tensor_set(x0, h_x_buf.data(), 0, ggml_nbytes(x0));
+            if (sc) {
+                const float one = 1.0f;
+                ggml_backend_tensor_set(sc, &one, 0, sizeof(one));
+            }
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, y);
+            ggml_backend_graph_compute(be, gf);
+            std::vector<float> out((size_t) ggml_nelements(y));
+            ggml_backend_tensor_get(y, out.data(), 0, ggml_nbytes(y));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return out;
+        };
+
+        clear_c7_env();
+        setup_env();
+        const auto got = eval(gpu);
+        clear_c7_env();
+        setenv("TOSH_C7_DISABLE", "1", 1);
+        const auto ref = eval(gpu);
+        clear_c7_env();
+
+        const double e = rel_nmse(got, ref);
+        if (e > max_nmse) {
+            std::printf("C7 %-42s: nmse=%.3e (lim %.1e): FAIL\n", label, e, max_nmse);
+            failures++;
+        } else {
+            passed++;
+        }
+    };
+
+    // 1. Multi-tile 128x64 + X-strip L2 swizzle (gx=11 > sw=4) + non-mul-128 m=1025 & non-mul-64 n=641
+    const ggml_type big_types[] = {
+        GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
+        GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0,
+        GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
+        GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+        GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS,
+        GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+        GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_Q2_0,
+    };
+    for (ggml_type t0 : big_types) {
+        char lbl[64];
+        std::snprintf(lbl, sizeof(lbl), "128x64 swz4 %s m=1025 n=641 k=256", ggml_type_name(t0));
+        run_mm_case(lbl, t0, GGML_TYPE_F32, 1025, 641, 256, 1, 1, 1, 1, false, false, 1e-4, [&]() {
+            setenv("TOSH_C7_SWIZZLE", "4", 1);
+            setenv("TOSH_C7_128_MIN_TG", "1", 1);
+        });
+    }
+    // Also exercise default auto tg_128 >= 224 threshold (m=4097, n=513 -> 33*9 = 297 TGs >= 224, gx=9 > sw=4)
+    run_mm_case("auto 128x64 swz4 q8_0 m=4097 n=513", GGML_TYPE_Q8_0, GGML_TYPE_F32, 4097, 513, 256, 1, 1, 1, 1, false, false, 1e-4, [&]() {});
+    run_mm_case("auto 128x64 swz4 q4_K m=4097 n=513", GGML_TYPE_Q4_K, GGML_TYPE_F32, 4097, 513, 256, 1, 1, 1, 1, false, false, 1e-4, [&]() {});
+
+    // 2. 64x64 + 64x32 narrow + XOR=1 + LUT_DISABLE=1 + BPRE=1/0 + F16 src1 + 4D broadcast + acc_f32 + unaligned fallback
+    run_mm_case("64x64 q8_0 m=257 n=129 k=192",       GGML_TYPE_Q8_0,   GGML_TYPE_F32,  257, 129, 192, 1, 1, 1, 1, false, false, 1e-4, [&]() { setenv("TOSH_C7_MODE", "64x64", 1); });
+    run_mm_case("64x32 narrow q4_K m=193 n=31 k=256", GGML_TYPE_Q4_K,   GGML_TYPE_F32,  193,  31, 256, 1, 1, 1, 1, false, false, 1e-4, [&]() {});
+    run_mm_case("128x64 XOR=1 q8_0 m=1025 n=321",     GGML_TYPE_Q8_0,   GGML_TYPE_F32, 1025, 321, 256, 1, 1, 1, 1, false, false, 1e-4, [&]() { setenv("TOSH_C7_XOR", "1", 1); setenv("TOSH_C7_128_MIN_TG", "1", 1); });
+    run_mm_case("128x64 XOR=1 mxfp4 m=1025 n=321",    GGML_TYPE_MXFP4,  GGML_TYPE_F32, 1025, 321, 256, 1, 1, 1, 1, false, false, 1e-4, [&]() { setenv("TOSH_C7_XOR", "1", 1); setenv("TOSH_C7_128_MIN_TG", "1", 1); });
+    run_mm_case("128x64 LUT_DIS iq4_nl m=1025 n=129", GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 1025, 129, 256, 1, 1, 1, 1, false, false, 1e-4, [&]() { setenv("TOSH_C7_LUT_DISABLE", "1", 1); setenv("TOSH_C7_128_MIN_TG", "1", 1); });
+    run_mm_case("128x64 LUT_DIS iq4_xs m=1025 n=129", GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 1025, 129, 256, 1, 1, 1, 1, false, false, 1e-4, [&]() { setenv("TOSH_C7_LUT_DISABLE", "1", 1); setenv("TOSH_C7_128_MIN_TG", "1", 1); });
+    run_mm_case("128x64 F16 src1 q4_K m=1025 n=257",  GGML_TYPE_Q4_K,   GGML_TYPE_F16, 1025, 257, 256, 1, 1, 1, 1, false, false, 2e-4, [&]() { setenv("TOSH_C7_128_MIN_TG", "1", 1); });
+    run_mm_case("128x64 F16 src1 iq4_nl m=1025 n=257",GGML_TYPE_IQ4_NL, GGML_TYPE_F16, 1025, 257, 256, 1, 1, 1, 1, false, false, 2e-4, [&]() { setenv("TOSH_C7_128_MIN_TG", "1", 1); });
+    run_mm_case("4D bcast q8_0 bs=[3,2] nr=[2,2]",    GGML_TYPE_Q8_0,   GGML_TYPE_F32,  129,  65, 128, 3, 2, 2, 2, false, false, 1e-4, [&]() {});
+    run_mm_case("non-contig src0 acc_f32 q4_K",       GGML_TYPE_Q4_K,   GGML_TYPE_F32,  257, 129, 256, 1, 1, 1, 1, true,  false, 1e-4, [&]() {});
+    run_mm_case("unaligned src1 fallback q8_0",       GGML_TYPE_Q8_0,   GGML_TYPE_F32,  257, 129, 128, 1, 1, 1, 1, false, true,  1e-4, [&]() {});
+    run_mm_case("nvfp4 f32 flush k=512 m=1025 n=257", GGML_TYPE_NVFP4,  GGML_TYPE_F32, 1025, 257, 512, 1, 1, 1, 1, false, false, 2e-4, [&]() { setenv("TOSH_C7_128_MIN_TG", "1", 1); });
+
+    restore_env();
+    std::printf("C7 BK=64 wave64 cases              : %d/%d passed: %s\n", passed, passed + failures, failures == 0 ? "OK" : "FAIL");
+    ggml_backend_free(cpu);
+    ggml_backend_free(gpu);
+    return failures;
+}
+
 int main() {
     const bool fa_amd_env_before = std::getenv("TOSH_FA_AMD") != nullptr;
     const std::vector<device_case> devices = {
@@ -14516,7 +14695,8 @@ int main() {
         run_c5_adversarial_cases() +
         run_c9_q2k_mxfp4_w64_cases() +
         run_nemochonk_fusion_cases() +
-        run_p1_1_add_rms_mul_cases();
+        run_p1_1_add_rms_mul_cases() +
+        run_c7_bk64_w64_cases();
     const bool fa_amd_env_ok = (std::getenv("TOSH_FA_AMD") != nullptr) == fa_amd_env_before;
     std::printf("TOSH_FA_AMD env untouched after Metal init: %s\n", fa_amd_env_ok ? "OK" : "FAIL");
     failures += fa_amd_env_ok ? 0 : 1;

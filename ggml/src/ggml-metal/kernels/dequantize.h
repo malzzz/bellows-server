@@ -1528,3 +1528,886 @@ void dequantize_turbo4_0_t4(device const block_turbo4_0 * xb, short il, thread t
     reg[3] = turbo_centroids_4bit[(b1 >> 4) & 0xF] * norm;
 }
 
+// ============================================================================
+// C7 BK=64 wave64 GEMM fast single (16-elem) and pair (32-elem) dequantizers
+// ============================================================================
+
+template <typename block_q>
+constexpr bool c7_pair_is_kquant() {
+    return is_same<block_q, block_q2_K>::value ||
+           is_same<block_q, block_q3_K>::value ||
+           is_same<block_q, block_q4_K>::value ||
+           is_same<block_q, block_q5_K>::value ||
+           is_same<block_q, block_q6_K>::value;
+}
+
+template <typename block_q>
+constexpr bool c7_uses_iq4nl_lut() {
+    return is_same<block_q, block_iq4_nl>::value ||
+           is_same<block_q, block_iq4_xs>::value;
+}
+
+template <typename block_q>
+constexpr bool has_c7_dequant_pair() {
+    return is_same<block_q, block_q8_0>::value    ||
+           is_same<block_q, block_q4_0>::value    ||
+           is_same<block_q, block_q4_1>::value    ||
+           is_same<block_q, block_q5_0>::value    ||
+           is_same<block_q, block_q5_1>::value    ||
+           is_same<block_q, block_mxfp4>::value   ||
+           is_same<block_q, block_nvfp4>::value   ||
+           is_same<block_q, block_iq4_nl>::value  ||
+           is_same<block_q, block_iq4_xs>::value  ||
+           is_same<block_q, block_q4_K>::value    ||
+           is_same<block_q, block_q2_K>::value    ||
+           is_same<block_q, block_q3_K>::value    ||
+           is_same<block_q, block_q5_K>::value    ||
+           is_same<block_q, block_q6_K>::value    ||
+           is_same<block_q, block_iq1_s>::value   ||
+           is_same<block_q, block_iq1_m>::value   ||
+           is_same<block_q, block_iq2_xxs>::value ||
+           is_same<block_q, block_iq2_xs>::value  ||
+           is_same<block_q, block_iq2_s>::value   ||
+           is_same<block_q, block_iq3_xxs>::value ||
+           is_same<block_q, block_iq3_s>::value;
+}
+
+// 4-byte-aligned loads for 2-byte-aligned quant arrays (caller guarantees base tensor data % 4 == 0)
+static inline uint4 c7_load_u32x4_al2(device const uint16_t * p) {
+    if (((ulong) p & 2u) == 0u) {
+        device const uint * q = (device const uint *) p;
+        return uint4(q[0], q[1], q[2], q[3]);
+    }
+    device const uint * q = (device const uint *) (p - 1);
+    const uint a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3];
+    const uint hi = p[7];
+    return uint4((a0 >> 16) | (a1 << 16), (a1 >> 16) | (a2 << 16), (a2 >> 16) | (a3 << 16), (a3 >> 16) | (hi << 16));
+}
+
+static inline uint2 c7_load_u32x2_al2(device const uint16_t * p) {
+    if (((ulong) p & 2u) == 0u) {
+        device const uint * q = (device const uint *) p;
+        return uint2(q[0], q[1]);
+    }
+    device const uint * q = (device const uint *) (p - 1);
+    const uint a0 = q[0], a1 = q[1];
+    const uint hi = p[3];
+    return uint2((a0 >> 16) | (a1 << 16), (a1 >> 16) | (hi << 16));
+}
+
+template <typename block_q, typename type4x4>
+inline void dequantize_c7_pair(device const block_q * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) xb; (void) il; (void) lut_h2; (void) r0; (void) r1;
+}
+
+// Q8_0 (34B, nl=2): single alignment branch, read d + 32 int8s once -> packed half2 multiply
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_q8_0 * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) il; (void) lut_h2;
+    device const ushort * q16 = (device const ushort *) xb;
+    half dh;
+    uint w[8];
+    if (((ulong) xb & 2u) != 0u) {
+        dh = as_type<half>(q16[0]);
+        device const uint * q32 = (device const uint *) (q16 + 1);
+        FOR_UNROLL (int i = 0; i < 8; ++i) {
+            w[i] = q32[i];
+        }
+    } else {
+        device const uint * q32 = (device const uint *) q16;
+        const uint a0 = q32[0], a1 = q32[1], a2 = q32[2], a3 = q32[3];
+        const uint a4 = q32[4], a5 = q32[5], a6 = q32[6], a7 = q32[7];
+        const uint hi = q16[16];
+        dh   = as_type<half>(ushort(a0 & 0xFFFFu));
+        w[0] = (a0 >> 16) | (a1 << 16);
+        w[1] = (a1 >> 16) | (a2 << 16);
+        w[2] = (a2 >> 16) | (a3 << 16);
+        w[3] = (a3 >> 16) | (a4 << 16);
+        w[4] = (a4 >> 16) | (a5 << 16);
+        w[5] = (a5 >> 16) | (a6 << 16);
+        w[6] = (a6 >> 16) | (a7 << 16);
+        w[7] = (a7 >> 16) | (hi << 16);
+    }
+    const half2 d2 = half2(dh);
+    half4x4 h0, h1;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const char4 c0 = as_type<char4>(w[i]);
+        const char4 c1 = as_type<char4>(w[i + 4]);
+        h0[i] = half4(half2(c0.x, c0.y) * d2, half2(c0.z, c0.w) * d2);
+        h1[i] = half4(half2(c1.x, c1.y) * d2, half2(c1.z, c1.w) * d2);
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// Q4_0 (18B, nl=2): read d + 16B qs once -> low/high nibbles via packed half2 FMA
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_q4_0 * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) il; (void) lut_h2;
+    device const uint16_t * q16 = (device const uint16_t *) xb;
+    half dh;
+    uint4 w;
+    if ((ulong) xb & 2u) {
+        device const uint * q = (device const uint *) (q16 + 1);
+        dh = as_type<half>(q16[0]);
+        w  = uint4(q[0], q[1], q[2], q[3]);
+    } else {
+        device const uint * q = (device const uint *) q16;
+        const uint a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3];
+        const uint h  = q16[8];
+        dh = as_type<half>(ushort(a0 & 0xFFFFu));
+        w  = uint4((a0 >> 16) | (a1 << 16), (a1 >> 16) | (a2 << 16), (a2 >> 16) | (a3 << 16), (a3 >> 16) | (h << 16));
+    }
+    const half2 d2  = half2(dh);
+    const half2 md2 = half2(-8.0h * dh);
+    half4x4 h0, h1;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uchar4 b = as_type<uchar4>(w[i]);
+        h0[i] = half4(fma(half2(b.x & 15u, b.y & 15u), d2, md2), fma(half2(b.z & 15u, b.w & 15u), d2, md2));
+        h1[i] = half4(fma(half2(b.x >> 4u, b.y >> 4u), d2, md2), fma(half2(b.z >> 4u, b.w >> 4u), d2, md2));
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// Q4_1 (20B, nl=2): 4-byte aligned, read dm + 16B qs once
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_q4_1 * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) il; (void) lut_h2;
+    device const uint * q32 = (device const uint *) xb;
+    const half2 dm = as_type<half2>(q32[0]);
+    const uint4 w  = uint4(q32[1], q32[2], q32[3], q32[4]);
+    const half2 d2 = half2(dm.x);
+    const half2 m2 = half2(dm.y);
+    half4x4 h0, h1;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uchar4 b = as_type<uchar4>(w[i]);
+        h0[i] = half4(fma(half2(b.x & 15u, b.y & 15u), d2, m2), fma(half2(b.z & 15u, b.w & 15u), d2, m2));
+        h1[i] = half4(fma(half2(b.x >> 4u, b.y >> 4u), d2, m2), fma(half2(b.z >> 4u, b.w >> 4u), d2, m2));
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// Q5_0 (22B, nl=2): read d, qh, and 16B qs once
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_q5_0 * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) il; (void) lut_h2;
+    device const uint16_t * q16 = (device const uint16_t *) xb;
+    half dh;
+    uint qh;
+    uint4 w;
+    if ((ulong) xb & 2u) {
+        device const uint * q = (device const uint *) (q16 + 1);
+        dh = as_type<half>(q16[0]);
+        qh = q[0];
+        w  = uint4(q[1], q[2], q[3], q[4]);
+    } else {
+        device const uint * q = (device const uint *) q16;
+        dh = as_type<half>(ushort(q[0] & 0xFFFFu));
+        qh = (q[0] >> 16) | (q[1] << 16);
+        w  = uint4((q[1] >> 16) | (q[2] << 16), (q[2] >> 16) | (q[3] << 16), (q[3] >> 16) | (q[4] << 16), (q[4] >> 16) | (uint(q16[10]) << 16));
+    }
+    const half2 d2  = half2(dh);
+    const half2 md2 = half2(-16.0h * dh);
+    half4x4 h0, h1;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uchar4 b = as_type<uchar4>(w[i]);
+        const uint hl  = qh >> (4 * i);
+        const uint hh  = qh >> (16 + 4 * i);
+        const half2 l0 = half2((b.x & 15u) | ((hl & 1u) << 4), (b.y & 15u) | ((hl & 2u) << 3));
+        const half2 l1 = half2((b.z & 15u) | ((hl & 4u) << 2), (b.w & 15u) | ((hl & 8u) << 1));
+        const half2 u0 = half2((b.x >> 4u) | ((hh & 1u) << 4), (b.y >> 4u) | ((hh & 2u) << 3));
+        const half2 u1 = half2((b.z >> 4u) | ((hh & 4u) << 2), (b.w >> 4u) | ((hh & 8u) << 1));
+        h0[i] = half4(fma(l0, d2, md2), fma(l1, d2, md2));
+        h1[i] = half4(fma(u0, d2, md2), fma(u1, d2, md2));
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// Q5_1 (24B, nl=2): 4-byte aligned, read dm, qh, and 16B qs once
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_q5_1 * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) il; (void) lut_h2;
+    device const uint * q = (device const uint *) xb;
+    const half2 dm = as_type<half2>(q[0]);
+    const uint  qh = q[1];
+    const uint4 w  = uint4(q[2], q[3], q[4], q[5]);
+    const half2 d2 = half2(dm.x);
+    const half2 m2 = half2(dm.y);
+    half4x4 h0, h1;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uchar4 b = as_type<uchar4>(w[i]);
+        const uint hl  = qh >> (4 * i);
+        const uint hh  = qh >> (16 + 4 * i);
+        const half2 l0 = half2((b.x & 15u) | ((hl & 1u) << 4), (b.y & 15u) | ((hl & 2u) << 3));
+        const half2 l1 = half2((b.z & 15u) | ((hl & 4u) << 2), (b.w & 15u) | ((hl & 8u) << 1));
+        const half2 u0 = half2((b.x >> 4u) | ((hh & 1u) << 4), (b.y >> 4u) | ((hh & 2u) << 3));
+        const half2 u1 = half2((b.z >> 4u) | ((hh & 4u) << 2), (b.w >> 4u) | ((hh & 8u) << 1));
+        h0[i] = half4(fma(l0, d2, m2), fma(l1, d2, m2));
+        h1[i] = half4(fma(u0, d2, m2), fma(u1, d2, m2));
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// MXFP4 (17B, nl=2): read 5 aligned words once -> branchless e2m1_pk2 for both low & high nibbles
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_mxfp4 * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) il; (void) lut_h2;
+    const uint s = (uint) ((ulong) xb & 3u);
+    device const uint * q = (device const uint *) ((device const uint8_t *) xb - s);
+    const uint q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3], q4 = q[4];
+    const uint sh = 8u * s + 8u;
+    const uint4 w = uint4(uint(as_type<ulong>(uint2(q0, q1)) >> sh), uint(as_type<ulong>(uint2(q1, q2)) >> sh),
+                          uint(as_type<ulong>(uint2(q2, q3)) >> sh), uint(as_type<ulong>(uint2(q3, q4)) >> sh));
+    const uint8_t e = uint8_t(q0 >> (8u * s));
+
+    float4x4 f0, f1;
+    if (e <= 240u) {
+        const float d = e8m0_to_fp32_s14(e);
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uint x = w[i];
+            const float2 a0 = e2m1_pk2(x      ) * d;
+            const float2 b0 = e2m1_pk2(x >>  8) * d;
+            const float2 a1 = e2m1_pk2(x >>  4) * d;
+            const float2 b1 = e2m1_pk2(x >> 12) * d;
+            f0[i] = float4(a0.x, b0.x, a0.y, b0.y);
+            f1[i] = float4(a1.x, b1.x, a1.y, b1.y);
+        }
+    } else {
+        const float d = e8m0_to_fp32(e);
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uint x = w[i];
+            const float2 a0 = (e2m1_pk2(x      ) * 16384.0f) * d;
+            const float2 b0 = (e2m1_pk2(x >>  8) * 16384.0f) * d;
+            const float2 a1 = (e2m1_pk2(x >>  4) * 16384.0f) * d;
+            const float2 b1 = (e2m1_pk2(x >> 12) * 16384.0f) * d;
+            f0[i] = float4(a0.x, b0.x, a0.y, b0.y);
+            f1[i] = float4(a1.x, b1.x, a1.y, b1.y);
+        }
+    }
+    r0 = (type4x4) f0;
+    r1 = (type4x4) f1;
+}
+
+// IQ4_NL (18B, nl=2): read d + 16B qs once -> 16x LDS half2 LUT lookups produce all 32 weights
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_iq4_nl * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) il;
+    device const uint16_t * q16 = (device const uint16_t *) xb;
+    half dh;
+    uint4 w;
+    if ((ulong) xb & 2u) {
+        device const uint * q = (device const uint *) (q16 + 1);
+        dh = as_type<half>(q16[0]);
+        w  = uint4(q[0], q[1], q[2], q[3]);
+    } else {
+        device const uint * q = (device const uint *) q16;
+        const uint a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3];
+        const uint h  = q16[8];
+        dh = as_type<half>(ushort(a0 & 0xFFFFu));
+        w  = uint4((a0 >> 16) | (a1 << 16), (a1 >> 16) | (a2 << 16), (a2 >> 16) | (a3 << 16), (a3 >> 16) | (h << 16));
+    }
+    const half2 d2 = half2(dh);
+    half4x4 h0, h1;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uchar4 b = as_type<uchar4>(w[i]);
+        const half2 p0 = lut_h2[b.x] * d2;
+        const half2 p1 = lut_h2[b.y] * d2;
+        const half2 p2 = lut_h2[b.z] * d2;
+        const half2 p3 = lut_h2[b.w] * d2;
+        h0[i] = half4(p0.x, p1.x, p2.x, p3.x);
+        h1[i] = half4(p0.y, p1.y, p2.y, p3.y);
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// IQ4_XS (136B, nl=16): ib32 = il/2, read 4 words + scale once -> 16x LDS half2 LUT -> 32 weights
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_iq4_xs * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    const int ib32 = (int) il >> 1;
+    device const uint32_t * q4 = (device const uint32_t *) xb->qs + 4 * ib32;
+    const uint4 w  = uint4(q4[0], q4[1], q4[2], q4[3]);
+    const int ls   = ((xb->scales_l[ib32 >> 1] >> (4 * (ib32 & 1))) & 0xf) | (((xb->scales_h >> (2 * ib32)) & 3) << 4);
+    const half2 d2 = half2((half) ((float) xb->d * (ls - 32)));
+    half4x4 h0, h1;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uchar4 b = as_type<uchar4>(w[i]);
+        const half2 p0 = lut_h2[b.x] * d2;
+        const half2 p1 = lut_h2[b.y] * d2;
+        const half2 p2 = lut_h2[b.z] * d2;
+        const half2 p3 = lut_h2[b.w] * d2;
+        h0[i] = half4(p0.x, p1.x, p2.x, p3.x);
+        h1[i] = half4(p0.y, p1.y, p2.y, p3.y);
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// Q4_K (144B, nl=16): K-quant pair (il, il+2) shares hdr + uint4 qs -> 2x global_load_dwordx4 for 32 weights
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_q4_K * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    const int qoff  = ((int) il / 4) * 32 + 16 * ((int) il & 1);
+    const uint4 qsv = *(device const uint4 *) (xb->qs + qoff);
+    const uint4 hdr = *(device const uint4 *) xb;
+    const half2 dm  = as_type<half2>(hdr.x);
+
+    const short is   = (il / 4) * 2;
+    const uchar2 sc0 = get_scale_min_k4_just2_w<false>(is, 0, hdr.y, hdr.z, hdr.w, false);
+    const uchar2 sc1 = get_scale_min_k4_just2_w<false>(is, 1, hdr.y, hdr.z, hdr.w, false);
+
+    const half2 dl0 = half2((half) ((float) dm[0] * (float) sc0[0]));
+    const half2 ml0 = half2((half) (-(float) dm[1] * (float) sc0[1]));
+    const half2 dl1 = half2((half) ((float) dm[0] * (float) sc1[0]));
+    const half2 ml1 = half2((half) (-(float) dm[1] * (float) sc1[1]));
+
+    half4x4 h0, h1;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uchar4 b = as_type<uchar4>(qsv[i]);
+        h0[i] = half4(fma(half2(b.x & 15u, b.y & 15u), dl0, ml0), fma(half2(b.z & 15u, b.w & 15u), dl0, ml0));
+        h1[i] = half4(fma(half2(b.x >> 4u, b.y >> 4u), dl1, ml1), fma(half2(b.z >> 4u, b.w >> 4u), dl1, ml1));
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// Q5_K (176B, nl=16): K-quant pair (il, il+2) shares hdr + uint4 qs + uint4 qh
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_q5_K * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    const int qoff  = 32 * ((int) il / 4) + 16 * ((int) il & 1);
+    const int hoff  = 16 * ((int) il & 1);
+    const uint4 qsv = *(device const uint4 *) (xb->qs + qoff);
+    const uint4 qhv = *(device const uint4 *) (xb->qh + hoff);
+    const uint4 hdr = *(device const uint4 *) xb;
+    const half2 dm  = as_type<half2>(hdr.x);
+
+    const short is   = (il / 4) * 2;
+    const uchar2 sc0 = get_scale_min_k4_just2_w<false>(is, 0, hdr.y, hdr.z, hdr.w, false);
+    const uchar2 sc1 = get_scale_min_k4_just2_w<false>(is, 1, hdr.y, hdr.z, hdr.w, false);
+
+    const half2 dl0 = half2((half) ((float) dm[0] * (float) sc0[0]));
+    const half2 ml0 = half2((half) (-(float) dm[1] * (float) sc0[1]));
+    const half2 dl1 = half2((half) ((float) dm[0] * (float) sc1[0]));
+    const half2 ml1 = half2((half) (-(float) dm[1] * (float) sc1[1]));
+
+    const uint s0 = (uint) (il / 2);
+    const uint s1 = s0 + 1u;
+
+    half4x4 h0, h1;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uchar4 b = as_type<uchar4>(qsv[i]);
+        const uchar4 h = as_type<uchar4>(qhv[i]);
+        const half2 l0 = half2((b.x & 15u) | (((h.x >> s0) & 1u) << 4), (b.y & 15u) | (((h.y >> s0) & 1u) << 4));
+        const half2 l1 = half2((b.z & 15u) | (((h.z >> s0) & 1u) << 4), (b.w & 15u) | (((h.w >> s0) & 1u) << 4));
+        const half2 u0 = half2((b.x >> 4u) | (((h.x >> s1) & 1u) << 4), (b.y >> 4u) | (((h.y >> s1) & 1u) << 4));
+        const half2 u1 = half2((b.z >> 4u) | (((h.z >> s1) & 1u) << 4), (b.w >> 4u) | (((h.w >> s1) & 1u) << 4));
+        h0[i] = half4(fma(l0, dl0, ml0), fma(l1, dl0, ml0));
+        h1[i] = half4(fma(u0, dl1, ml1), fma(u1, dl1, ml1));
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// Q2_K (84B, nl=16): K-quant pair (il, il+2) shares dm + uint4 qs
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_q2_K * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    const half2 dm   = as_type<half2>(*((device const uint *) &xb->d));
+    const uint8_t s0 = xb->scales[il];
+    const uint8_t s1 = xb->scales[il + 2];
+
+    const int qoff = 32 * ((int) il / 8) + 16 * ((int) il & 1);
+    const uint4 qw = load_words16((device const uint16_t *) (xb->qs + qoff));
+    const uint sh0 = 2u * ((uint) (il / 2) & 3u);
+    const uint sh1 = sh0 + 2u;
+
+    const half2 dl0 = half2((half) ((float) dm.x * (float) (s0 & 0xFu)));
+    const half2 ml0 = half2((half) (-(float) dm.y * (float) (s0 >> 4)));
+    const half2 dl1 = half2((half) ((float) dm.x * (float) (s1 & 0xFu)));
+    const half2 ml1 = half2((half) (-(float) dm.y * (float) (s1 >> 4)));
+
+    half4x4 h0, h1;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uchar4 q0 = as_type<uchar4>((qw[i] >> sh0) & 0x03030303u);
+        const uchar4 q1 = as_type<uchar4>((qw[i] >> sh1) & 0x03030303u);
+        h0[i] = half4(fma(half2(q0.x, q0.y), dl0, ml0), fma(half2(q0.z, q0.w), dl0, ml0));
+        h1[i] = half4(fma(half2(q1.x, q1.y), dl1, ml1), fma(half2(q1.z, q1.w), dl1, ml1));
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// Q6_K (210B, nl=16): K-quant pair (il, il+2) shares d_all + qh, uses 4B-aligned loads + packed half2 FMA
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_q6_K * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    const float d_all = (float) xb->d;
+    const float sc0   = (float) xb->scales[il];
+    const float sc1   = (float) xb->scales[il + 2];
+    const half2 dl0   = half2((half) (d_all * sc0));
+    const half2 ml0   = half2((half) (-32.0f * d_all * sc0));
+    const half2 dl1   = half2((half) (d_all * sc1));
+    const half2 ml1   = half2((half) (-32.0f * d_all * sc1));
+
+    const int base_ql = 32 * ((int) il / 8) + 8 * ((int) il & 1);
+    const int base_qh = 16 * ((int) il / 8) + 8 * ((int) il & 1);
+    device const uint16_t * ql0 = (device const uint16_t *) xb->ql + base_ql;
+    device const uint16_t * ql1 = ql0 + 16;
+    device const uint16_t * qh  = (device const uint16_t *) xb->qh + base_qh;
+
+    const uint4 wl0 = c7_load_u32x4_al2(ql0);
+    const uint4 wl1 = c7_load_u32x4_al2(ql1);
+    const uint4 wh  = c7_load_u32x4_al2(qh);
+
+    const bool hi_nib = (((int) il / 2) & 2) != 0;
+    half4x4 h0, h1;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        uint q0_u, q1_u;
+        if (!hi_nib) {
+            q0_u = (wl0[i] & 0x0F0F0F0Fu) | ((wh[i] & 0x03030303u) << 4);
+            q1_u = (wl1[i] & 0x0F0F0F0Fu) | ((wh[i] & 0x0C0C0C0Cu) << 2);
+        } else {
+            q0_u = ((wl0[i] >> 4) & 0x0F0F0F0Fu) | (wh[i] & 0x30303030u);
+            q1_u = ((wl1[i] >> 4) & 0x0F0F0F0Fu) | ((wh[i] >> 2) & 0x30303030u);
+        }
+        const uchar4 q0 = as_type<uchar4>(q0_u);
+        const uchar4 q1 = as_type<uchar4>(q1_u);
+        h0[i] = half4(fma(half2(q0.x, q0.y), dl0, ml0), fma(half2(q0.z, q0.w), dl0, ml0));
+        h1[i] = half4(fma(half2(q1.x, q1.y), dl1, ml1), fma(half2(q1.z, q1.w), dl1, ml1));
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// Q3_K (110B, nl=16): K-quant pair (il, il+2) shares qs + hmask, branchless half2 FMA
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_q3_K * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    const float d_all = (float) xb->d;
+    const int is0 = (int) il;
+    const int is1 = is0 + 2;
+
+    const uint8_t s0_lo = ((uint8_t) xb->scales[is0 & 7]) >> (is0 >= 8 ? 4 : 0);
+    const uint8_t s0_hi = (((uint8_t) xb->scales[8 + (is0 & 3)]) >> (2 * (is0 >> 2))) & 3u;
+    const uint8_t s1_lo = ((uint8_t) xb->scales[is1 & 7]) >> (is1 >= 8 ? 4 : 0);
+    const uint8_t s1_hi = (((uint8_t) xb->scales[8 + (is1 & 3)]) >> (2 * (is1 >> 2))) & 3u;
+
+    const float dl0_f = d_all * (float) ((int) ((s0_lo & 0xFu) | (s0_hi << 4)) - 32);
+    const float dl1_f = d_all * (float) ((int) ((s1_lo & 0xFu) | (s1_hi << 4)) - 32);
+    const half2 dl0   = half2((half) dl0_f);
+    const half2 ml0   = half2((half) (-4.0f * dl0_f));
+    const half2 dl1   = half2((half) dl1_f);
+    const half2 ml1   = half2((half) (-4.0f * dl1_f));
+
+    const int qoff = 32 * (is0 / 8) + 16 * (is0 & 1);
+    const int hoff = 16 * (is0 & 1);
+    const uint4 wq = c7_load_u32x4_al2((device const uint16_t *) (xb->qs + qoff));
+    const uint4 wh = c7_load_u32x4_al2((device const uint16_t *) (xb->hmask + hoff));
+
+    const uint sh0 = 2u * ((uint) (is0 / 2) & 3u);
+    const uint sh1 = sh0 + 2u;
+    const uint hb0 = (uint) (is0 / 2);
+    const uint hb1 = hb0 + 1u;
+
+    half4x4 h0, h1;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uchar4 q0 = as_type<uchar4>(((wq[i] >> sh0) & 0x03030303u) | (((wh[i] >> hb0) & 0x01010101u) << 2));
+        const uchar4 q1 = as_type<uchar4>(((wq[i] >> sh1) & 0x03030303u) | (((wh[i] >> hb1) & 0x01010101u) << 2));
+        h0[i] = half4(fma(half2(q0.x, q0.y), dl0, ml0), fma(half2(q0.z, q0.w), dl0, ml0));
+        h1[i] = half4(fma(half2(q1.x, q1.y), dl1, ml1), fma(half2(q1.z, q1.w), dl1, ml1));
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// NVFP4 (36B, nl=4): prescaled by 2^-6 (caller multiplies final acc by 64.0f)
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_nvfp4 * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    device const uint32_t * q32 = (device const uint32_t *) (xb->qs + 8 * (int) il);
+    const uint32_t w0 = q32[0], w1 = q32[1], w2 = q32[2], w3 = q32[3];
+    const float d0 = ue4m3_to_fp32_s8(xb->d[(int) il]);
+    const float d1 = ue4m3_to_fp32_s8(xb->d[(int) il + 1]);
+
+    float4x4 f0, f1;
+    {
+        const float2 a0 = e2m1_pk2(w0      ) * d0;
+        const float2 b0 = e2m1_pk2(w0 >>  8) * d0;
+        const float2 a1 = e2m1_pk2(w1      ) * d0;
+        const float2 b1 = e2m1_pk2(w1 >>  8) * d0;
+        const float2 c0 = e2m1_pk2(w0 >>  4) * d0;
+        const float2 d_0 = e2m1_pk2(w0 >> 12) * d0;
+        const float2 c1 = e2m1_pk2(w1 >>  4) * d0;
+        const float2 d_1 = e2m1_pk2(w1 >> 12) * d0;
+        f0[0] = float4(a0.x, b0.x, a0.y, b0.y);
+        f0[1] = float4(a1.x, b1.x, a1.y, b1.y);
+        f0[2] = float4(c0.x, d_0.x, c0.y, d_0.y);
+        f0[3] = float4(c1.x, d_1.x, c1.y, d_1.y);
+    }
+    {
+        const float2 a0 = e2m1_pk2(w2      ) * d1;
+        const float2 b0 = e2m1_pk2(w2 >>  8) * d1;
+        const float2 a1 = e2m1_pk2(w3      ) * d1;
+        const float2 b1 = e2m1_pk2(w3 >>  8) * d1;
+        const float2 c0 = e2m1_pk2(w2 >>  4) * d1;
+        const float2 d_0 = e2m1_pk2(w2 >> 12) * d1;
+        const float2 c1 = e2m1_pk2(w3 >>  4) * d1;
+        const float2 d_1 = e2m1_pk2(w3 >> 12) * d1;
+        f1[0] = float4(a0.x, b0.x, a0.y, b0.y);
+        f1[1] = float4(a1.x, b1.x, a1.y, b1.y);
+        f1[2] = float4(c0.x, d_0.x, c0.y, d_0.y);
+        f1[3] = float4(c1.x, d_1.x, c1.y, d_1.y);
+    }
+    r0 = (type4x4) f0;
+    r1 = (type4x4) f1;
+}
+
+// IQ1_M (56B, nl=16): ib32 = il/2, read scales + qs + qh once, 32-bit grid loads + half2 FMA
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_iq1_m * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    const int ib32 = (int) il >> 1;
+    device const uint16_t * sc = (device const uint16_t *) xb->scales;
+    iq1m_scale_t scale;
+    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0u) | ((sc[2] >> 4) & 0x0f00u) | (sc[3] & 0xf000u);
+    const float d = scale.f16;
+
+    const uint16_t sc_w = sc[ib32 >> 1];
+    const float dl0_f   = d * (float) (2 * ((sc_w >> (6 * (ib32 & 1) + 0)) & 7) + 1);
+    const float dl1_f   = d * (float) (2 * ((sc_w >> (6 * (ib32 & 1) + 3)) & 7) + 1);
+    const half2 dl0     = half2((half) dl0_f);
+    const half2 dl1     = half2((half) dl1_f);
+
+    const uint32_t qsw = ((device const uint32_t *) xb->qs)[ib32];
+    const uint16_t qhw = ((device const uint16_t *) xb->qh)[ib32];
+
+    const half2 ml0 = half2((half) (dl0_f * ((qhw & 0x0008u) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA))));
+    const half2 ml1 = half2((half) (dl0_f * ((qhw & 0x0080u) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA))));
+    const half2 ml2 = half2((half) (dl1_f * ((qhw & 0x0800u) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA))));
+    const half2 ml3 = half2((half) (dl1_f * ((qhw & 0x8000u) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA))));
+
+    const uint g0 = iq1s_grid_gpu[(qsw & 0xFFu)          | (((uint) qhw << 8) & 0x700u)];
+    const uint g1 = iq1s_grid_gpu[((qsw >>  8) & 0xFFu)  | (((uint) qhw << 4) & 0x700u)];
+    const uint g2 = iq1s_grid_gpu[((qsw >> 16) & 0xFFu)  | ((uint) qhw & 0x700u)];
+    const uint g3 = iq1s_grid_gpu[(qsw >> 24)            | (((uint) qhw >> 4) & 0x700u)];
+
+    half4x4 h0, h1;
+    {
+        const uchar4 lo = as_type<uchar4>(g0 & 0x0F0F0F0Fu);
+        const uchar4 hi = as_type<uchar4>((g0 >> 4) & 0x0F0F0F0Fu);
+        h0[0] = half4(fma(half2(lo.x, lo.y), dl0, ml0), fma(half2(lo.z, lo.w), dl0, ml0));
+        h0[1] = half4(fma(half2(hi.x, hi.y), dl0, ml0), fma(half2(hi.z, hi.w), dl0, ml0));
+    }
+    {
+        const uchar4 lo = as_type<uchar4>(g1 & 0x0F0F0F0Fu);
+        const uchar4 hi = as_type<uchar4>((g1 >> 4) & 0x0F0F0F0Fu);
+        h0[2] = half4(fma(half2(lo.x, lo.y), dl0, ml1), fma(half2(lo.z, lo.w), dl0, ml1));
+        h0[3] = half4(fma(half2(hi.x, hi.y), dl0, ml1), fma(half2(hi.z, hi.w), dl0, ml1));
+    }
+    {
+        const uchar4 lo = as_type<uchar4>(g2 & 0x0F0F0F0Fu);
+        const uchar4 hi = as_type<uchar4>((g2 >> 4) & 0x0F0F0F0Fu);
+        h1[0] = half4(fma(half2(lo.x, lo.y), dl1, ml2), fma(half2(lo.z, lo.w), dl1, ml2));
+        h1[1] = half4(fma(half2(hi.x, hi.y), dl1, ml2), fma(half2(hi.z, hi.w), dl1, ml2));
+    }
+    {
+        const uchar4 lo = as_type<uchar4>(g3 & 0x0F0F0F0Fu);
+        const uchar4 hi = as_type<uchar4>((g3 >> 4) & 0x0F0F0F0Fu);
+        h1[2] = half4(fma(half2(lo.x, lo.y), dl1, ml3), fma(half2(lo.z, lo.w), dl1, ml3));
+        h1[3] = half4(fma(half2(hi.x, hi.y), dl1, ml3), fma(half2(hi.z, hi.w), dl1, ml3));
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// IQ2_XS (74B, nl=16): ib32 = il/2, read 4x uint16 qs + scales once, 64-bit grid + sign-bit XOR
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_iq2_xs * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    const int ib32  = (int) il >> 1;
+    const uint2 q2w = c7_load_u32x2_al2(xb->qs + 4 * ib32);
+    const uint8_t sc = xb->scales[ib32];
+    const half2 dl0 = half2((half) ((float) xb->d * (0.5f + (float) (sc & 0xfu)) * 0.25f));
+    const half2 dl1 = half2((half) ((float) xb->d * (0.5f + (float) (sc >> 4))   * 0.25f));
+
+    half4x4 h0, h1;
+    FOR_UNROLL (int g = 0; g < 4; ++g) {
+        const uint16_t qw = (uint16_t) (((g < 2 ? q2w.x : q2w.y) >> (16 * (g & 1))) & 0xFFFFu);
+        const uint2 gv    = as_type<uint2>(iq2xs_grid[qw & 511u]);
+        const uint8_t sg  = ksigns_iq2xs[qw >> 9];
+        const half2 dlh   = (g < 2) ? dl0 : dl1;
+        const uchar4 lo   = as_type<uchar4>(gv.x);
+        const uchar4 hi   = as_type<uchar4>(gv.y);
+
+        half2 v0 = half2(lo.x, lo.y) * dlh;
+        half2 v1 = half2(lo.z, lo.w) * dlh;
+        half2 v2 = half2(hi.x, hi.y) * dlh;
+        half2 v3 = half2(hi.z, hi.w) * dlh;
+        v0 = as_type<half2>(as_type<ushort2>(v0) ^ ushort2((sg & 1u) ? 0x8000u : 0u, (sg & 2u) ? 0x8000u : 0u));
+        v1 = as_type<half2>(as_type<ushort2>(v1) ^ ushort2((sg & 4u) ? 0x8000u : 0u, (sg & 8u) ? 0x8000u : 0u));
+        v2 = as_type<half2>(as_type<ushort2>(v2) ^ ushort2((sg & 16u) ? 0x8000u : 0u, (sg & 32u) ? 0x8000u : 0u));
+        v3 = as_type<half2>(as_type<ushort2>(v3) ^ ushort2((sg & 64u) ? 0x8000u : 0u, (sg & 128u) ? 0x8000u : 0u));
+        if (g == 0)      { h0[0] = half4(v0, v1); h0[1] = half4(v2, v3); }
+        else if (g == 1) { h0[2] = half4(v0, v1); h0[3] = half4(v2, v3); }
+        else if (g == 2) { h1[0] = half4(v0, v1); h1[1] = half4(v2, v3); }
+        else             { h1[2] = half4(v0, v1); h1[3] = half4(v2, v3); }
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// IQ2_S (82B, nl=16): ib32 = il/2, read qs + signs + qh + scales once, 64-bit grid + sign-bit XOR
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_iq2_s * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    const int ib32 = (int) il >> 1;
+    device const uint16_t * qs16 = (device const uint16_t *) (xb->qs + 4 * ib32);
+    device const uint16_t * sg16 = (device const uint16_t *) (xb->qs + QK_K / 8 + 4 * ib32);
+    const uint32_t qsw = (uint32_t) qs16[0] | ((uint32_t) qs16[1] << 16);
+    const uint32_t sgw = (uint32_t) sg16[0] | ((uint32_t) sg16[1] << 16);
+    const uint32_t qh  = (uint32_t) xb->qh[ib32];
+    const uint8_t  sc  = xb->scales[ib32];
+    const half2 dl0 = half2((half) ((float) xb->d * (0.5f + (float) (sc & 0xfu)) * 0.25f));
+    const half2 dl1 = half2((half) ((float) xb->d * (0.5f + (float) (sc >> 4))   * 0.25f));
+
+    half4x4 h0, h1;
+    FOR_UNROLL (int g = 0; g < 4; ++g) {
+        const uint32_t idx = ((qsw >> (8 * g)) & 0xFFu) | (((qh >> (2 * g)) & 3u) << 8);
+        const uint2 gv     = as_type<uint2>(iq2s_grid[idx]);
+        const uint32_t sg  = (sgw >> (8 * g)) & 0xFFu;
+        const half2 dlh    = (g < 2) ? dl0 : dl1;
+        const uchar4 lo    = as_type<uchar4>(gv.x);
+        const uchar4 hi    = as_type<uchar4>(gv.y);
+
+        half2 v0 = half2(lo.x, lo.y) * dlh;
+        half2 v1 = half2(lo.z, lo.w) * dlh;
+        half2 v2 = half2(hi.x, hi.y) * dlh;
+        half2 v3 = half2(hi.z, hi.w) * dlh;
+        v0 = as_type<half2>(as_type<ushort2>(v0) ^ ushort2((sg & 1u) ? 0x8000u : 0u, (sg & 2u) ? 0x8000u : 0u));
+        v1 = as_type<half2>(as_type<ushort2>(v1) ^ ushort2((sg & 4u) ? 0x8000u : 0u, (sg & 8u) ? 0x8000u : 0u));
+        v2 = as_type<half2>(as_type<ushort2>(v2) ^ ushort2((sg & 16u) ? 0x8000u : 0u, (sg & 32u) ? 0x8000u : 0u));
+        v3 = as_type<half2>(as_type<ushort2>(v3) ^ ushort2((sg & 64u) ? 0x8000u : 0u, (sg & 128u) ? 0x8000u : 0u));
+        if (g == 0)      { h0[0] = half4(v0, v1); h0[1] = half4(v2, v3); }
+        else if (g == 1) { h0[2] = half4(v0, v1); h0[3] = half4(v2, v3); }
+        else if (g == 2) { h1[0] = half4(v0, v1); h1[1] = half4(v2, v3); }
+        else             { h1[2] = half4(v0, v1); h1[3] = half4(v2, v3); }
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// IQ3_XXS (98B, nl=16): ib32 = il/2, read 8B qs + 4B gas once, 32-bit grid + sign-bit XOR
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_iq3_xxs * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    const int ib32 = (int) il >> 1;
+    const uint2 qsw = c7_load_u32x2_al2((device const uint16_t *) (xb->qs + 8 * ib32));
+    device const uint16_t * gas = (device const uint16_t *) (xb->qs + QK_K / 4) + 2 * ib32;
+    const uint32_t aux32 = (uint32_t) gas[0] | ((uint32_t) gas[1] << 16);
+    const half2 dlh = half2((half) ((float) xb->d * (0.5f + (float) (aux32 >> 28)) * 0.5f));
+
+    half4x4 h0, h1;
+    FOR_UNROLL (int g = 0; g < 4; ++g) {
+        const uint32_t word = (g < 2) ? qsw.x : qsw.y;
+        const uint32_t idx0 = (word >> (16 * (g & 1) + 0)) & 0xFFu;
+        const uint32_t idx1 = (word >> (16 * (g & 1) + 8)) & 0xFFu;
+        const uchar4 g0 = as_type<uchar4>(iq3xxs_grid[idx0]);
+        const uchar4 g1 = as_type<uchar4>(iq3xxs_grid[idx1]);
+        const uint8_t sg = ksigns_iq2xs[(aux32 >> (7 * g)) & 127u];
+
+        half2 v0 = half2(g0.x, g0.y) * dlh;
+        half2 v1 = half2(g0.z, g0.w) * dlh;
+        half2 v2 = half2(g1.x, g1.y) * dlh;
+        half2 v3 = half2(g1.z, g1.w) * dlh;
+        v0 = as_type<half2>(as_type<ushort2>(v0) ^ ushort2((sg & 1u) ? 0x8000u : 0u, (sg & 2u) ? 0x8000u : 0u));
+        v1 = as_type<half2>(as_type<ushort2>(v1) ^ ushort2((sg & 4u) ? 0x8000u : 0u, (sg & 8u) ? 0x8000u : 0u));
+        v2 = as_type<half2>(as_type<ushort2>(v2) ^ ushort2((sg & 16u) ? 0x8000u : 0u, (sg & 32u) ? 0x8000u : 0u));
+        v3 = as_type<half2>(as_type<ushort2>(v3) ^ ushort2((sg & 64u) ? 0x8000u : 0u, (sg & 128u) ? 0x8000u : 0u));
+        if (g == 0)      { h0[0] = half4(v0, v1); h0[1] = half4(v2, v3); }
+        else if (g == 1) { h0[2] = half4(v0, v1); h0[3] = half4(v2, v3); }
+        else if (g == 2) { h1[0] = half4(v0, v1); h1[1] = half4(v2, v3); }
+        else             { h1[2] = half4(v0, v1); h1[3] = half4(v2, v3); }
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// IQ3_S (110B, nl=16): ib32 = il/2, read 8B qs + 4B signs + qh + scale once, 32-bit grid + sign-bit XOR
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_iq3_s * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    const int ib32  = (int) il >> 1;
+    const uint2 qsw = c7_load_u32x2_al2((device const uint16_t *) (xb->qs + 8 * ib32));
+    device const uint16_t * sg16 = (device const uint16_t *) (xb->signs + 4 * ib32);
+    const uint32_t sgw = (uint32_t) sg16[0] | ((uint32_t) sg16[1] << 16);
+    const uint32_t qh  = (uint32_t) xb->qh[ib32];
+    const half2 dlh = half2((half) ((float) xb->d * (float) (1 + 2 * ((xb->scales[ib32 >> 1] >> (4 * (ib32 & 1))) & 0xf))));
+
+    half4x4 h0, h1;
+    FOR_UNROLL (int g = 0; g < 4; ++g) {
+        const uint32_t word = (g < 2) ? qsw.x : qsw.y;
+        const uint32_t idx0 = ((word >> (16 * (g & 1) + 0)) & 0xFFu) | (((qh >> (2 * g + 0)) & 1u) << 8);
+        const uint32_t idx1 = ((word >> (16 * (g & 1) + 8)) & 0xFFu) | (((qh >> (2 * g + 1)) & 1u) << 8);
+        const uchar4 g0 = as_type<uchar4>(iq3s_grid[idx0]);
+        const uchar4 g1 = as_type<uchar4>(iq3s_grid[idx1]);
+        const uint32_t sg = (sgw >> (8 * g)) & 0xFFu;
+
+        half2 v0 = half2(g0.x, g0.y) * dlh;
+        half2 v1 = half2(g0.z, g0.w) * dlh;
+        half2 v2 = half2(g1.x, g1.y) * dlh;
+        half2 v3 = half2(g1.z, g1.w) * dlh;
+        v0 = as_type<half2>(as_type<ushort2>(v0) ^ ushort2((sg & 1u) ? 0x8000u : 0u, (sg & 2u) ? 0x8000u : 0u));
+        v1 = as_type<half2>(as_type<ushort2>(v1) ^ ushort2((sg & 4u) ? 0x8000u : 0u, (sg & 8u) ? 0x8000u : 0u));
+        v2 = as_type<half2>(as_type<ushort2>(v2) ^ ushort2((sg & 16u) ? 0x8000u : 0u, (sg & 32u) ? 0x8000u : 0u));
+        v3 = as_type<half2>(as_type<ushort2>(v3) ^ ushort2((sg & 64u) ? 0x8000u : 0u, (sg & 128u) ? 0x8000u : 0u));
+        if (g == 0)      { h0[0] = half4(v0, v1); h0[1] = half4(v2, v3); }
+        else if (g == 1) { h0[2] = half4(v0, v1); h0[3] = half4(v2, v3); }
+        else if (g == 2) { h1[0] = half4(v0, v1); h1[1] = half4(v2, v3); }
+        else             { h1[2] = half4(v0, v1); h1[3] = half4(v2, v3); }
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// IQ1_S (50B, nl=16): ib32 = il/2, read d + qh + 4B qs once, 32-bit grid loads + packed half2 FMA
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_iq1_s * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    const int ib32    = (int) il >> 1;
+    const uint16_t qh = xb->qh[ib32];
+    const float dl    = (float) xb->d * (float) (2 * ((qh >> 12) & 7) + 1);
+    const float ml    = dl * ((qh & 0x8000u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA));
+    const half2 dlh   = half2((half) dl);
+    const half2 mlh   = half2((half) ml);
+
+    device const uint8_t * qs = xb->qs + 4 * ib32;
+    const uint g0 = iq1s_grid_gpu[qs[0] | ((qh << 8) & 0x700u)];
+    const uint g1 = iq1s_grid_gpu[qs[1] | ((qh << 5) & 0x700u)];
+    const uint g2 = iq1s_grid_gpu[qs[2] | ((qh << 2) & 0x700u)];
+    const uint g3 = iq1s_grid_gpu[qs[3] | ((qh >> 1) & 0x700u)];
+
+    half4x4 h0, h1;
+    {
+        const uchar4 lo = as_type<uchar4>(g0 & 0x0F0F0F0Fu);
+        const uchar4 hi = as_type<uchar4>((g0 >> 4) & 0x0F0F0F0Fu);
+        h0[0] = half4(fma(half2(lo.x, lo.y), dlh, mlh), fma(half2(lo.z, lo.w), dlh, mlh));
+        h0[1] = half4(fma(half2(hi.x, hi.y), dlh, mlh), fma(half2(hi.z, hi.w), dlh, mlh));
+    }
+    {
+        const uchar4 lo = as_type<uchar4>(g1 & 0x0F0F0F0Fu);
+        const uchar4 hi = as_type<uchar4>((g1 >> 4) & 0x0F0F0F0Fu);
+        h0[2] = half4(fma(half2(lo.x, lo.y), dlh, mlh), fma(half2(lo.z, lo.w), dlh, mlh));
+        h0[3] = half4(fma(half2(hi.x, hi.y), dlh, mlh), fma(half2(hi.z, hi.w), dlh, mlh));
+    }
+    {
+        const uchar4 lo = as_type<uchar4>(g2 & 0x0F0F0F0Fu);
+        const uchar4 hi = as_type<uchar4>((g2 >> 4) & 0x0F0F0F0Fu);
+        h1[0] = half4(fma(half2(lo.x, lo.y), dlh, mlh), fma(half2(lo.z, lo.w), dlh, mlh));
+        h1[1] = half4(fma(half2(hi.x, hi.y), dlh, mlh), fma(half2(hi.z, hi.w), dlh, mlh));
+    }
+    {
+        const uchar4 lo = as_type<uchar4>(g3 & 0x0F0F0F0Fu);
+        const uchar4 hi = as_type<uchar4>((g3 >> 4) & 0x0F0F0F0Fu);
+        h1[2] = half4(fma(half2(lo.x, lo.y), dlh, mlh), fma(half2(lo.z, lo.w), dlh, mlh));
+        h1[3] = half4(fma(half2(hi.x, hi.y), dlh, mlh), fma(half2(hi.z, hi.w), dlh, mlh));
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// IQ2_XXS (66B, nl=16): ib32 = il/2, read aux32_g + aux32_s + dl once, 64-bit grid loads + sign-bit XOR
+template <typename type4x4>
+inline void dequantize_c7_pair(device const block_iq2_xxs * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & r0, thread type4x4 & r1) {
+    (void) lut_h2;
+    const int ib32 = (int) il >> 1;
+    device const uint16_t * q2 = xb->qs + 4 * ib32;
+    const uint32_t aux32_g = (uint32_t) q2[0] | ((uint32_t) q2[1] << 16);
+    const uint32_t aux32_s = (uint32_t) q2[2] | ((uint32_t) q2[3] << 16);
+    const half2 dlh = half2((half) ((float) xb->d * (0.5f + (float) (aux32_s >> 28)) * 0.25f));
+
+    const uchar4 gi = as_type<uchar4>(aux32_g);
+    half4x4 h0, h1;
+    FOR_UNROLL (int g = 0; g < 4; ++g) {
+        const uint8_t idx = (g == 0) ? gi.x : (g == 1 ? gi.y : (g == 2 ? gi.z : gi.w));
+        const uint2 gv    = as_type<uint2>(iq2xxs_grid[idx]);
+        const uint8_t sg  = ksigns_iq2xs[(aux32_s >> (7 * g)) & 127u];
+        const uchar4 lo   = as_type<uchar4>(gv.x);
+        const uchar4 hi   = as_type<uchar4>(gv.y);
+
+        half2 v0 = half2(lo.x, lo.y) * dlh;
+        half2 v1 = half2(lo.z, lo.w) * dlh;
+        half2 v2 = half2(hi.x, hi.y) * dlh;
+        half2 v3 = half2(hi.z, hi.w) * dlh;
+        v0 = as_type<half2>(as_type<ushort2>(v0) ^ ushort2((sg & 1u) ? 0x8000u : 0u, (sg & 2u) ? 0x8000u : 0u));
+        v1 = as_type<half2>(as_type<ushort2>(v1) ^ ushort2((sg & 4u) ? 0x8000u : 0u, (sg & 8u) ? 0x8000u : 0u));
+        v2 = as_type<half2>(as_type<ushort2>(v2) ^ ushort2((sg & 16u) ? 0x8000u : 0u, (sg & 32u) ? 0x8000u : 0u));
+        v3 = as_type<half2>(as_type<ushort2>(v3) ^ ushort2((sg & 64u) ? 0x8000u : 0u, (sg & 128u) ? 0x8000u : 0u));
+        if (g == 0) { h0[0] = half4(v0, v1); h0[1] = half4(v2, v3); }
+        else if (g == 1) { h0[2] = half4(v0, v1); h0[3] = half4(v2, v3); }
+        else if (g == 2) { h1[0] = half4(v0, v1); h1[1] = half4(v2, v3); }
+        else             { h1[2] = half4(v0, v1); h1[3] = half4(v2, v3); }
+    }
+    r0 = (type4x4) h0;
+    r1 = (type4x4) h1;
+}
+
+// Fast 16-elem IQ4_NL/IQ4_XS using LDS lut_h2 when A_TPR == 4
+template <typename block_q, typename type4x4>
+inline void dequantize_c7_16_lut(device const block_q * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & reg) {
+    (void) xb; (void) il; (void) lut_h2; (void) reg;
+}
+
+template <typename type4x4>
+inline void dequantize_c7_16_lut(device const block_iq4_nl * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & reg) {
+    device const uint16_t * q16 = (device const uint16_t *) xb;
+    half dh;
+    uint4 w;
+    if ((ulong) xb & 2u) {
+        device const uint * q = (device const uint *) (q16 + 1);
+        dh = as_type<half>(q16[0]);
+        w  = uint4(q[0], q[1], q[2], q[3]);
+    } else {
+        device const uint * q = (device const uint *) q16;
+        const uint a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3];
+        const uint h  = q16[8];
+        dh = as_type<half>(ushort(a0 & 0xFFFFu));
+        w  = uint4((a0 >> 16) | (a1 << 16), (a1 >> 16) | (a2 << 16), (a2 >> 16) | (a3 << 16), (a3 >> 16) | (h << 16));
+    }
+    const half2 d2 = half2(dh);
+    half4x4 h;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uchar4 b = as_type<uchar4>(w[i]);
+        const half2 p0 = lut_h2[b.x] * d2;
+        const half2 p1 = lut_h2[b.y] * d2;
+        const half2 p2 = lut_h2[b.z] * d2;
+        const half2 p3 = lut_h2[b.w] * d2;
+        h[i] = il ? half4(p0.y, p1.y, p2.y, p3.y) : half4(p0.x, p1.x, p2.x, p3.x);
+    }
+    reg = (type4x4) h;
+}
+
+template <typename type4x4>
+inline void dequantize_c7_16_lut(device const block_iq4_xs * xb, short il, threadgroup const half2 * lut_h2, thread type4x4 & reg) {
+    const int ib32 = (int) il >> 1;
+    device const uint32_t * q4 = (device const uint32_t *) xb->qs + 4 * ib32;
+    const uint4 w  = uint4(q4[0], q4[1], q4[2], q4[3]);
+    const int ls   = ((xb->scales_l[ib32 >> 1] >> (4 * (ib32 & 1))) & 0xf) | (((xb->scales_h >> (2 * ib32)) & 3) << 4);
+    const half2 d2 = half2((half) ((float) xb->d * (ls - 32)));
+    half4x4 h;
+    const bool hi = (il & 1) != 0;
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uchar4 b = as_type<uchar4>(w[i]);
+        const half2 p0 = lut_h2[b.x] * d2;
+        const half2 p1 = lut_h2[b.y] * d2;
+        const half2 p2 = lut_h2[b.z] * d2;
+        const half2 p3 = lut_h2[b.w] * d2;
+        h[i] = hi ? half4(p0.y, p1.y, p2.y, p3.y) : half4(p0.x, p1.x, p2.x, p3.x);
+    }
+    reg = (type4x4) h;
+}
+

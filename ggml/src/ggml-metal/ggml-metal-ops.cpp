@@ -8023,6 +8023,10 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
             if (use_hybrid) {
                 const bool has_t1 = ggml_metal_op_mul_mat_id_has_tier1(node);
+                const bool c7_on  = TOSH_ENV("TOSH_C7_DISABLE") == nullptr &&
+                                    TOSH_ENV("TOSH_MMID_W64_DISABLE") == nullptr &&
+                                    TOSH_ENV("TOSH_C9_DISABLE") == nullptr &&
+                                    (p_ne00 >= 64) && (p_ne00 % 64 == 0);
                 ggml_metal_moe_w64_tier cold_t = GGML_METAL_MOE_W64_T0_MV;
                 int32_t cut0 = 4;
                 int32_t cut1 = 16;
@@ -8036,13 +8040,13 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                     case GGML_TYPE_IQ3_XXS:
                     case GGML_TYPE_IQ3_S:
                         cold_t       = GGML_METAL_MOE_W64_T0_MV;
-                        cut0         = 6;
+                        cut0         = c7_on ? 3 : 6;
                         cut1         = 16;
                         tm32_min_avg = 4;
                         break;
                     case GGML_TYPE_IQ4_NL:
                         cold_t       = has_t1 ? GGML_METAL_MOE_W64_T1_FM4 : GGML_METAL_MOE_W64_T0_MV;
-                        cut0         = 6;
+                        cut0         = c7_on ? 4 : 6;
                         cut1         = 16;
                         tm32_min_avg = 4;
                         break;
@@ -8070,7 +8074,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q8_0:
                         cold_t       = GGML_METAL_MOE_W64_T0_MV;
-                        cut0         = 4;
+                        cut0         = c7_on ? 3 : 4;
                         cut1         = 16;
                         tm32_min_avg = 6;
                         break;
